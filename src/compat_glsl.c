@@ -282,12 +282,16 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
 {
     int version, stage = type == GL_VERTEX_SHADER ? ST_VS : type == GL_FRAGMENT_SHADER ? ST_FS : ST_ANY;
     bool used[RENAMES] = { false }, used_lookup[LOOKUPS] = { false }, ftransform = false;
+    // gl_ClipVertex clips against the enabled planes: main gets wrapped to do it
+    bool clip_vertex = false;
     const char *p = src, *insert;
     int insert_line = 1;
     Out body = { 0 }, out = { 0 };
 
     if (!wantsRewrite(src, &version))
         return NULL;
+
+    clip_vertex = stage == ST_VS && strstr(src, "gl_ClipVertex") != NULL;
 
     // the leading #version and #extension lines stay ahead of everything added
     insert = src;
@@ -365,6 +369,11 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
                 else if (!strcmp(word, "varying") && stage != ST_ANY)
                 {
                     puts_(&body, stage == ST_VS ? "out" : "in");
+                    done = true;
+                }
+                else if (!strcmp(word, "main") && clip_vertex)
+                {
+                    puts_(&body, "mgl_user_main");
                     done = true;
                 }
                 else if (!strcmp(word, "ftransform"))
@@ -471,8 +480,16 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
             biasOverloads(&out, lookups[i].defs);
     }
 
+    if (clip_vertex)
+        puts_(&out, "uniform vec4 mgl_ClipUse[8];\nout float gl_ClipDistance[8];\n");
+
     printf_(&out, "#line %d\n", insert_line);
     put(&out, body.s ? body.s : "", body.len);
+
+    if (clip_vertex)
+        puts_(&out, "\nvoid main()\n{\n    mgl_user_main();\n"
+                    "    for (int i = 0; i < 8; i++)\n"
+                    "        gl_ClipDistance[i] = dot(mgl_ClipVertex, mgl_ClipUse[i]);\n}\n");
 
     free(body.s);
     return out.s;

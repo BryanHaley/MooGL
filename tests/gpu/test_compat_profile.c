@@ -1826,3 +1826,57 @@ GPU_TEST(compat_profile, polygon_mode_quads_leave_out_their_diagonals)
     CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
     closeCompat(c, &t);
 }
+
+GPU_TEST(compat_profile, clip_vertex_clips_against_enabled_planes)
+{
+    static const char *VS =
+        "#version 120\n"
+        "attribute vec2 pos;\n"
+        "void main() { gl_ClipVertex = vec4(pos, 0.0, 1.0); gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *FS =
+        "#version 120\n"
+        "void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    static const GLfloat verts[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
+    static const GLdouble keep_right[] = { 1, 0, 0, 0 };
+    MGLTestTarget t;
+    unsigned char left[4], right[4];
+    char log[512];
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    GLuint prog = mgl_build_program(VS, FS, log, sizeof log);
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+
+    if (prog)
+    {
+        glUseProgram(prog);
+        GLint pos = glGetAttribLocation(prog, "pos");
+        glEnableVertexAttribArray((GLuint)pos);
+        glVertexAttribPointer((GLuint)pos, 2, GL_FLOAT, GL_FALSE, 0, verts);
+        glClipPlane(GL_CLIP_PLANE0, keep_right);
+
+        // a plane that isn't enabled clips nothing
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        pixel(&t, 4, H / 2, left);
+        CHECK_MSG(IS(left, 0, 255, 0), "disabled plane: %d %d %d", left[0], left[1], left[2]);
+
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_CLIP_PLANE0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        pixel(&t, 4, H / 2, left);
+        pixel(&t, W - 4, H / 2, right);
+        CHECK_MSG(IS(left, 0, 0, 0), "left of the plane: %d %d %d", left[0], left[1], left[2]);
+        CHECK_MSG(IS(right, 0, 255, 0), "right of the plane: %d %d %d", right[0], right[1], right[2]);
+
+        glDisable(GL_CLIP_PLANE0);
+        glDisableVertexAttribArray((GLuint)pos);
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}

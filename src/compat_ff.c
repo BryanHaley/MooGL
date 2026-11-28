@@ -888,7 +888,7 @@ typedef struct {
 
 enum {
     W_MV, W_P, W_MVP, W_MV_INV, W_P_INV, W_MVP_INV, W_MV_T, W_P_T, W_MVP_T, W_MV_INV_T, W_P_INV_T, W_MVP_INV_T,
-    W_NORMAL, W_NORMAL_SCALE, W_TEX, W_TEX_INV, W_TEX_T, W_TEX_INV_T, W_CLIP,
+    W_NORMAL, W_NORMAL_SCALE, W_TEX, W_TEX_INV, W_TEX_T, W_TEX_INV_T, W_CLIP, W_CLIP_USE,
     W_L_AMB, W_L_DIF, W_L_SPC, W_L_POS, W_L_HALF, W_L_SDIR, W_L_SEXP, W_L_SCUT, W_L_SCOS, W_L_K0, W_L_K1, W_L_K2,
     W_MODEL_AMB, W_FM_EMI, W_FM_AMB, W_FM_DIF, W_FM_SPC, W_FM_SHIN, W_BM_EMI, W_BM_AMB, W_BM_DIF, W_BM_SPC, W_BM_SHIN,
     W_F_SCENE, W_B_SCENE, W_FP_AMB, W_FP_DIF, W_FP_SPC, W_BP_AMB, W_BP_DIF, W_BP_SPC,
@@ -917,6 +917,8 @@ static const Builtin builtins[] = {
     { "mgl_TextureMatrixTranspose[%d]", MGL_COMPAT_UNITS, K_MAT4, W_TEX_T },
     { "mgl_TextureMatrixInverseTranspose[%d]", MGL_COMPAT_UNITS, K_MAT4, W_TEX_INV_T },
     { "mgl_ClipPlane[%d]", MGL_COMPAT_PLANES, K_VEC4, W_CLIP },
+    // the plane while it's enabled, else one no vertex is outside of
+    { "mgl_ClipUse[%d]", MGL_COMPAT_PLANES, K_VEC4, W_CLIP_USE },
     { "mgl_LightSource[%d].ambient", MGL_COMPAT_LIGHTS, K_VEC4, W_L_AMB },
     { "mgl_LightSource[%d].diffuse", MGL_COMPAT_LIGHTS, K_VEC4, W_L_DIF },
     { "mgl_LightSource[%d].specular", MGL_COMPAT_LIGHTS, K_VEC4, W_L_SPC },
@@ -1042,6 +1044,12 @@ static int value(GLMContext ctx, int what, int i, GLfloat *out)
         case W_TEX_T: transpose4(mglCompatTextureMatrix(ctx, i), out); return 16;
         case W_TEX_INV_T: mglMatInvert(mglCompatTextureMatrix(ctx, i), t); transpose4(t, out); return 16;
         case W_CLIP: memcpy(out, C->clip_planes[i], 16); return 4;
+        case W_CLIP_USE:
+        {
+            static const GLfloat off[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            memcpy(out, ctx->state.caps.clip_distances[i] ? C->clip_planes[i] : off, 16);
+            return 4;
+        }
         case W_L_AMB: memcpy(out, L->ambient, 16); return 4;
         case W_L_DIF: memcpy(out, L->diffuse, 16); return 4;
         case W_L_SPC: memcpy(out, L->specular, 16); return 4;
