@@ -1602,6 +1602,15 @@ static GLboolean decode_packed(const GLubyte *sp, GLenum format, GLenum type, MG
     return GL_TRUE;
 }
 
+// 0 if the client bytes are R, G, B, A, 1 if B, G, R, A, -1 for anything else
+static int byte_order_8888(GLenum format, GLenum type)
+{
+    if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_INT_8_8_8_8_REV)
+        return -1;
+
+    return format == GL_RGBA ? 0 : format == GL_BGRA ? 1 : -1;
+}
+
 GLboolean mglConvertPixelsToNative(const void *src, size_t src_row_pitch, GLenum format, GLenum type,
                                    void *dst, size_t dst_row_pitch, MGLNativeFormat dst_fmt,
                                    GLsizei width, GLsizei height)
@@ -1618,6 +1627,38 @@ GLboolean mglConvertPixelsToNative(const void *src, size_t src_row_pitch, GLenum
 
     if (width == 0 || height == 0)
         return GL_TRUE;
+
+    // 8-bit RGBA or BGRA into 8-bit RGBA or BGRA storage only moves bytes. The
+    // per-texel path takes a third of a second on a 1024x1024 texture.
+    int src_bgra = byte_order_8888(format, type);
+    int dst_bgra = dst_fmt == MGL_NF_RGBA8_UNORM || dst_fmt == MGL_NF_RGBA8_UNORM_SRGB ? 0
+                 : dst_fmt == MGL_NF_BGRA8_UNORM || dst_fmt == MGL_NF_BGRA8_UNORM_SRGB ? 1 : -1;
+
+    if (src_bgra >= 0 && dst_bgra >= 0)
+    {
+        for (row = 0; row < height; row++)
+        {
+            const GLubyte *s = (const GLubyte *)src + (size_t)row * src_row_pitch;
+            GLubyte *d = (GLubyte *)dst + (size_t)row * dst_row_pitch;
+
+            if (src_bgra == dst_bgra)
+            {
+                memcpy(d, s, (size_t)width * 4);
+                continue;
+            }
+
+            for (col = 0; col < width; col++)
+            {
+                GLuint v;
+
+                memcpy(&v, s + (size_t)col * 4, 4);
+                v = (v & 0xFF00FF00u) | ((v >> 16) & 0xFFu) | ((v & 0xFFu) << 16);
+                memcpy(d + (size_t)col * 4, &v, 4);
+            }
+        }
+
+        return GL_TRUE;
+    }
 
     for (row = 0; row < height; row++)
     {

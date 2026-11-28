@@ -680,6 +680,38 @@ TEST(convert, packed_bgra_upload_keeps_channel_order)
     CHECK_EQ_UINT(0xAA, out[3]);    /* alpha */
 }
 
+/* 8-bit BGRA into RGBA storage swaps red and blue, and the reverse; row
+   pitches with padding are kept. */
+TEST(convert, bgra8_and_rgba8_swap_red_and_blue)
+{
+    const GLubyte bgra[2][12] = {
+        { 0x10, 0x20, 0x30, 0x40,  0x11, 0x21, 0x31, 0x41,  0xEE, 0xEE, 0xEE, 0xEE },
+        { 0x12, 0x22, 0x32, 0x42,  0x13, 0x23, 0x33, 0x43,  0xEE, 0xEE, 0xEE, 0xEE },
+    };
+    GLubyte out[2][8] = {{0}};
+
+    CHECK(mglConvertPixelsToNative(bgra, 12, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV,
+                                   out, 8, MGL_NF_RGBA8_UNORM_SRGB, 2, 2) == GL_TRUE);
+    CHECK_EQ_UINT(0x30, out[0][0]);
+    CHECK_EQ_UINT(0x20, out[0][1]);
+    CHECK_EQ_UINT(0x10, out[0][2]);
+    CHECK_EQ_UINT(0x40, out[0][3]);
+    CHECK_EQ_UINT(0x33, out[1][4]);
+    CHECK_EQ_UINT(0x13, out[1][6]);
+    CHECK_EQ_UINT(0x43, out[1][7]);
+
+    CHECK(mglConvertPixelsToNative(bgra, 12, GL_RGBA, GL_UNSIGNED_BYTE,
+                                   out, 8, MGL_NF_BGRA8_UNORM, 2, 2) == GL_TRUE);
+    CHECK_EQ_UINT(0x30, out[0][0]);
+    CHECK_EQ_UINT(0x10, out[0][2]);
+    CHECK_EQ_UINT(0x13, out[1][6]);
+
+    CHECK(mglConvertPixelsToNative(bgra, 12, GL_BGRA, GL_UNSIGNED_BYTE,
+                                   out, 8, MGL_NF_BGRA8_UNORM, 2, 2) == GL_TRUE);
+    CHECK_EQ_UINT(0x10, out[0][0]);
+    CHECK_EQ_UINT(0x33, out[1][6]);
+}
+
 /* An integer format takes the packed fields as integers, not as 0 or 1. */
 TEST(convert, packed_integer_upload_keeps_raw_fields)
 {
