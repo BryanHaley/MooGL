@@ -424,6 +424,8 @@ typedef struct {
     bool          _tessIndexed;
     // the default framebuffer's size has been set from the layer once
     bool          _attachedToWindowSystem;
+    // CGLSetOffScreen has sized the headless default framebuffer
+    bool          _headlessSized;
     // glClear over a whole target waits to be the next pass's load action,
     // with the values it was issued with
     GLbitfield    _snapMask;
@@ -14021,6 +14023,16 @@ void mtlSetSublayerView(GLMContext glm_ctx, void *view)
     }
 }
 
+// CGLSetOffScreen: a headless default framebuffer the size of the client's
+// memory. GL sizes the viewport and scissor box to it the first time, as when a
+// context is first attached to a window.
+void mtlSetHeadlessSize(GLMContext glm_ctx, int width, int height)
+{
+    @autoreleasepool {
+        [(__bridge id) glm_ctx->mtl_funcs.mtlObj mtlSetHeadlessSize: width height: height];
+    }
+}
+
 #pragma mark C interface to sparse textures
 bool mtlSparseTileSize(GLMContext glm_ctx, GLenum target, GLenum internalformat, GLsizei samples, GLuint size[3])
 {
@@ -17552,6 +17564,28 @@ static CGFloat viewScale(NSView *view)
     ctx->mtl_funcs.mtlView = view ? (void *)CFBridgingRetain(view) : NULL;
 
     [self syncLayerSize];
+}
+
+- (void) mtlSetHeadlessSize: (int) width height: (int) height
+{
+    if (_view == nil || _layer == nil || [_view window] != nil || width < 1 || height < 1)
+        return;
+
+    bool first = !_headlessSized;
+
+    _headlessSized = true;
+    [_view setFrameSize: NSMakeSize(width, height)];
+    [self syncLayerSize];
+    if (!first)
+        return;
+
+    for (int i = 0; i < MAX_VIEWPORTS; i++)
+    {
+        ctx->state.scissor[i].width = width;
+        ctx->state.scissor[i].height = height;
+        ctx->state.viewport[i].w = width;
+        ctx->state.viewport[i].h = height;
+    }
 }
 
 // setting drawableSize by hand stops CAMetalLayer tracking the view, so do it here

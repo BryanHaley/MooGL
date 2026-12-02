@@ -51,6 +51,11 @@ void mglSetPresentOnFlush(GLMContext ctx, bool on);
 void mglSetReportedVersion(GLMContext ctx, int major, int minor);
 void *CppCreateMGLRendererHeadless(void *glm_ctx);
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels);
+void glBindFramebuffer(GLenum target, GLuint framebuffer);
+void glBindBuffer(GLenum target, GLuint buffer);
+void glGetIntegerv(GLenum pname, GLint *data);
+void glReadBuffer(GLenum src);
+void glPixelStorei(GLenum pname, GLint param);
 void glFinish(void);
 
 void mglCGLWatchViews(void);
@@ -58,6 +63,7 @@ bool mglCGLAttachWindow(GLMContext glm, int window_number, void **view);
 bool mglCGLTexImageIOSurface(GLMContext ctx, GLenum target, GLenum internal_format, GLsizei width,
                              GLsizei height, GLenum format, GLenum type, IOSurfaceRef surface, GLuint plane);
 void mglCGLDeviceInfo(uint64_t *registry_id, uint64_t *memory);
+void mtlSetHeadlessSize(GLMContext glm_ctx, int width, int height);
 
 #define MGL_BGRA                        0x80E1
 #define MGL_UNSIGNED_INT_8_8_8_8_REV    0x8367
@@ -370,12 +376,32 @@ CGLError CGLFlushDrawable(CGLContextObj ctx)
     if (ctx == NULL)
         return kCGLBadContext;
 
-    // offscreen, the frame goes to the application's memory, bottom row last
+    // offscreen, the frame goes to the application's memory, bottom row last:
+    // the default framebuffer's, whatever the application has bound to read
     if (ctx->off_base && ctx->glm == MGLgetCurrentContext())
     {
+        static const GLenum pack[] = { 0x0D02 /* ROW_LENGTH */, 0x0D03 /* SKIP_ROWS */, 0x0D04 /* SKIP_PIXELS */,
+                                       0x0D05 /* ALIGNMENT */ };
+        GLint fbo = 0, buf = 0, pbo = 0, saved[4];
+
+        glGetIntegerv(0x8CAA /* READ_FRAMEBUFFER_BINDING */, &fbo);
+        glGetIntegerv(0x0C02 /* READ_BUFFER */, &buf);
+        glGetIntegerv(0x88ED /* PIXEL_PACK_BUFFER_BINDING */, &pbo);
+        for (int i = 0; i < 4; i++)
+            glGetIntegerv(pack[i], &saved[i]);
+        glBindFramebuffer(0x8CA8 /* READ_FRAMEBUFFER */, 0);
+        glReadBuffer(ctx->pix->double_buffer ? 0x0405 /* BACK */ : 0x0404 /* FRONT */);
+        glBindBuffer(0x88EB /* PIXEL_PACK_BUFFER */, 0);
+        for (int i = 0; i < 4; i++)
+            glPixelStorei(pack[i], i == 3 ? 4 : 0);
         for (GLsizei y = 0; y < ctx->off_height; y++)
             glReadPixels(0, ctx->off_height - 1 - y, ctx->off_width, 1, MGL_BGRA, MGL_UNSIGNED_INT_8_8_8_8_REV,
                          (char *)ctx->off_base + (size_t)y * ctx->off_rowbytes);
+        for (int i = 0; i < 4; i++)
+            glPixelStorei(pack[i], saved[i]);
+        glBindBuffer(0x88EB, (GLuint)pbo);
+        glReadBuffer((GLenum)buf);
+        glBindFramebuffer(0x8CA8, (GLuint)fbo);
         return kCGLNoError;
     }
 
@@ -745,6 +771,8 @@ CGLError CGLSetOffScreen(CGLContextObj ctx, GLsizei width, GLsizei height, GLint
     ctx->off_height = height;
     ctx->off_rowbytes = rowbytes;
     ctx->off_base = baseaddr;
+    if (baseaddr)
+        mtlSetHeadlessSize(ctx->glm, width, height);
     return kCGLNoError;
 }
 
