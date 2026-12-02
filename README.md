@@ -68,9 +68,9 @@ Shown above is Minecraft 26.3 with Fabric, Sodium, and Iris running the BetterVo
 
 5. Start the game and choose the shaderpack under **Options > Video Settings > Shader Packs**. The game log says `using drivers: 4.6.0 MooGL`.
 
-### Vanilla Minecraft
+### Minecraft (1.19 and above)
 
-Vanilla Minecraft benefits from MooGL as well; on M1 Max on a scene similar to the screenshot rendered at ~380 FPS on Apple's OpenGL and ~1,400 FPS on MooGL. In more complex scenes, a much more modest increase of 10-20 FPS can be observed.
+Minecraft benefits from MooGL without shaderpacks as well; on M1 Max on a scene similar to the screenshot rendered at ~380 FPS on Apple's OpenGL and ~1,400 FPS on MooGL. In more complex scenes, a much more modest increase of 10-20 FPS can be observed.
 
 1. In the Minecraft launcher, open **Installations** and edit the installation you play, such as **Latest release** (or your Iris profile).
 2. Open **More options**, then add this to the end of **JVM arguments**:
@@ -89,16 +89,20 @@ Minecraft 26.3 opens its window with SDL3. Older versions down to 1.19 use GLFW:
 
 `libglfw.dylib` or `libSDL3.0.dylib` and `libmoogl.dylib` must be in the same folder.
 
-For versions lower than 1.19, see the DawnCraft section.
+For versions lower than 1.19, see below.
 
-### DawnCraft (Minecraft 1.18.2, Forge)
+### Minecraft 1.18 and below (including DawnCraft)
+
+<p align="center">
+  <img src="docs/images/dawncraft.webp" alt="DawnCraft on Minecraft 1.18.2 with Forge on MooGL" width="900">
+</p>
 
 DawnCraft doesn't work on macOS with Apple OpenGL; it closes with "Requested OpenGL version 4.3, got version 4.1." With MooGL it works.
 
 Minecraft 1.18.2 opens its window with GLFW, not SDL3. Its stock libraries also lack Apple silicon builds of LWJGL and java-objc-bridge. Prism Launcher fixes both when it sets up the instance, so use Prism rather than the Mojang launcher.
 
 1. Install Prism Launcher and sign in with your Microsoft account.
-2. Add Instance → CurseForge, search "DawnCraft", and pick the latest version (2.0.16_hf at time of writing). Prism installs Forge 40.2.17 and the 305 mods.
+2. (If playing DawnCraft) Add Instance → CurseForge, search "DawnCraft", and pick the latest version (2.0.16_hf at time of writing). Prism installs Forge 40.2.17 and the 305 mods.
 3. Open the instance's Settings:
     - **Java**: use Java 17 for Apple silicon (Prism can download it), and set maximum memory to 8 GB.
     - **Java arguments**: add
