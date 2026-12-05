@@ -57,6 +57,22 @@ void glGetIntegerv(GLenum pname, GLint *data);
 void glReadBuffer(GLenum src);
 void glPixelStorei(GLenum pname, GLint param);
 void glFinish(void);
+void glBindTexture(GLenum target, GLuint texture);
+void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border,
+                  GLenum format, GLenum type, const void *pixels);
+void glGenFramebuffers(GLsizei n, GLuint *framebuffers);
+void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);
+void glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1,
+                       GLint dstY1, GLbitfield mask, GLenum filter);
+GLboolean glIsEnabled(GLenum cap);
+void glEnable(GLenum cap);
+void glDisable(GLenum cap);
+
+// Apple's private parameters Core Animation reads its own drawing with (its
+// backdrop blends): the first gives the bound texture the drawable's pixels,
+// top row first, and the second brings them up to date before a draw reads them.
+#define CGLCP_DRAWABLE_TEXTURE 997
+#define CGLCP_UPDATE_TEXTURE 300
 
 void mglCGLWatchViews(void);
 bool mglCGLAttachWindow(GLMContext glm, int window_number, void **view);
@@ -97,6 +113,9 @@ struct _CGLContextObject {
     CGLPBufferObj pbuffer;
     GLenum pbuffer_face;
     GLint pbuffer_level;
+    GLuint drawable_tex, drawable_fbo;  // CGLCP_DRAWABLE_TEXTURE's
+    GLenum drawable_target;
+    GLsizei drawable_tex_w, drawable_tex_h;
 };
 
 struct _CGLPBufferObject {
@@ -394,9 +413,17 @@ CGLError CGLFlushDrawable(CGLContextObj ctx)
         glBindBuffer(0x88EB /* PIXEL_PACK_BUFFER */, 0);
         for (int i = 0; i < 4; i++)
             glPixelStorei(pack[i], i == 3 ? 4 : 0);
-        for (GLsizei y = 0; y < ctx->off_height; y++)
-            glReadPixels(0, ctx->off_height - 1 - y, ctx->off_width, 1, MGL_BGRA, MGL_UNSIGNED_INT_8_8_8_8_REV,
-                         (char *)ctx->off_base + (size_t)y * ctx->off_rowbytes);
+        // One read, then flip the rows here: each read waits for the GPU.
+        size_t rb = (size_t)ctx->off_rowbytes, h = (size_t)ctx->off_height;
+        char *base = ctx->off_base, *tmp = malloc(rb);
+        glPixelStorei(0x0D02 /* ROW_LENGTH */, (GLint)(rb / 4));
+        glReadPixels(0, 0, ctx->off_width, ctx->off_height, MGL_BGRA, MGL_UNSIGNED_INT_8_8_8_8_REV, base);
+        for (size_t y = 0; tmp && y < h / 2; y++) {
+            memcpy(tmp, base + y * rb, rb);
+            memcpy(base + y * rb, base + (h - 1 - y) * rb, rb);
+            memcpy(base + (h - 1 - y) * rb, tmp, rb);
+        }
+        free(tmp);
         for (int i = 0; i < 4; i++)
             glPixelStorei(pack[i], saved[i]);
         glBindBuffer(0x88EB, (GLuint)pbo);
@@ -460,6 +487,56 @@ CGLError CGLUpdateContext(CGLContextObj ctx)
     return ctx ? kCGLNoError : kCGLBadContext;
 }
 
+static GLenum textureBinding(GLenum target)
+{
+    return target == 0x84F5 /* RECTANGLE */ ? 0x84F6 : 0x8069 /* TEXTURE_BINDING_2D */;
+}
+
+static void updateDrawableTexture(CGLContextObj ctx)
+{
+    GLsizei w = ctx->off_base ? ctx->off_width : ctx->backing_size[0];
+    GLsizei h = ctx->off_base ? ctx->off_height : ctx->backing_size[1];
+    GLint read = 0, draw = 0, buf = 0, tex = 0;
+    GLboolean scissor;
+
+    if (!ctx->drawable_tex || w <= 0 || h <= 0 || ctx->glm != MGLgetCurrentContext())
+        return;
+
+    glGetIntegerv(0x8CAA /* READ_FRAMEBUFFER_BINDING */, &read);
+    glGetIntegerv(0x8CA6 /* DRAW_FRAMEBUFFER_BINDING */, &draw);
+    glGetIntegerv(0x0C02 /* READ_BUFFER */, &buf);
+    scissor = glIsEnabled(0x0C11 /* SCISSOR_TEST */);
+
+    if (w != ctx->drawable_tex_w || h != ctx->drawable_tex_h)
+    {
+        glGetIntegerv(textureBinding(ctx->drawable_target), &tex);
+        glBindTexture(ctx->drawable_target, ctx->drawable_tex);
+        glTexImage2D(ctx->drawable_target, 0, 0x8058 /* RGBA8 */, w, h, 0, MGL_BGRA, MGL_UNSIGNED_INT_8_8_8_8_REV, NULL);
+        glBindTexture(ctx->drawable_target, (GLuint)tex);
+
+        if (!ctx->drawable_fbo)
+            glGenFramebuffers(1, &ctx->drawable_fbo);
+
+        glBindFramebuffer(0x8CA9 /* DRAW_FRAMEBUFFER */, ctx->drawable_fbo);
+        glFramebufferTexture2D(0x8CA9, 0x8CE0 /* COLOR_ATTACHMENT0 */, ctx->drawable_target, ctx->drawable_tex, 0);
+        ctx->drawable_tex_w = w;
+        ctx->drawable_tex_h = h;
+    }
+
+    glBindFramebuffer(0x8CA8 /* READ_FRAMEBUFFER */, 0);
+    glReadBuffer(ctx->pix->double_buffer ? 0x0405 /* BACK */ : 0x0404 /* FRONT */);
+    glBindFramebuffer(0x8CA9, ctx->drawable_fbo);
+    glDisable(0x0C11);
+    glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, 0x4000 /* COLOR_BUFFER_BIT */, 0x2600 /* NEAREST */);
+
+    if (scissor)
+        glEnable(0x0C11);
+
+    glBindFramebuffer(0x8CA8, (GLuint)read);
+    glReadBuffer((GLenum)buf);
+    glBindFramebuffer(0x8CA9, (GLuint)draw);
+}
+
 CGLError CGLSetParameter(CGLContextObj ctx, CGLContextParameter pname, const GLint *params)
 {
     if (ctx == NULL)
@@ -484,6 +561,19 @@ CGLError CGLSetParameter(CGLContextObj ctx, CGLContextParameter pname, const GLi
             return kCGLNoError;
         case kCGLCPSurfaceBackingSize:
             memcpy(ctx->backing_size, params, sizeof ctx->backing_size);
+            return kCGLNoError;
+        case CGLCP_DRAWABLE_TEXTURE: // { surface, target, format, ... }: the texture bound to target
+        {
+            GLint tex = 0;
+
+            glGetIntegerv(textureBinding((GLenum)params[1]), &tex);
+            ctx->drawable_tex = (GLuint)tex;
+            ctx->drawable_target = (GLenum)params[1];
+            ctx->drawable_tex_w = ctx->drawable_tex_h = 0;
+            return kCGLNoError;
+        }
+        case CGLCP_UPDATE_TEXTURE:
+            updateDrawableTexture(ctx);
             return kCGLNoError;
         // hints MooGL has nothing to do with
         case kCGLCPSurfaceSurfaceVolatile:

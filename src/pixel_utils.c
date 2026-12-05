@@ -914,6 +914,9 @@ MTLPixelFormat mtlPixelFormatForGLTex(Texture * tex)
 
 size_t mglPixelStoreRowPitch(const PixelStore *ps, GLsizei width, GLuint pixel_size)
 {
+    if (ps && ps->row_bytes > 0)
+        return (size_t)ps->row_bytes;
+
     size_t row_pixels = (ps && ps->row_length > 0) ? (size_t)ps->row_length : (size_t)width;
     size_t bytes = row_pixels * pixel_size;
     size_t align = (ps && ps->alignment > 0) ? (size_t)ps->alignment : 1;

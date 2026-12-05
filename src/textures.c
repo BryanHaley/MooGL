@@ -416,7 +416,15 @@ void mglBindTexture(GLMContext ctx, GLenum target, GLuint texture)
     GLuint mask_index = active_texture / 32;
     GLuint mask = (0x1 << active_texture);
 
-    if (ptr)
+    STATE(texture_units[active_texture].textures[index]) = ptr;
+
+    // the unit stays in use while any of its targets has a texture: Core
+    // Animation binds a rectangle texture, then 0 to GL_TEXTURE_2D
+    Texture *other = NULL;
+    for (int t = 0; t < _MAX_TEXTURE_TYPES && !other; t++)
+        other = STATE(texture_units[active_texture].textures[t]);
+
+    if (ptr || other)
     {
         STATE(active_texture_mask[mask_index]) |= mask;
     }
@@ -425,8 +433,7 @@ void mglBindTexture(GLMContext ctx, GLenum target, GLuint texture)
         STATE(active_texture_mask[mask_index]) &= ~mask;
     }
 
-    STATE(active_textures[active_texture]) = ptr;
-    STATE(texture_units[active_texture].textures[index]) = ptr;
+    STATE(active_textures[active_texture]) = ptr ? ptr : other;
     STATE(dirty_bits) |= DIRTY_TEX;
 
     syncTextureBindings(ctx);
@@ -1624,6 +1631,7 @@ bool verifyInternalFormatAndFormatType(GLMContext ctx, GLint internalformat, GLe
             break;
 
         // the compatibility profile's one- and two-channel formats
+        case GL_ALPHA:
         case GL_LUMINANCE: case GL_LUMINANCE_ALPHA:
         case GL_INTENSITY: case GL_INTENSITY8: case GL_INTENSITY16:
             break;

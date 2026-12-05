@@ -1063,6 +1063,57 @@ GPU_TEST(compat_profile, ycbcr_422_textures_read_as_rgb)
     closeCompat(c, &t);
 }
 
+// A GL_ALPHA texture uploaded with GL_UNPACK_ROW_BYTES_APPLE, as Core Animation
+// sends its glyph masks: two rows of 2 texels, each row 4 bytes apart.
+GPU_TEST(compat_profile, alpha_texture_with_apple_row_bytes)
+{
+    static const GLubyte rows[8] = { 64, 192, 9, 9,  64, 192, 9, 9 };
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    unsigned char px[4][4];
+    GLint got = 0;
+    GLuint tex;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(0x8A16, 4); // GL_UNPACK_ROW_BYTES_APPLE
+    glGetIntegerv(0x8A16, &got);
+    CHECK_EQ_INT(4, got);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, 2, 2, 0, GL_ALPHA, GL_UNSIGNED_BYTE, rows);
+    glPixelStorei(0x8A16, 0);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    // white times the texel's alpha, blended over black
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor3f(1, 1, 1);
+    texturedQuad();
+
+    pixel(&t, 4, 4, px[0]);
+    pixel(&t, 28, 4, px[1]);
+    pixel(&t, 4, 28, px[2]);
+    pixel(&t, 28, 28, px[3]);
+    for (int i = 0; i < 4; i++)
+    {
+        int want = (i & 1) ? 192 : 64;
+        CHECK_MSG(IS(px[i], want, want, want), "corner %d: %d %d %d, want %d", i, px[i][0], px[i][1], px[i][2], want);
+    }
+
+    glDisable(GL_BLEND);
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
 // The client-storage switch and the texture range are kept and answered;
 // the extensions that name them are listed.
 GPU_TEST(compat_profile, apple_texture_storage_hints)

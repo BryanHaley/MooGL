@@ -1077,7 +1077,14 @@ GLboolean mglConvertPixels(const void *src, size_t src_row_pitch, MGLNativeForma
     // the caller asked for the layout the texture already holds, so the bytes
     // go straight across. Decoding and re-encoding would be slower and, for a
     // format with more than one encoding per colour, not even the same bits.
-    if (identity_pair(src_fmt, &same_format, &same_type) == GL_TRUE &&
+    GLboolean got_pair = identity_pair(src_fmt, &same_format, &same_type);
+
+    // On a little-endian host, 8_8_8_8_REV RGBA/BGRA is the same bytes as UNSIGNED_BYTE
+    if (got_pair == GL_TRUE && type == GL_UNSIGNED_INT_8_8_8_8_REV && same_type == GL_UNSIGNED_BYTE &&
+        (format == GL_RGBA || format == GL_BGRA))
+        same_type = GL_UNSIGNED_INT_8_8_8_8_REV;
+
+    if (got_pair == GL_TRUE &&
         format == same_format && type == same_type && src_bpp == dst_bpp)
     {
         for (row = 0; row < height; row++)

@@ -452,6 +452,8 @@ static bool validPixelStorePname(GLenum pname)
         case GL_PACK_COMPRESSED_BLOCK_HEIGHT:
         case GL_PACK_COMPRESSED_BLOCK_DEPTH:
         case GL_PACK_COMPRESSED_BLOCK_SIZE:
+        case 0x8A15: // GL_PACK_ROW_BYTES_APPLE
+        case 0x8A16: // GL_UNPACK_ROW_BYTES_APPLE
             return true;
     }
 
@@ -489,6 +491,8 @@ bool mglPixelStoreGet(GLMContext ctx, GLenum pname, GLint *out)
         case GL_UNPACK_COMPRESSED_BLOCK_HEIGHT: *out = up->compressed_block_height; return true;
         case GL_UNPACK_COMPRESSED_BLOCK_DEPTH:  *out = up->compressed_block_depth; return true;
         case GL_UNPACK_COMPRESSED_BLOCK_SIZE:   *out = up->compressed_block_size; return true;
+        case 0x8A15: /* GL_PACK_ROW_BYTES_APPLE */  *out = pk->row_bytes; return true;
+        case 0x8A16: /* GL_UNPACK_ROW_BYTES_APPLE */ *out = up->row_bytes; return true;
     }
 
     return false;
@@ -589,6 +593,8 @@ void mglPixelStorei(GLMContext ctx, GLenum pname, GLint param)
         case GL_PACK_COMPRESSED_BLOCK_HEIGHT:   ctx->state.pack.compressed_block_height = param; break;
         case GL_PACK_COMPRESSED_BLOCK_DEPTH:    ctx->state.pack.compressed_block_depth = param; break;
         case GL_PACK_COMPRESSED_BLOCK_SIZE:     ctx->state.pack.compressed_block_size = param; break;
+        case 0x8A15: /* GL_PACK_ROW_BYTES_APPLE */  ctx->state.pack.row_bytes = param; break;
+        case 0x8A16: /* GL_UNPACK_ROW_BYTES_APPLE */ ctx->state.unpack.row_bytes = param; break;
 
         case GL_UNPACK_ALIGNMENT:
             switch(param)

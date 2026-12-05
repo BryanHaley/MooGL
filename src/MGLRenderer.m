@@ -435,6 +435,8 @@ typedef struct {
     bool          _applyingClears;
     // the 3D slice readSourceTexture chose, for whoever copies out of it
     NSUInteger    _readPlane;
+    // mtlReadPixels' staging buffer, kept: making one can stall for 100+ ms
+    id<MTLBuffer> _readStaging;
     // a pass that only clears, with nothing drawn: skip binding draw state
     bool          _clearOnly;
     // the depth format the open pass was made with, and whether it is only
@@ -6252,17 +6254,22 @@ static MTLTextureType viewTextureType(GLenum target)
             {
                 if (mask & (0x1 << bitpos))
                 {
-                    Texture *tex;
+                    // every target's texture: the per-stage binder picks the one
+                    // a sampler's type asks for, not only the unit's last
+                    for (int t = 0; t < _MAX_TEXTURE_TYPES; t++)
+                    {
+                        Texture *tex = STATE(texture_units[i*32+bitpos].textures[t]);
 
-                    tex = STATE(active_textures[i*32+bitpos]);
-                    MTL_CHECK_RETURN_FALSE(tex, GL_INVALID_OPERATION);
+                        if (tex == NULL || tex->width == 0 || tex->height == 0)
+                            continue;
 
-                    // one texture that will not go resident is not a reason to
-                    // drop the draw: the shader may not even read it, and the
-                    // per-stage binder still checks the ones it does
-                    if ([self bindMTLTexture: tex] == false)
-                        MGL_NSERR(@"MGL: texture %u on unit %d would not bind, leaving it out",
-                                  tex->name, i * 32 + bitpos);
+                        // one texture that will not go resident is not a reason to
+                        // drop the draw: the shader may not even read it, and the
+                        // per-stage binder still checks the ones it does
+                        if ([self bindMTLTexture: tex] == false)
+                            MGL_NSERR(@"MGL: texture %u on unit %d would not bind, leaving it out",
+                                      tex->name, i * 32 + bitpos);
+                    }
                 }
 
                 // early out
@@ -15442,8 +15449,10 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
     NSUInteger staging_pitch = ((w * bpp) + 255) & ~(NSUInteger)255;   // blit wants 256 byte alignment
     NSUInteger staging_size  = staging_pitch * h;
 
-    id<MTLBuffer> staging = [_device newBufferWithLength: staging_size
-                                                 options: MTLResourceStorageModeShared];
+    if (_readStaging.length < staging_size)
+        _readStaging = [_device newBufferWithLength: staging_size
+                                            options: MTLResourceStorageModeShared];
+    id<MTLBuffer> staging = _readStaging;
     if (!staging)
     {
         ctx->error_func(ctx, __FUNCTION__, GL_OUT_OF_MEMORY);

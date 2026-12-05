@@ -1551,6 +1551,8 @@ typedef struct PixelStore_t {
     GLint compressed_block_height;
     GLint compressed_block_depth;
     GLint compressed_block_size;
+    // APPLE_row_bytes: the row pitch in bytes, ahead of row_length and alignment. Zero means not in use.
+    GLint row_bytes;
 } PixelStore;
 
 /* GL 4.6 8.4.4 / 18.2: rows are row_length (or width) pixels wide padded up to
