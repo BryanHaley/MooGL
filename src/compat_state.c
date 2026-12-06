@@ -1396,7 +1396,7 @@ static bool setLegacyCap(GLMContext ctx, GLenum cap, GLboolean on)
 
 static void cEnable(GLMContext ctx, GLenum cap)
 {
-    if (setLegacyCap(ctx, cap, GL_TRUE))
+    if (setLegacyCap(ctx, cap, GL_TRUE) || mglCompatArbCap(ctx, cap, 1, NULL))
         return;
 
     if (cap == GL_VERTEX_PROGRAM_TWO_SIDE)
@@ -1410,7 +1410,7 @@ static void cEnable(GLMContext ctx, GLenum cap)
 
 static void cDisable(GLMContext ctx, GLenum cap)
 {
-    if (setLegacyCap(ctx, cap, GL_FALSE))
+    if (setLegacyCap(ctx, cap, GL_FALSE) || mglCompatArbCap(ctx, cap, 0, NULL))
         return;
 
     if (cap == GL_VERTEX_PROGRAM_TWO_SIDE)
@@ -1432,6 +1432,10 @@ static GLboolean cIsEnabled(GLMContext ctx, GLenum cap)
 
     if (bits)
         return (*bits & bit) != 0;
+
+    GLboolean arb;
+    if (mglCompatArbCap(ctx, cap, -1, &arb))
+        return arb;
 
     if (cap == GL_VERTEX_PROGRAM_TWO_SIDE)
         return C->two_side;
@@ -1466,6 +1470,10 @@ static int legacyGet(GLMContext ctx, GLenum pname, GLdouble *out)
     GLboolean is_on;
     int n = mglCompatEvalGet(ctx, pname, out);
 
+    if (n)
+        return n;
+
+    n = mglCompatArbGet(ctx, pname, out);
     if (n)
         return n;
 
@@ -1776,6 +1784,9 @@ static const char *compat_extensions[] = {
     "GL_EXT_framebuffer_blit",
     "GL_EXT_framebuffer_multisample",
     "GL_EXT_packed_depth_stencil",
+    "GL_ARB_vertex_program",
+    "GL_ARB_fragment_program",
+    "GL_ARB_fragment_program_shadow",
     "GL_ARB_shader_objects",
     "GL_ARB_vertex_shader",
     "GL_ARB_fragment_shader",
@@ -1800,6 +1811,9 @@ static const GLubyte *cGetString(GLMContext ctx, GLenum name)
 
     if (name == GL_SHADING_LANGUAGE_VERSION && ctx->reported_major == 2)
         return (const GLubyte *)"1.20";
+
+    if (name == 0x8874) // GL_PROGRAM_ERROR_STRING_ARB
+        return mglCompatArbErrorString(ctx);
 
     if (name != GL_EXTENSIONS)
         return C->next.get_string(ctx, name);
@@ -2019,6 +2033,7 @@ void mglCompatInit(GLMContext ctx)
         return;
 
     C->next = ctx->dispatch;
+    C->arb_error_pos = -1;
 
     setDefaults(ctx);
     installState(ctx);
@@ -2039,6 +2054,7 @@ void mglCompatFree(GLMContext ctx)
         return;
 
     mglCompatFreeArrays(ctx);
+    mglCompatFreeArb(ctx);
     mglCompatFreeFF(ctx);
     mglCompatFreeAttrib(ctx);
     mglCompatFreeRaster(ctx);

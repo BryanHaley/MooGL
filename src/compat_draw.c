@@ -475,7 +475,10 @@ static bool enterProgram(GLMContext ctx, GLenum mode, ProgramSwap *ps)
 
     if (STATE(program) == NULL && STATE(program_pipeline) == NULL)
     {
-        Program *ff = mglCompatFFProgram(ctx, mode);
+        Program *ff = mglCompatArbProgram(ctx);
+
+        if (ff == NULL)
+            ff = mglCompatFFProgram(ctx, mode);
 
         if (ff == NULL)
             return false;

@@ -334,17 +334,7 @@ void glStencilFuncSeparateATI(GLenum frontfunc, GLenum backfunc, GLint ref, GLui
     glStencilFuncSeparate(GL_BACK, backfunc, ref, mask);
 }
 
-// GL_ARB_vertex_program's programs, which MooGL does not have; the GLSL
-// calls of the same name without ARB are another thing entirely
-GLboolean glIsProgramARB(GLuint program)
-{
-    return GL_FALSE;
-}
 
-void glGetProgramivARB(GLenum target, GLenum pname, GLint *params)
-{
-    unsupported(__FUNCTION__);
-}
 
 // Apple-only calls with no published signature
 void glMultiDrawElementsIndirectAPPLE(void)
@@ -1125,10 +1115,6 @@ void glActiveStencilFaceEXT(GLenum face)
     unsupported(__FUNCTION__);
 }
 
-void glBindProgramARB(GLenum target, GLuint program)
-{
-    unsupported(__FUNCTION__);
-}
 
 void glBufferParameteriAPPLE(GLenum target, GLenum pname, GLint param)
 {
@@ -1270,10 +1256,6 @@ void glDeleteNamedStringARB(GLint namelen, const GLchar *name)
     unsupported(__FUNCTION__);
 }
 
-void glDeleteProgramsARB(GLsizei n, const GLuint *programs)
-{
-    unsupported(__FUNCTION__);
-}
 
 void glDepthBoundsEXT(GLclampd zmin, GLclampd zmax)
 {
@@ -1300,10 +1282,6 @@ void glFlushVertexArrayRangeAPPLE(GLsizei length, void *pointer)
     unsupported(__FUNCTION__);
 }
 
-void glGenProgramsARB(GLsizei n, GLuint *programs)
-{
-    unsupported(__FUNCTION__);
-}
 
 void glGetColorTable(GLenum target, GLenum format, GLenum type, void *table)
 {
@@ -1425,30 +1403,10 @@ void glGetNamedStringivARB(GLint namelen, const GLchar *name, GLenum pname, GLin
     unsupported(__FUNCTION__);
 }
 
-void glGetProgramEnvParameterdvARB(GLenum target, GLuint index, GLdouble *params)
-{
-    unsupported(__FUNCTION__);
-}
 
-void glGetProgramEnvParameterfvARB(GLenum target, GLuint index, GLfloat *params)
-{
-    unsupported(__FUNCTION__);
-}
 
-void glGetProgramLocalParameterdvARB(GLenum target, GLuint index, GLdouble *params)
-{
-    unsupported(__FUNCTION__);
-}
 
-void glGetProgramLocalParameterfvARB(GLenum target, GLuint index, GLfloat *params)
-{
-    unsupported(__FUNCTION__);
-}
 
-void glGetProgramStringARB(GLenum target, GLenum pname, void *string)
-{
-    unsupported(__FUNCTION__);
-}
 
 void glGetSeparableFilter(GLenum target, GLenum format, GLenum type, void *row, void *column, void *span)
 {
@@ -1544,60 +1502,16 @@ void glPointSizePointerAPPLE(GLenum type, GLsizei stride, const GLvoid *pointer)
     unsupported(__FUNCTION__);
 }
 
-void glProgramEnvParameter4dARB(GLenum target, GLuint index, GLdouble x, GLdouble y, GLdouble z, GLdouble w)
-{
-    unsupported(__FUNCTION__);
-}
 
-void glProgramEnvParameter4dvARB(GLenum target, GLuint index, const GLdouble *params)
-{
-    unsupported(__FUNCTION__);
-}
 
-void glProgramEnvParameter4fARB(GLenum target, GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
-{
-    unsupported(__FUNCTION__);
-}
 
-void glProgramEnvParameter4fvARB(GLenum target, GLuint index, const GLfloat *params)
-{
-    unsupported(__FUNCTION__);
-}
 
-void glProgramEnvParameters4fvEXT(GLenum target, GLuint index, GLsizei count, const GLfloat *params)
-{
-    unsupported(__FUNCTION__);
-}
 
-void glProgramLocalParameter4dARB(GLenum target, GLuint index, GLdouble x, GLdouble y, GLdouble z, GLdouble w)
-{
-    unsupported(__FUNCTION__);
-}
 
-void glProgramLocalParameter4dvARB(GLenum target, GLuint index, const GLdouble *params)
-{
-    unsupported(__FUNCTION__);
-}
 
-void glProgramLocalParameter4fARB(GLenum target, GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
-{
-    unsupported(__FUNCTION__);
-}
 
-void glProgramLocalParameter4fvARB(GLenum target, GLuint index, const GLfloat *params)
-{
-    unsupported(__FUNCTION__);
-}
 
-void glProgramLocalParameters4fvEXT(GLenum target, GLuint index, GLsizei count, const GLfloat *params)
-{
-    unsupported(__FUNCTION__);
-}
 
-void glProgramStringARB(GLenum target, GLenum format, GLsizei len, const void *string)
-{
-    unsupported(__FUNCTION__);
-}
 
 void glResetHistogram(GLenum target)
 {

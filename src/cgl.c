@@ -192,11 +192,13 @@ CGLError CGLChoosePixelFormat(const CGLPixelFormatAttribute *attribs, CGLPixelFo
                 }
                 p->profile = value;
                 break;
+            // Apple's CGL gives an ordinary format for this one since 10.7
+            case kCGLPFAFullScreen:
+                break;
             // MooGL has none of these, and a program that needs one would get
             // a context that quietly lacks it
             case kCGLPFAStereo:
             case kCGLPFAOffScreen:
-            case kCGLPFAFullScreen:
             case kCGLPFAPBuffer:
             case kCGLPFARemotePBuffer:
                 free(p);
@@ -341,12 +343,15 @@ static void freeContext(CGLContextObj ctx)
     free(ctx);
 }
 
+// As Apple's since 10.5: CGLClearDrawable and CGLReleaseContext, so a context
+// something else retained (AppKit's NSOpenGLContext does) lives on.
 CGLError CGLDestroyContext(CGLContextObj ctx)
 {
     if (ctx == NULL)
         return kCGLBadContext;
 
-    freeContext(ctx);
+    CGLClearDrawable(ctx);
+    CGLReleaseContext(ctx);
     return kCGLNoError;
 }
 

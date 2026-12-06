@@ -938,6 +938,8 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
 
         case 0x9143: RET_TYPE_CONST(type, MAX_DEBUG_MSG_LEN); break; // GL_MAX_DEBUG_MESSAGE_LENGTH
         case 0x9144: RET_TYPE_CONST(type, MAX_DEBUG_MESSAGES); break;   // GL_MAX_DEBUG_LOGGED_MESSAGES
+        case 0x0D10: case 0x0D11: case 0x0D12: case 0x0D13: // GL_MAP_COLOR, GL_MAP_STENCIL, GL_INDEX_SHIFT/OFFSET
+            RET_TYPE_CONST(type, 0); break;
 
         case 0x8E72: RET_TYPE_VAR(type, patch_vertices); break;       // GL_PATCH_VERTICES
         case 0x8E73: RET_TYPE_VAR_COUNT(type, patch_default_inner, 2); break; // GL_PATCH_DEFAULT_INNER_LEVEL

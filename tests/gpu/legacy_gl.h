@@ -120,4 +120,15 @@ void glDeleteObjectARB(GLhandleARB obj);
 void glBindBufferARB(GLenum target, GLuint buffer);
 void glGenBuffersARB(GLsizei n, GLuint *buffers);
 
+void glGenProgramsARB(GLsizei n, GLuint *programs);
+void glDeleteProgramsARB(GLsizei n, const GLuint *programs);
+void glBindProgramARB(GLenum target, GLuint program);
+void glProgramStringARB(GLenum target, GLenum format, GLsizei len, const void *string);
+void glProgramLocalParameter4fARB(GLenum target, GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
+void glProgramEnvParameter4fARB(GLenum target, GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
+#define GL_VERTEX_PROGRAM_ARB 0x8620
+#define GL_FRAGMENT_PROGRAM_ARB 0x8804
+#define GL_PROGRAM_FORMAT_ASCII_ARB 0x8875
+#define GL_PROGRAM_ERROR_POSITION_ARB 0x864B
+
 #endif /* legacy_gl_h */

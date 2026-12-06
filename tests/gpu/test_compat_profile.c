@@ -1931,3 +1931,111 @@ GPU_TEST(compat_profile, clip_vertex_clips_against_enabled_planes)
     CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
     closeCompat(c, &t);
 }
+
+GPU_TEST(compat_profile, arb_vertex_and_fragment_programs)
+{
+    // the shape of what Cg and Unity 4 emit
+    static const char *VP =
+        "!!ARBvp1.0\n"
+        "# a comment\n"
+        "PARAM c[6] = { program.local[0], state.matrix.mvp, program.local[1..1] };\n"
+        "TEMP R0;\n"
+        "DP4 result.position.x, vertex.position, c[1];\n"
+        "DP4 result.position.y, vertex.position, c[2];\n"
+        "DP4 result.position.z, vertex.position, c[3];\n"
+        "DP4 result.position.w, vertex.position, c[4];\n"
+        "MUL R0, vertex.color, c[0];\n"
+        "MOV result.color, R0;\n"
+        "MOV result.texcoord[0].xy, vertex.texcoord[0];\n"
+        "END\n";
+    static const char *FP =
+        "!!ARBfp1.0\n"
+        "OPTION ARB_precision_hint_fastest;\n"
+        "PARAM c[2] = { program.local[0], { 2 } };\n"
+        "TEMP R0;\n"
+        "TEX R0, fragment.texcoord[0], texture[0], 2D;\n"
+        "MUL R0, R0, fragment.color.primary;\n"
+        "MUL_SAT result.color.xyz, R0, c[1].x;\n"
+        "MOV result.color.w, c[0].w;\n"
+        "END\n";
+    static const char *ENV_FP =
+        "!!ARBfp1.0\n"
+        "PARAM e = program.env[3];\n"
+        "TEMP t;\n"
+        "SUB t, fragment.texcoord[0].x, 0.5;\n"
+        "KIL t.x;\n"
+        "MOV result.color, e;\n"
+        "END\n";
+    static const char *BAD = "!!ARBfp1.0\nMOV result.color, nothing;\nEND\n";
+    static const unsigned char white[4] = { 255, 255, 255, 255 };
+    MGLTestTarget t;
+    unsigned char px[4];
+    GLuint progs[3], tex;
+    GLint pos = 0;
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glEnable(GL_TEXTURE_2D);
+
+    glGenProgramsARB(3, progs);
+    glBindProgramARB(GL_VERTEX_PROGRAM_ARB, progs[0]);
+    glProgramStringARB(GL_VERTEX_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, (GLsizei)strlen(VP), VP);
+    glGetIntegerv(GL_PROGRAM_ERROR_POSITION_ARB, &pos);
+    CHECK_EQ_INT(pos, -1);
+    glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, progs[1]);
+    glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, (GLsizei)strlen(FP), FP);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    // colour 0.5 grey times local (1, 0.25, 0, 0.5), doubled and clamped
+    glProgramLocalParameter4fARB(GL_VERTEX_PROGRAM_ARB, 0, 1.0f, 0.25f, 0.0f, 0.5f);
+    glProgramLocalParameter4fARB(GL_FRAGMENT_PROGRAM_ARB, 0, 0, 0, 0, 1.0f);
+    glEnable(GL_VERTEX_PROGRAM_ARB);
+    glEnable(GL_FRAGMENT_PROGRAM_ARB);
+    glColor4f(0.5f, 0.5f, 0.5f, 1.0f);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 0); glVertex2f(-1, -1);
+    glTexCoord2f(1, 0); glVertex2f(1, -1);
+    glTexCoord2f(1, 1); glVertex2f(1, 1);
+    glTexCoord2f(0, 1); glVertex2f(-1, 1);
+    glEnd();
+    pixel(&t, W / 2, H / 2, px);
+    CHECK_MSG(IS(px, 255, 64, 0), "vertex and fragment program: %d %d %d", px[0], px[1], px[2]);
+
+    // a fragment program alone, over fixed-function vertices; KIL drops the left half
+    glDisable(GL_VERTEX_PROGRAM_ARB);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, progs[2]);
+    glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, (GLsizei)strlen(ENV_FP), ENV_FP);
+    glProgramEnvParameter4fARB(GL_FRAGMENT_PROGRAM_ARB, 3, 0, 0, 1.0f, 1.0f);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 0); glVertex2f(-1, -1);
+    glTexCoord2f(1, 0); glVertex2f(1, -1);
+    glTexCoord2f(1, 1); glVertex2f(1, 1);
+    glTexCoord2f(0, 1); glVertex2f(-1, 1);
+    glEnd();
+    pixel(&t, W - 4, H / 2, px);
+    CHECK_MSG(IS(px, 0, 0, 255), "fragment program alone: %d %d %d", px[0], px[1], px[2]);
+    pixel(&t, 4, H / 2, px);
+    CHECK_MSG(IS(px, 0, 0, 0), "KIL: %d %d %d", px[0], px[1], px[2]);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    // an error leaves the program as it was and says where
+    glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, (GLsizei)strlen(BAD), BAD);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
+    glGetIntegerv(GL_PROGRAM_ERROR_POSITION_ARB, &pos);
+    CHECK_MSG(pos > 10 && pos < (GLint)strlen(BAD), "error position %d", pos);
+
+    glDisable(GL_FRAGMENT_PROGRAM_ARB);
+    glDisable(GL_TEXTURE_2D);
+    glDeleteProgramsARB(3, progs);
+    glDeleteTextures(1, &tex);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}

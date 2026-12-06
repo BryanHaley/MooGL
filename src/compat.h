@@ -236,6 +236,18 @@ struct MGLCompat_t {
     MGLClientFrame *client_stack[MGL_ATTRIB_DEPTH];
     GLuint client_depth;
 
+    // --- ARB vertex and fragment programs (compat_arb.c), vertex first ---
+    struct MGLArbProgram_t **arb_objects;      // by name
+    GLuint arb_objects_cap, arb_next_name;
+    struct MGLArbProgram_t *arb_bound[2];
+    struct MGLArbProgram_t *arb_default[2];    // program 0's
+    GLboolean arb_enabled[2];
+    GLfloat arb_env[2][MGL_ARB_PARAMS][4];
+    GLint arb_error_pos;
+    char *arb_error;
+    struct MGLArbLink_t *arb_links;
+    GLuint arb_serial;                         // bumped when a string or parameter changes
+
     // --- the generated fixed-function programs ---
     MGLFFProgram *ff_programs;
     // a program of the application's that uses the old built-in uniforms
@@ -287,6 +299,17 @@ void mglCompatWriteBuiltins(GLMContext ctx, struct Program_t *prog);
 struct Buffer_t *mglCompatEdgeMasks(GLMContext ctx, GLintptr *offset);
 struct Buffer_t *mglCompatStreamBuffer(GLMContext ctx);
 void mglCompatFreeFF(GLMContext ctx);
+
+// compat_arb.c
+// the program for the enabled ARB programs with their parameters written,
+// or NULL when none is enabled
+struct Program_t *mglCompatArbProgram(GLMContext ctx);
+// glEnable (set 1), glDisable (0) or glIsEnabled (-1) of an ARB program
+// target; false for any other cap
+bool mglCompatArbCap(GLMContext ctx, GLenum cap, int set, GLboolean *out);
+int mglCompatArbGet(GLMContext ctx, GLenum pname, GLdouble *out);
+const GLubyte *mglCompatArbErrorString(GLMContext ctx);
+void mglCompatFreeArb(GLMContext ctx);
 
 // compat_immediate.c
 void mglCompatInstallImmediate(GLMContext ctx);
