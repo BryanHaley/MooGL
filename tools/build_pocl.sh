@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds MooCL: PoCL with its CPU drivers and the Metal driver, installed into
-# build/pocl/install (lib/libOpenCL.dylib, lib/pocl/ drivers, share/pocl/).
+# build/pocl/install (lib/libmoocl.dylib, lib/pocl/ drivers, share/pocl/).
 # Needs build/clspv (tools/build_clspv.sh) and SPIRV-Cross (tools/build_deps.sh).
 # LLVM_CONFIG picks the LLVM (18-23) PoCL compiles CPU kernels with; Homebrew's
 # llvm and lld do for development.
@@ -23,6 +23,7 @@ cmake -S "$root/submodules/pocl" -B "$out" -G Ninja \
     -DWITH_LLVM_CONFIG="$llvm_config" \
     -DSTATIC_LLVM=ON \
     -DENABLE_ICD=OFF \
+    -DPOCL_LIBRARY_NAME=moocl \
     -DENABLE_HOST_CPU_DEVICES=ON \
     -DENABLE_OPENCL_3_1=ON \
     -DENABLE_TESTS=OFF \
@@ -39,4 +40,5 @@ cmake -S "$root/submodules/pocl" -B "$out" -G Ninja \
     -DSPIRV_CROSS_LIBRARIES="${sc_libs#;}" > "$out.cmake.log" 2>&1 || { tail -30 "$out.cmake.log"; exit 1; }
 fi
 cmake --build "$out" -j "${JOBS:-8}"
-cmake --install "$out" > /dev/null
+# reinstalling makes install_name_tool complain about rpaths it already removed
+cmake --install "$out" > "$out.install.log" 2>&1 || { tail -20 "$out.install.log"; exit 1; }

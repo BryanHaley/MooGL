@@ -99,8 +99,8 @@ cp tools/sdk/GLUT/glut.h "$out/include/GLUT/"
 cp submodules/glu/include/GL/glu.h tools/sdk/GL/gl.h tools/sdk/GL/glext.h "$out/include/GL/"
 cp include/AGL/agl.h "$out/include/AGL/"
 cp -R submodules/OpenCL-Headers/CL "$out/include/"
-# MooCL: PoCL's libOpenCL, its drivers (CPU and Metal, with clspv) and kernel library
-cp -a build/pocl/install/lib/libOpenCL*.dylib "$out/lib/"
+# MooCL: libmoocl (PoCL), its drivers (CPU and Metal, with clspv) and kernel library
+cp -a build/pocl/install/lib/libmoocl*.dylib "$out/lib/"
 cp -R build/pocl/install/lib/pocl "$out/lib/"
 mkdir -p "$out/share"
 cp -R build/pocl/install/share/pocl "$out/share/"

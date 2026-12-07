@@ -16,7 +16,7 @@ cmake -S "$root/submodules/OpenCL-CTS" -B "$out" -G Ninja \
     -DCMAKE_C_FLAGS="-I$root/tests/cl/apple-headers" \
     -DSPIRV_INCLUDE_DIR="$root/submodules/SPIRV-Headers" \
     -DCL_LIB_DIR="$root/build/pocl/install/lib" \
-    -DOPENCL_LIBRARIES=OpenCL \
+    -DOPENCL_LIBRARIES=moocl \
     -DCMAKE_BUILD_RPATH="$root/build/pocl/install/lib" > "$out.cmake.log" 2>&1 || { tail -20 "$out.cmake.log"; exit 1; }
 # test_compiler assembles and checks SPIR-V while building, with clspv's SPIRV-Tools
 cmake --build "$root/build/clspv" --target spirv-as spirv-val > /dev/null

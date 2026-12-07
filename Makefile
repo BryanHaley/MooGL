@@ -452,7 +452,7 @@ opencl: $(clspv_lib) $(spirv_cross_archives)
 $(mcl_test_exe): tests/cl/test_cl.c
 	@mkdir -p $(dir $@)
 	$(CC) -Wall -g -O1 -arch $(shell uname -m) -Isubmodules/OpenCL-Headers -o $@ $< \
-	  -L$(mcl_dir)/lib -lOpenCL -Wl,-rpath,$(CURDIR)/$(mcl_dir)/lib
+	  -L$(mcl_dir)/lib -lmoocl -Wl,-rpath,$(CURDIR)/$(mcl_dir)/lib
 
 cl-test: opencl $(mcl_test_exe)
 	MCL_DEVICE=gpu $(mcl_test_exe) $(T)
