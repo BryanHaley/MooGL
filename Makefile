@@ -193,13 +193,13 @@ $(version_h): FORCE
 
 $(build_core_dir)/src/get.o $(build_core_dir)/src/es_context.o: $(version_h)
 
-# OGL_ES and MGL_NO_COMPAT change the context's layout, so a change to either
-# rebuilds everything that reads it
+# OGL_ES, MGL_NO_COMPAT and OPENCL change what the core compiles, so a change
+# to any of them rebuilds everything that reads it
 flags_stamp := $(build_dir)/.flags
 
 $(flags_stamp): FORCE
 	@mkdir -p $(dir $@)
-	@echo '$(es_flags) $(MGL_NO_COMPAT)' > $@.tmp
+	@echo '$(es_flags) $(MGL_NO_COMPAT) $(OPENCL)' > $@.tmp
 	@cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@
 
 $(mgl_core_objs) $(mgl_core_arc_objs) $(mgl_core_obj): $(flags_stamp)
@@ -428,7 +428,41 @@ $(imgui_lib): $(imgui_srcs) $(sdl2_lib)
 	done
 	libtool -static -o $@ $(build_dir)/imgui/*.o
 
-lib: $(mgl_lib) $(fw_bin) $(build_dir)/libglfw.dylib $(fsr2_lib) $(sdl2_lib) $(sdl3_lib) $(sfml3_lib) $(sfml2_lib) $(raylib_lib) $(imgui_lib) $(glut_lib) $(glu_lib)
+# --- MooCL: OpenCL through PoCL, with PoCL's CPU drivers and a Metal driver ---
+# OPENCL=0 leaves it out. The Metal driver compiles OpenCL C with clspv
+# (libclspv_core.dylib, with its own LLVM) and SPIRV-Cross. tools/build_clspv.sh
+# builds clspv the first time; tools/build_pocl.sh builds and installs PoCL.
+OPENCL ?= 1
+mcl_dir := build/pocl/install
+clspv_lib := build/clspv/lib/libclspv_core.dylib
+mcl_test_exe := $(build_dir)/mcl_tests
+
+ifeq ($(OPENCL),1)
+CFLAGS += -DMGL_OPENCL
+endif
+
+$(clspv_lib):
+	tools/fetch_clspv_deps.sh
+	tools/build_clspv.sh
+
+# PoCL's own build is incremental, so this always hands over to it
+opencl: $(clspv_lib) $(spirv_cross_archives)
+	tools/build_pocl.sh
+
+$(mcl_test_exe): tests/cl/test_cl.c
+	@mkdir -p $(dir $@)
+	$(CC) -Wall -g -O1 -arch $(shell uname -m) -Isubmodules/OpenCL-Headers -o $@ $< \
+	  -L$(mcl_dir)/lib -lOpenCL -Wl,-rpath,$(CURDIR)/$(mcl_dir)/lib
+
+cl-test: opencl $(mcl_test_exe)
+	MCL_DEVICE=gpu $(mcl_test_exe) $(T)
+	MCL_DEVICE=cpu $(mcl_test_exe) $(T)
+
+# the curated OpenCL-CTS tests; tools/build_cl_cts.sh builds them
+cl-cts: opencl
+	tools/run_cl_cts.sh $(T)
+
+lib: $(mgl_lib) $(fw_bin) $(build_dir)/libglfw.dylib $(fsr2_lib) $(sdl2_lib) $(sdl3_lib) $(sfml3_lib) $(sfml2_lib) $(raylib_lib) $(imgui_lib) $(glut_lib) $(glu_lib) $(if $(filter 1,$(OPENCL)),opencl)
 
 toolchain: $(mgl_toolchain_lib)
 
@@ -681,6 +715,6 @@ clean:
 	rm -f libmoogl.dylib
 	rm -f libglfw.dylib
 
-.PHONY: default test tests cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
+.PHONY: default test tests cl-test cl-cts opencl cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
 
 -include $(deps)
