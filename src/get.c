@@ -20,6 +20,8 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "glm_context.h"
 #include "mgl_log.h"
 #include "pixel_utils.h"
@@ -1220,9 +1222,56 @@ static const char * const mgl_extensions[] = {
 
 static const GLuint mgl_num_extensions = (GLuint)(sizeof(mgl_extensions)/sizeof(mgl_extensions[0]));
 
+// For trying an app's paths for an older GL: MGL_GL_VERSION=4.1 reports that
+// version at most, and MGL_HIDE_EXTENSIONS (names, comma or space separated)
+// leaves those extensions out.
+void mglReportedVersion(int *major, int *minor)
+{
+    static int maj = -1, min;
+    if (maj < 0)
+    {
+        const char *v = getenv("MGL_GL_VERSION");
+        maj = 4, min = 6;
+        if (v && sscanf(v, "%d.%d", &maj, &min) != 2)
+            maj = 4, min = 6;
+        if (maj > 4 || (maj == 4 && min > 6))
+            maj = 4, min = 6;
+    }
+    *major = maj;
+    *minor = min;
+}
+
+bool mglExtensionHidden(const char *name)
+{
+    const char *list = getenv("MGL_HIDE_EXTENSIONS");
+    size_t n = strlen(name);
+    for (const char *p = list ? strstr(list, name) : NULL; p; p = strstr(p + 1, name))
+        if ((p == list || p[-1] == ',' || p[-1] == ' ') && (p[n] == 0 || p[n] == ',' || p[n] == ' '))
+            return true;
+    return false;
+}
+
+// the extensions not hidden, in order
+static const char **shown_extensions(GLuint *count)
+{
+    static const char *shown[sizeof(mgl_extensions) / sizeof(mgl_extensions[0])];
+    static GLuint nshown, done;
+    if (!done)
+    {
+        for (GLuint i = 0; i < mgl_num_extensions; i++)
+            if (!mglExtensionHidden(mgl_extensions[i]))
+                shown[nshown++] = mgl_extensions[i];
+        done = 1;
+    }
+    *count = nshown;
+    return shown;
+}
+
 GLuint mglNumExtensions(void)
 {
-    return mgl_num_extensions;
+    GLuint n;
+    shown_extensions(&n);
+    return n;
 }
 
 const GLubyte *mglGetString(GLMContext ctx, GLenum name)
@@ -1236,10 +1285,19 @@ const GLubyte *mglGetString(GLMContext ctx, GLenum name)
             return (const GLubyte *)"MGL";
 
         case GL_VERSION:
-            return (const GLubyte *)"4.6.0 MooGL " MOOGL_VERSION;
-
         case GL_SHADING_LANGUAGE_VERSION:
-            return (const GLubyte *)"4.60";
+        {
+            static char version[64], glsl[8];
+            int major, minor;
+            mglReportedVersion(&major, &minor);
+            if (!version[0])
+            {
+                snprintf(version, sizeof version, "%d.%d%s MooGL " MOOGL_VERSION, major, minor,
+                         major == 4 && minor == 6 ? ".0" : "");
+                snprintf(glsl, sizeof glsl, "%d.%d0", major, minor);
+            }
+            return (const GLubyte *)(name == GL_VERSION ? version : glsl);
+        }
 
         default:
             ERROR_RETURN_VALUE(GL_INVALID_ENUM, NULL);
@@ -1252,12 +1310,16 @@ const GLubyte *mglGetStringi(GLMContext ctx, GLenum name, GLuint index)
     switch(name)
     {
         case GL_EXTENSIONS:
-            ERROR_CHECK_RETURN_VALUE(index < mgl_num_extensions, GL_INVALID_VALUE, NULL);
-            return (const GLubyte *)mgl_extensions[index];
+        {
+            GLuint n;
+            const char **shown = shown_extensions(&n);
+            ERROR_CHECK_RETURN_VALUE(index < n, GL_INVALID_VALUE, NULL);
+            return (const GLubyte *)shown[index];
+        }
 
         case GL_SHADING_LANGUAGE_VERSION:
             ERROR_CHECK_RETURN_VALUE(index == 0, GL_INVALID_VALUE, NULL);
-            return (const GLubyte *)"4.60";
+            return mglGetString(ctx, GL_SHADING_LANGUAGE_VERSION);
 
         // no SPIR-V extensions, so every index is out of range
         case GL_SPIR_V_EXTENSIONS:

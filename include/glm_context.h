@@ -934,7 +934,7 @@ bool mglOpaqueStructUniformName(const char *gl_name, char *out, size_t size);
 bool mglOpaqueStructGLName(const char *flat, char *out, size_t size);
 int mglOpaqueStructGLNameAt(const char *flat, const int *idx, char *out, size_t size);
 int mglOpaqueStructTakeSizes(char *flat, int *dims, int max);
-void  mglForgetBufferTexture(GLuint texture);
+void  mglForgetBufferTexture(const Texture *texture);
 void  mglForgetObjectLabel(GLMContext ctx, GLenum identifier, GLuint name, const void *ptr);
 void  mglForgetContextLabels(GLMContext ctx);
 void  mtlReleaseRetained(void *obj);

@@ -23,6 +23,7 @@
 #include <string.h>
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 static const char *CS =
     "#version 460 core\n"
@@ -372,4 +373,53 @@ GPU_TEST(buffer_texture, an_rgb32_buffer_reads_three_channels_and_one)
     glDeleteTextures(1, &tex);
     glDeleteBuffers(1, &buf);
     glDeleteProgram(prog);
+}
+
+extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
+
+// Contexts that don't share give out the same texture names, and a buffer
+// texture's binding was kept by name for the whole process: deleting texture 1
+// in one context dropped another context's texture 1 from its buffer (the sim's
+// Core Animation contexts did this to SuperTuxKart's skinning texture).
+GPU_TEST(buffer_texture, another_context_with_the_same_name_leaves_it_alone)
+{
+    static const GLfloat texels[4] = { 1, 2, 3, 4 };
+    GLMContext mine = MGLgetCurrentContext();
+    GLuint tex = 0, buf = 0;
+    GLint store = 0;
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_TEXTURE_BUFFER, buf);
+    glBufferData(GL_TEXTURE_BUFFER, sizeof texels, texels, GL_STATIC_DRAW);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, buf);
+
+    GLMContext other = createGLMContext(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT,
+                                        GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE);
+    CHECK(other != NULL);
+    if (!other)
+        return;
+    MGLsetCurrentContext(other);
+    CppCreateMGLRendererHeadless(other);
+    GLuint same = 0, theirs = 0;
+    for (int i = 0; i < 4096 && same < tex; i++) // to the same name, past what earlier tests left
+        glGenTextures(1, &same);
+    glGenBuffers(1, &theirs);
+    glBindBuffer(GL_TEXTURE_BUFFER, theirs);
+    glBufferData(GL_TEXTURE_BUFFER, sizeof texels, texels, GL_STATIC_DRAW);
+    glBindTexture(GL_TEXTURE_BUFFER, same);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, theirs);
+    glDeleteTextures(1, &same);
+    MGLsetCurrentContext(mine);
+    destroyGLMContext(other);
+
+    CHECK_MSG(same == tex, "the other context's texture is %u, this one's %u", same, tex);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glGetTexLevelParameteriv(GL_TEXTURE_BUFFER, 0, GL_TEXTURE_BUFFER_DATA_STORE_BINDING, &store);
+    CHECK_MSG(store == (GLint)buf, "texture %u reads buffer %d, not %u", tex, store, buf);
+
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &buf);
 }

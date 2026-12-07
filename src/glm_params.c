@@ -27,6 +27,8 @@ GLuint mglNumExtensions(void);
 
 #include <string.h>
 
+void mglReportedVersion(int *major, int *minor);
+
 typedef struct GLMContextRec_t *GLMContext;
 
 // What Apple's 4.1 core driver answered for each of the queries below, on
@@ -324,11 +326,7 @@ void getMacOSDefaults(GLMContext glm_ctx)
     glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&glm_ctx->state.var.pixel_unpack_buffer_binding);
     glGetIntegerv(GL_MAX_CLIP_DISTANCES,&glm_ctx->state.var.max_clip_distances);
 
-    //glGetIntegerv(GL_MAJOR_VERSION,&glm_ctx->state.var.major_version);
-    glm_ctx->state.var.major_version = 4;
-
-    //glGetIntegerv(GL_MINOR_VERSION,&glm_ctx->state.var.minor_version);
-    glm_ctx->state.var.minor_version = 6;
+    mglReportedVersion(&glm_ctx->state.var.major_version, &glm_ctx->state.var.minor_version);
     glm_ctx->state.var.num_extensions = mglNumExtensions();
 
     glGetIntegerv(GL_CONTEXT_FLAGS,&glm_ctx->state.var.context_flags);

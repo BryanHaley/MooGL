@@ -74,7 +74,7 @@ static bool is_valid_texbuffer_format(GLenum internalformat)
 #define MAX_BUFFER_TEXTURE_BINDINGS 128
 
 typedef struct BufferTextureBinding_t {
-    GLuint      texture;        /* texture object name */
+    const Texture *texture;     /* by object: names repeat across contexts that don't share */
     GLuint      buffer;         /* buffer object name (0 = detached) */
     GLenum      internalformat;
     GLintptr    offset;         /* byte offset into the buffer */
@@ -84,7 +84,7 @@ typedef struct BufferTextureBinding_t {
 
 static BufferTextureBinding s_buf_tex_bindings[MAX_BUFFER_TEXTURE_BINDINGS];
 
-static BufferTextureBinding *find_buf_tex_binding(GLuint texture)
+static BufferTextureBinding *find_buf_tex_binding(const Texture *texture)
 {
     for (int i = 0; i < MAX_BUFFER_TEXTURE_BINDINGS; i++)
         if (s_buf_tex_bindings[i].in_use && s_buf_tex_bindings[i].texture == texture)
@@ -93,7 +93,7 @@ static BufferTextureBinding *find_buf_tex_binding(GLuint texture)
     return NULL;
 }
 
-static BufferTextureBinding *alloc_buf_tex_binding(GLuint texture)
+static BufferTextureBinding *alloc_buf_tex_binding(const Texture *texture)
 {
     BufferTextureBinding *bt = find_buf_tex_binding(texture);
     if (bt)
@@ -117,9 +117,9 @@ static BufferTextureBinding *alloc_buf_tex_binding(GLuint texture)
     return NULL;
 }
 
-// a deleted texture's entry goes, or a later texture given the same name
+// a deleted texture's entry goes, or a later texture at the same address
 // inherits it, and the fixed table fills after 128 buffer textures
-void mglForgetBufferTexture(GLuint texture)
+void mglForgetBufferTexture(const Texture *texture)
 {
     BufferTextureBinding *bt = find_buf_tex_binding(texture);
 
@@ -136,7 +136,7 @@ static void tex_buffer_impl(GLMContext ctx, Texture *tex, GLenum internalformat,
     /* detach path: buffer 0 unbinds the storage */
     if (buffer == 0)
     {
-        BufferTextureBinding *bt = find_buf_tex_binding(tex->name);
+        BufferTextureBinding *bt = find_buf_tex_binding(tex);
         if (bt)
         {
             bt->buffer = 0;
@@ -218,7 +218,7 @@ static void tex_buffer_impl(GLMContext ctx, Texture *tex, GLenum internalformat,
     }
 
     /* store the binding in the side table */
-    BufferTextureBinding *bt = alloc_buf_tex_binding(tex->name);
+    BufferTextureBinding *bt = alloc_buf_tex_binding(tex);
     if (!bt)
     {
         ERROR_RETURN(GL_OUT_OF_MEMORY);
@@ -257,7 +257,7 @@ static void tex_buffer_impl(GLMContext ctx, Texture *tex, GLenum internalformat,
 bool mglBufferTextureSource(GLMContext ctx, const Texture *tex, Buffer **buf,
                             GLintptr *offset, GLsizeiptr *size)
 {
-    BufferTextureBinding *bt = find_buf_tex_binding(tex->name);
+    BufferTextureBinding *bt = find_buf_tex_binding(tex);
 
     if (bt == NULL || bt->buffer == 0)
         return false;
@@ -277,7 +277,7 @@ bool mglBufferTextureSource(GLMContext ctx, const Texture *tex, Buffer **buf,
 // buffer range it views
 bool mglBufferTextureLevelParam(GLMContext ctx, const Texture *tex, GLenum pname, GLint *out)
 {
-    BufferTextureBinding *bt = find_buf_tex_binding(tex->name);
+    BufferTextureBinding *bt = find_buf_tex_binding(tex);
     GLenum format = bt ? bt->internalformat : GL_RGBA8;
     Buffer *buf = NULL;
     GLintptr offset = 0;

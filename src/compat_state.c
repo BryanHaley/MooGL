@@ -1780,6 +1780,7 @@ static const char *compat_extensions[] = {
     "GL_APPLE_texture_range",
     "GL_APPLE_ycbcr_422",
     "GL_APPLE_packed_pixels",
+    "GL_APPLE_fence", // Core Animation's renderer frees an image's texture only once it can wait for it
     "GL_EXT_framebuffer_object",
     "GL_EXT_framebuffer_blit",
     "GL_EXT_framebuffer_multisample",
@@ -1802,12 +1803,40 @@ static const char *compat_extensions[] = {
 
 GLuint mglNumExtensions(void);
 const GLubyte *mglGetStringi(GLMContext ctx, GLenum name, GLuint index);
+void mglReportedVersion(int *major, int *minor);
+bool mglExtensionHidden(const char *name);
+
+// the compatibility extensions not hidden by MGL_HIDE_EXTENSIONS, in order
+static const char **shown_compat(GLuint *count)
+{
+    static const char *shown[COMPAT_EXTENSIONS];
+    static GLuint nshown, done;
+    if (!done)
+    {
+        for (GLuint i = 0; i < COMPAT_EXTENSIONS; i++)
+            if (!mglExtensionHidden(compat_extensions[i]))
+                shown[nshown++] = compat_extensions[i];
+        done = 1;
+    }
+    *count = nshown;
+    return shown;
+}
 
 static const GLubyte *cGetString(GLMContext ctx, GLenum name)
 {
+    if (name == GL_VERSION && ctx->reported_major == 2)
+        return (const GLubyte *)"2.1 MooGL " MOOGL_VERSION;
+
     if (name == GL_VERSION)
-        return ctx->reported_major == 2 ? (const GLubyte *)"2.1 MooGL " MOOGL_VERSION
-                                        : (const GLubyte *)"4.6.0 Compatibility Profile MooGL " MOOGL_VERSION;
+    {
+        static char version[64];
+        int major, minor;
+        mglReportedVersion(&major, &minor);
+        if (!version[0])
+            snprintf(version, sizeof version, "%d.%d%s Compatibility Profile MooGL " MOOGL_VERSION, major, minor,
+                     major == 4 && minor == 6 ? ".0" : "");
+        return (const GLubyte *)version;
+    }
 
     if (name == GL_SHADING_LANGUAGE_VERSION && ctx->reported_major == 2)
         return (const GLubyte *)"1.20";
@@ -1826,16 +1855,19 @@ static const GLubyte *cGetString(GLMContext ctx, GLenum name)
         for (GLuint i = 0; i < core; i++)
             len += strlen((const char *)mglGetStringi(ctx, GL_EXTENSIONS, i)) + 1;
 
-        for (GLuint i = 0; i < COMPAT_EXTENSIONS; i++)
-            len += strlen(compat_extensions[i]) + 1;
+        GLuint ncompat;
+        const char **compat = shown_compat(&ncompat);
+
+        for (GLuint i = 0; i < ncompat; i++)
+            len += strlen(compat[i]) + 1;
 
         C->extension_string = (char *)calloc(1, len);
         if (C->extension_string == NULL)
             return (const GLubyte *)"";
 
-        for (GLuint i = 0; i < COMPAT_EXTENSIONS; i++)
+        for (GLuint i = 0; i < ncompat; i++)
         {
-            strcat(C->extension_string, compat_extensions[i]);
+            strcat(C->extension_string, compat[i]);
             strcat(C->extension_string, " ");
         }
 
@@ -1855,8 +1887,10 @@ static const GLubyte *cGetStringi(GLMContext ctx, GLenum name, GLuint index)
 
     if (name == GL_EXTENSIONS && index >= core)
     {
-        ERROR_CHECK_RETURN_VALUE(index - core < COMPAT_EXTENSIONS, GL_INVALID_VALUE, NULL);
-        return (const GLubyte *)compat_extensions[index - core];
+        GLuint ncompat;
+        const char **compat = shown_compat(&ncompat);
+        ERROR_CHECK_RETURN_VALUE(index - core < ncompat, GL_INVALID_VALUE, NULL);
+        return (const GLubyte *)compat[index - core];
     }
 
     return C->next.get_stringi(ctx, name, index);
@@ -1864,7 +1898,9 @@ static const GLubyte *cGetStringi(GLMContext ctx, GLenum name, GLuint index)
 
 GLint mglCompatNumExtensions(GLMContext ctx)
 {
-    return (GLint)(mglNumExtensions() + COMPAT_EXTENSIONS);
+    GLuint ncompat;
+    shown_compat(&ncompat);
+    return (GLint)(mglNumExtensions() + ncompat);
 }
 
 // --- set up --------------------------------------------------------------------

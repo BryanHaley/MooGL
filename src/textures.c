@@ -760,7 +760,7 @@ void mglDeleteTextures(GLMContext ctx, GLsizei n, const GLuint *textures)
 
             deleteHashElement(&SHARED(texture_table), name);
             mglForgetObjectLabel(ctx, GL_TEXTURE, name, NULL);
-            mglForgetBufferTexture(name);
+            mglForgetBufferTexture(tex);
 
             if (held)
                 ;
