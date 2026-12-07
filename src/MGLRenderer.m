@@ -5006,10 +5006,12 @@ static MTLColorWriteMask writeMaskFor(MTLPixelFormat f, MTLColorWriteMask m)
 // there is no window, made on first use the way a draw would make it
 - (id<MTLTexture>) defaultSurface
 {
-    // a window resized or moved since the last draw into it
-    if (_lastDefaultTarget != nil && _layer != nil && ![self isHeadless])
+    // a window resized or moved since the last draw into it, or a headless
+    // framebuffer resized (mtlSetHeadlessSize has set its size)
+    if (_lastDefaultTarget != nil && _layer != nil)
     {
-        [self syncLayerSize];
+        if (![self isHeadless])
+            [self syncLayerSize];
 
         for (int i = 0; i < _MAX_DRAW_BUFFERS; i++)
         {
@@ -14033,6 +14035,37 @@ void mtlSetSublayerView(GLMContext glm_ctx, void *view)
 // CGLSetOffScreen: a headless default framebuffer the size of the client's
 // memory. GL sizes the viewport and scissor box to it the first time, as when a
 // context is first attached to a window.
+// MGL_CAPTURE=file.gputrace: a Metal capture of MGL_CAPTURE_FRAMES frames (default 1)
+// from frame MGL_CAPTURE_AT (default 1), counted by CGLFlushDrawable. Metal also
+// needs MTL_CAPTURE_ENABLED=1 outside Xcode. Read it with gpudebug.
+void mtlCaptureFrameTick(void)
+{
+    static long frame, at = -1, frames;
+    static NSString *path;
+    if (at < 0) {
+        const char *p = getenv("MGL_CAPTURE");
+        at = p && getenv("MGL_CAPTURE_AT") ? atol(getenv("MGL_CAPTURE_AT")) : 1;
+        frames = p && getenv("MGL_CAPTURE_FRAMES") ? atol(getenv("MGL_CAPTURE_FRAMES")) : 1;
+        path = p ? [[NSString alloc] initWithUTF8String:p] : nil;
+    }
+    if (!path)
+        return;
+    frame++;
+    MTLCaptureManager *m = MTLCaptureManager.sharedCaptureManager;
+    if (frame == at) {
+        MTLCaptureDescriptor *d = [[MTLCaptureDescriptor alloc] init];
+        d.destination = MTLCaptureDestinationGPUTraceDocument;
+        d.outputURL = [NSURL fileURLWithPath:path];
+        d.captureObject = MTLCreateSystemDefaultDevice();
+        NSError *e = nil;
+        if (![m startCaptureWithDescriptor:d error:&e])
+            NSLog(@"MGL: capture to %@ failed: %@", path, e);
+    } else if (frame == at + frames && m.isCapturing) {
+        [m stopCapture];
+        NSLog(@"MGL: captured frames %ld to %ld in %@", at, at + frames - 1, path);
+    }
+}
+
 void mtlSetHeadlessSize(GLMContext glm_ctx, int width, int height)
 {
     @autoreleasepool {

@@ -516,14 +516,17 @@ bool mglDrawFramebufferComplete(GLMContext ctx)
 // colour attachment 0's texture whether or not there was one.
 GLenum  mglCheckFramebufferStatus(GLMContext ctx, GLenum target)
 {
+    if (target != GL_FRAMEBUFFER && target != GL_DRAW_FRAMEBUFFER && target != GL_READ_FRAMEBUFFER)
+        ERROR_RETURN_VALUE(GL_INVALID_ENUM, 0);
+
     Framebuffer *fbo = currentFBOForType(ctx, target);
     const FBOAttachment *all[MAX_COLOR_ATTACHMENTS + 2];
     GLenum points[MAX_COLOR_ATTACHMENTS + 2];
     int n = 0;
 
-    // the default framebuffer is always complete; a bad target returns 0
+    // the default framebuffer is always complete
     if (!fbo)
-        return (ctx->state.error == GL_INVALID_ENUM) ? 0 : GL_FRAMEBUFFER_COMPLETE;
+        return GL_FRAMEBUFFER_COMPLETE;
 
     for (int i = 0; i < MAX_COLOR_ATTACHMENTS && i < STATE(max_color_attachments); i++)
         if (attachmentUsed(&fbo->color_attachments[i]))

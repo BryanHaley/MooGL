@@ -80,6 +80,7 @@ bool mglCGLTexImageIOSurface(GLMContext ctx, GLenum target, GLenum internal_form
                              GLsizei height, GLenum format, GLenum type, IOSurfaceRef surface, GLuint plane);
 void mglCGLDeviceInfo(uint64_t *registry_id, uint64_t *memory);
 void mtlSetHeadlessSize(GLMContext glm_ctx, int width, int height);
+void mtlCaptureFrameTick(void);
 
 #define MGL_BGRA                        0x80E1
 #define MGL_UNSIGNED_INT_8_8_8_8_REV    0x8367
@@ -399,6 +400,7 @@ CGLError CGLFlushDrawable(CGLContextObj ctx)
 {
     if (ctx == NULL)
         return kCGLBadContext;
+    mtlCaptureFrameTick();
 
     // offscreen, the frame goes to the application's memory, bottom row last:
     // the default framebuffer's, whatever the application has bound to read

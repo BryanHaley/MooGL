@@ -283,6 +283,8 @@ static bool storageHint(GLMContext ctx, GLenum target, GLint value)
 
 static void cTexParameteri(GLMContext ctx, GLenum target, GLenum pname, GLint param)
 {
+    if (pname == GL_TEXTURE_MINIMIZE_STORAGE_APPLE)
+        return;
     if (pname == GL_TEXTURE_STORAGE_HINT_APPLE && storageHint(ctx, target, param))
         return;
     if (pname == MGL_GENERATE_MIPMAP && generateMipmapParam(ctx, target, param))
@@ -293,6 +295,8 @@ static void cTexParameteri(GLMContext ctx, GLenum target, GLenum pname, GLint pa
 
 static void cTexParameterf(GLMContext ctx, GLenum target, GLenum pname, GLfloat param)
 {
+    if (pname == GL_TEXTURE_MINIMIZE_STORAGE_APPLE)
+        return;
     if (pname == GL_TEXTURE_STORAGE_HINT_APPLE && storageHint(ctx, target, (GLint)param))
         return;
     if (pname == MGL_GENERATE_MIPMAP && generateMipmapParam(ctx, target, (GLint)param))
@@ -303,6 +307,8 @@ static void cTexParameterf(GLMContext ctx, GLenum target, GLenum pname, GLfloat 
 
 static void cTexParameteriv(GLMContext ctx, GLenum target, GLenum pname, const GLint *params)
 {
+    if (pname == GL_TEXTURE_MINIMIZE_STORAGE_APPLE)
+        return;
     if (pname == GL_TEXTURE_STORAGE_HINT_APPLE && params && storageHint(ctx, target, params[0]))
         return;
     if (pname == MGL_GENERATE_MIPMAP && params && generateMipmapParam(ctx, target, params[0]))
@@ -313,6 +319,8 @@ static void cTexParameteriv(GLMContext ctx, GLenum target, GLenum pname, const G
 
 static void cTexParameterfv(GLMContext ctx, GLenum target, GLenum pname, const GLfloat *params)
 {
+    if (pname == GL_TEXTURE_MINIMIZE_STORAGE_APPLE)
+        return;
     if (pname == GL_TEXTURE_STORAGE_HINT_APPLE && params && storageHint(ctx, target, (GLint)params[0]))
         return;
     if (pname == MGL_GENERATE_MIPMAP && params && generateMipmapParam(ctx, target, (GLint)params[0]))
