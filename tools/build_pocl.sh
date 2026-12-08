@@ -2,13 +2,18 @@
 # Builds MooCL: PoCL with its CPU drivers and the Metal driver, installed into
 # build/pocl/install (lib/libmoocl.dylib, lib/pocl/ drivers, share/pocl/).
 # Needs build/clspv (tools/build_clspv.sh) and SPIRV-Cross (tools/build_deps.sh).
-# LLVM_CONFIG picks the LLVM (18-23) PoCL compiles CPU kernels with; Homebrew's
-# llvm and lld do for development.
+# PoCL's CPU compiler links statically to the LLVM, clang and lld that
+# tools/build_clspv.sh builds, so nothing points into Homebrew.
+# The platform is named Apple, as Apple's OpenCL is: apps such as darktable
+# only turn on platforms they know by name. ICD support needs no loader to
+# build, only to run PoCL's own tests, so the loader check is skipped.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$root/build/pocl
-llvm_config=${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}
-lld_include=${LLD_INCLUDE:-/opt/homebrew/opt/lld/include}
+llvm_build=$root/build/clspv/third_party/llvm
+llvm_src=$root/submodules/clspv/third_party/llvm
+# clang finds the macOS SDK through this; this LLVM has no default sysroot
+export SDKROOT=${SDKROOT:-$(xcrun --show-sdk-path)}
 sc=$root/submodules/SPIRV-Cross/build
 sc_libs=""
 for l in c msl glsl hlsl cpp reflect util core; do
@@ -20,18 +25,24 @@ if [ ! -f "$out/build.ninja" ] || [ "$0" -nt "$out/build.ninja" ]; then
 cmake -S "$root/submodules/pocl" -B "$out" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$out/install" \
-    -DWITH_LLVM_CONFIG="$llvm_config" \
+    -DWITH_LLVM_CONFIG="$llvm_build/bin/llvm-config" \
     -DSTATIC_LLVM=ON \
-    -DENABLE_ICD=OFF \
+    -DENABLE_ICD=ON \
+    -DDEFAULT_ENABLE_ICD=ON \
+    -DENABLE_POCLCC=OFF \
     -DPOCL_LIBRARY_NAME=moocl \
+    -DPOCL_PLATFORM_NAME=Apple \
+    -DPOCL_PLATFORM_VENDOR="The MooGL Project" \
     -DENABLE_HOST_CPU_DEVICES=ON \
-    -DENABLE_OPENCL_3_1=ON \
     -DENABLE_TESTS=OFF \
     -DENABLE_EXAMPLES=OFF \
     -DHOST_CPU_CACHELINE_SIZE=128 \
-    -DCMAKE_CXX_FLAGS="-I$lld_include" \
-    -DCMAKE_SHARED_LINKER_FLAGS="-L/opt/homebrew/lib -lxcselect" \
-    -DCMAKE_EXE_LINKER_FLAGS="-L/opt/homebrew/lib -lxcselect" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}" \
+    -DCMAKE_CXX_FLAGS="-I$llvm_src/lld/include -I$llvm_src/clang/include -I$llvm_build/tools/clang/include" \
+    -DENABLE_HWLOC=OFF \
+    -DCMAKE_DISABLE_FIND_PACKAGE_LIBJPEG_TURBO=ON \
+    -DCMAKE_DISABLE_FIND_PACKAGE_onnxruntime=ON \
+    -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON \
     -DENABLE_METAL=ON \
     -DCLSPV_INCLUDE_DIR="$root/submodules/clspv/include" \
     -DCLSPV_CORE_LIBRARY="$root/build/clspv/lib/libclspv_core.dylib" \

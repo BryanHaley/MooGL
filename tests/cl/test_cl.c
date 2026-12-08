@@ -15,7 +15,7 @@
  *
  * test_cl.c
  * MooCL's own tests: the things real OpenCL programs lean on.
- * Usage: mcl_tests [name-substring]
+ * Usage: mcl_tests [name-substring ...]
  */
 
 #define CL_TARGET_OPENCL_VERSION 300
@@ -26,7 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
+static double now(void);
 static cl_context ctx;
 static cl_command_queue queue;
 static cl_device_id dev;
@@ -71,10 +73,24 @@ static void platform_and_device_answer_queries(void)
     CHECK(n == 1, "%u platforms", n);
     CL_OK(clGetPlatformInfo(plat, CL_PLATFORM_VERSION, sizeof version, version, NULL));
     CHECK(!strncmp(version, "OpenCL ", 7), "version '%s'", version);
+    /* named as Apple's platform is, so apps turn it on; the vendor says who */
+    CL_OK(clGetPlatformInfo(plat, CL_PLATFORM_NAME, sizeof name, name, NULL));
+    CHECK(!strcmp(name, "Apple"), "platform name '%s'", name);
+    CL_OK(clGetPlatformInfo(plat, CL_PLATFORM_VENDOR, sizeof name, name, NULL));
+    CHECK(!strcmp(name, "The MooGL Project"), "platform vendor '%s'", name);
+    cl_device_id first;
+    cl_device_type type = 0;
+    CL_OK(clGetDeviceIDs(plat, CL_DEVICE_TYPE_ALL, 1, &first, NULL));
+    CL_OK(clGetDeviceInfo(first, CL_DEVICE_TYPE, sizeof type, &type, NULL));
+    CHECK(type == CL_DEVICE_TYPE_GPU, "device 0 is not the GPU");
     CL_OK(clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof name, name, NULL));
     CHECK(name[0], "empty device name");
     CL_OK(clGetDeviceInfo(dev, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof group, &group, NULL));
     CHECK(group >= 64, "max work-group size %zu", group);
+    /* one space between names: parsers may read an empty name as any */
+    char ext[8192] = "";
+    CL_OK(clGetDeviceInfo(dev, CL_DEVICE_EXTENSIONS, sizeof ext, ext, NULL));
+    CHECK(!strstr(ext, "  ") && ext[0] != ' ', "extension list '%s'", ext);
 }
 
 static void vector_add(void)
@@ -382,20 +398,800 @@ static void bad_arguments_are_rejected(void)
     clReleaseKernel(k);
 }
 
+static cl_mem image(cl_mem_object_type type, cl_channel_order order, cl_channel_type ctype,
+                    size_t w, size_t h, size_t d, const void *data)
+{
+    cl_image_format f = { order, ctype };
+    cl_image_desc desc = { 0 };
+    cl_int err;
+
+    desc.image_type = type;
+    desc.image_width = w;
+    desc.image_height = h;
+    desc.image_depth = type == CL_MEM_OBJECT_IMAGE3D ? d : 1;
+    desc.image_array_size = type == CL_MEM_OBJECT_IMAGE2D_ARRAY ? d : 1;
+    return clCreateImage(ctx, data ? CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR : CL_MEM_READ_WRITE,
+                         &f, &desc, (void *)data, &err);
+}
+
+/* RGBA8 in, through a sampler argument, RGBA float out */
+static void images_2d_through_a_kernel(void)
+{
+    const char *src =
+        "kernel void k(read_only image2d_t in, sampler_t s, write_only image2d_t out) {\n"
+        "  int2 p = (int2)(get_global_id(0), get_global_id(1));\n"
+        "  float4 v = read_imagef(in, s, p);\n"
+        "  v.w = get_image_width(in) + get_image_channel_order(in) * 0.0f;\n"
+        "  write_imagef(out, p, v * 2.0f);\n"
+        "}\n";
+    enum { W = 37, H = 19 };
+    unsigned char px[W * H * 4];
+    float back[W * H * 4];
+    cl_bool has = CL_FALSE;
+    cl_int err;
+    size_t g[2] = { W, H }, origin[3] = { 0 }, region[3] = { W, H, 1 };
+
+    CL_OK(clGetDeviceInfo(dev, CL_DEVICE_IMAGE_SUPPORT, sizeof has, &has, NULL));
+    CHECK(has, "no image support");
+    for (int i = 0; i < W * H * 4; i++)
+        px[i] = (unsigned char)(i * 7);
+    cl_kernel k = build(src, "k");
+    CHECK(k, "build failed");
+    cl_mem in = image(CL_MEM_OBJECT_IMAGE2D, CL_RGBA, CL_UNORM_INT8, W, H, 1, px);
+    cl_mem out = image(CL_MEM_OBJECT_IMAGE2D, CL_RGBA, CL_FLOAT, W, H, 1, NULL);
+    cl_sampler s = clCreateSampler(ctx, CL_FALSE, CL_ADDRESS_CLAMP_TO_EDGE, CL_FILTER_NEAREST, &err);
+    CHECK(in && out && s, "image or sampler creation failed");
+    CL_OK(clSetKernelArg(k, 0, sizeof in, &in));
+    CL_OK(clSetKernelArg(k, 1, sizeof s, &s));
+    CL_OK(clSetKernelArg(k, 2, sizeof out, &out));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 2, NULL, g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadImage(queue, out, CL_TRUE, origin, region, 0, 0, back, 0, NULL, NULL));
+    for (int i = 0; i < W * H * 4; i++) {
+        float want = i % 4 == 3 ? W * 2.0f : px[i] / 255.0f * 2.0f;
+        CHECK(fabsf(back[i] - want) < 1e-5f, "out[%d] = %f, want %f", i, back[i], want);
+    }
+    clReleaseSampler(s);
+    clReleaseMemObject(in);
+    clReleaseMemObject(out);
+    clReleaseKernel(k);
+}
+
+/* a sampler written in the source, filtering between two pixels */
+static void image_linear_sampling(void)
+{
+    const char *src =
+        "constant sampler_t s = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_LINEAR;\n"
+        "kernel void k(read_only image2d_t in, global float *out) {\n"
+        "  out[0] = read_imagef(in, s, (float2)(0.25f, 0.5f)).x;\n"
+        "  out[1] = read_imagef(in, s, (float2)(0.375f, 0.5f)).x;\n"
+        "}\n";
+    float px[4] = { 0, 1, 0, 0 }, back[2];
+    size_t g = 1;
+    cl_kernel k = build(src, "k");
+
+    CHECK(k, "build failed");
+    cl_mem in = image(CL_MEM_OBJECT_IMAGE2D, CL_R, CL_FLOAT, 4, 1, 1, px);
+    cl_mem out = buffer(sizeof back, NULL);
+    CL_OK(clSetKernelArg(k, 0, sizeof in, &in));
+    CL_OK(clSetKernelArg(k, 1, sizeof out, &out));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, out, CL_TRUE, 0, sizeof back, back, 0, NULL, NULL));
+    CHECK(fabsf(back[0] - 0.5f) < 1e-3f, "between pixels 0 and 1: %f, want 0.5", back[0]);
+    CHECK(fabsf(back[1] - 1.0f) < 1e-3f, "pixel 1's center: %f, want 1", back[1]);
+    clReleaseMemObject(in);
+    clReleaseMemObject(out);
+    clReleaseKernel(k);
+}
+
+/* 3D and 2D array images, read and written by a kernel. One sampler
+   argument for both crashes clspv, hence two. */
+static void images_3d_and_arrays(void)
+{
+    const char *src =
+        "kernel void k(read_only image3d_t a, read_only image2d_array_t b, write_only image2d_array_t c,\n"
+        "              sampler_t s, sampler_t s2, global int *out) {\n"
+        "  int x = get_global_id(0), y = get_global_id(1), z = get_global_id(2);\n"
+        "  int va = read_imagei(a, s, (int4)(x, y, z, 0)).x;\n"
+        "  int vb = read_imagei(b, s2, (int4)(x, y, z, 0)).x;\n"
+        "  out[(z * 3 + y) * 4 + x] = va * 1000 + vb;\n"
+        "  write_imagei(c, (int4)(x, y, z, 0), (int4)(va + vb, 0, 0, 0));\n"
+        "}\n";
+    enum { W = 4, H = 3, D = 2, N = W * H * D };
+    int va[N], vb[N], back[N], cback[N];
+    size_t g[3] = { W, H, D }, origin[3] = { 0 }, region[3] = { W, H, D };
+    cl_int err;
+    cl_kernel k = build(src, "k");
+
+    CHECK(k, "build failed");
+    for (int i = 0; i < N; i++) {
+        va[i] = i + 1;
+        vb[i] = 100 + i;
+    }
+    cl_mem a = image(CL_MEM_OBJECT_IMAGE3D, CL_R, CL_SIGNED_INT32, W, H, D, va);
+    cl_mem b = image(CL_MEM_OBJECT_IMAGE2D_ARRAY, CL_R, CL_SIGNED_INT32, W, H, D, vb);
+    cl_mem c = image(CL_MEM_OBJECT_IMAGE2D_ARRAY, CL_R, CL_SIGNED_INT32, W, H, D, NULL);
+    cl_mem out = buffer(sizeof back, NULL);
+    cl_sampler s = clCreateSampler(ctx, CL_FALSE, CL_ADDRESS_NONE, CL_FILTER_NEAREST, &err);
+    CHECK(a && b && c && s, "image or sampler creation failed");
+    CL_OK(clSetKernelArg(k, 0, sizeof a, &a));
+    CL_OK(clSetKernelArg(k, 1, sizeof b, &b));
+    CL_OK(clSetKernelArg(k, 2, sizeof c, &c));
+    CL_OK(clSetKernelArg(k, 3, sizeof s, &s));
+    CL_OK(clSetKernelArg(k, 4, sizeof s, &s));
+    CL_OK(clSetKernelArg(k, 5, sizeof out, &out));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 3, NULL, g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, out, CL_TRUE, 0, sizeof back, back, 0, NULL, NULL));
+    CL_OK(clEnqueueReadImage(queue, c, CL_TRUE, origin, region, 0, 0, cback, 0, NULL, NULL));
+    for (int i = 0; i < N; i++) {
+        CHECK(back[i] == va[i] * 1000 + vb[i], "out[%d] = %d, want %d", i, back[i], va[i] * 1000 + vb[i]);
+        CHECK(cback[i] == va[i] + vb[i], "c[%d] = %d, want %d", i, cback[i], va[i] + vb[i]);
+    }
+    clReleaseSampler(s);
+    clReleaseMemObject(a);
+    clReleaseMemObject(b);
+    clReleaseMemObject(c);
+    clReleaseMemObject(out);
+    clReleaseKernel(k);
+}
+
+/* binding 1 is an image in one kernel and a buffer in the other */
+static void image_and_buffer_kernels_in_one_program(void)
+{
+    const char *src =
+        "kernel void img(global float *a, read_only image2d_t i) { a[0] = read_imagef(i, (int2)(0, 0)).x; }\n"
+        "kernel void cpy(global float *a, global const float *b) { a[get_global_id(0)] = b[get_global_id(0)] + 1.0f; }\n";
+    float in[4] = { 1, 2, 3, 4 }, back[4];
+    size_t g = 4;
+    cl_kernel k = build(src, "cpy");
+
+    CHECK(k, "build failed");
+    cl_mem a = buffer(sizeof back, NULL), b = buffer(sizeof in, in);
+    CL_OK(clSetKernelArg(k, 0, sizeof a, &a));
+    CL_OK(clSetKernelArg(k, 1, sizeof b, &b));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, a, CL_TRUE, 0, sizeof back, back, 0, NULL, NULL));
+    for (int i = 0; i < 4; i++)
+        CHECK(back[i] == in[i] + 1, "a[%d] = %f", i, back[i]);
+    clReleaseMemObject(a);
+    clReleaseMemObject(b);
+    clReleaseKernel(k);
+}
+
+/* a buffer picked from a private array of pointers at run time */
+static void pointer_array_indexed_at_run_time(void)
+{
+    const char *src =
+        "kernel void k(global float *a, global float *b, global float *c, global float *d, int s) {\n"
+        "  global float *p[4] = { a, b, c, d };\n"
+        "  int x = get_global_id(0);\n"
+        "  for (int i = 0; i < 4; i++) {\n"
+        "    const int j = (x % 3 == s) ? 1 : 0;\n"
+        "    p[i ^ j][x] = i;\n"
+        "  }\n"
+        "}\n";
+    enum { N = 6 };
+    float back[4][N];
+    cl_mem m[4];
+    int s = 1;
+    size_t g = N;
+    cl_kernel k = build(src, "k");
+
+    CHECK(k, "build failed");
+    for (int i = 0; i < 4; i++) {
+        m[i] = buffer(sizeof back[0], NULL);
+        CL_OK(clSetKernelArg(k, i, sizeof m[i], &m[i]));
+    }
+    CL_OK(clSetKernelArg(k, 4, sizeof s, &s));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    for (int i = 0; i < 4; i++)
+        CL_OK(clEnqueueReadBuffer(queue, m[i], CL_TRUE, 0, sizeof back[0], back[i], 0, NULL, NULL));
+    for (int i = 0; i < 4; i++)
+        for (int x = 0; x < N; x++) {
+            int j = x % 3 == s;
+            CHECK(back[i][x] == (float)(i ^ j), "buffer %d [%d] = %f, want %d", i, x, back[i][x], i ^ j);
+        }
+    for (int i = 0; i < 4; i++)
+        clReleaseMemObject(m[i]);
+    clReleaseKernel(k);
+}
+
+/* __local and __global pointers picked in a loop, as darktable's X-Trans
+   demosaic does */
+static void pointers_picked_in_a_loop(void)
+{
+    const char *src =
+        "kernel void k(global float *out, global const char2 *off, local float *buf, int stride) {\n"
+        "  int l = get_local_id(0);\n"
+        "  for (int i = 0; i < 8; i++) buf[l * 8 + i] = l * 8 + i;\n"
+        "  barrier(CLK_LOCAL_MEM_FENCE);\n"
+        "  local float *b = buf + l + stride;\n"
+        "  local float *p = b;\n"
+        "  global const char2 *h = off;\n"
+        "  for (int n = 0; n < 4; n++) {\n"
+        "    if (off[n].x == 1) continue;\n"
+        "    p = b + mad24(off[n].y, stride, off[n].x);\n"
+        "    h = off + n * 8;\n"
+        "  }\n"
+        "  float s = 0.0f;\n"
+        "  for (int c = 0; c < 6; c++) s += p[mad24(h[c].y, stride, h[c].x)];\n"
+        "  out[get_global_id(0)] = s;\n"
+        "}\n";
+    enum { L = 8 };
+    cl_char2 off[32];
+    float back[L];
+    int stride = 1;
+    size_t g = L, l = L;
+    cl_kernel k = build(src, "k");
+
+    CHECK(k, "build failed");
+    for (int i = 0; i < 32; i++) {
+        off[i].s[0] = (cl_char)(i % 3);
+        off[i].s[1] = (cl_char)(i % 2);
+    }
+    off[1].s[0] = off[3].s[0] = 1;
+    cl_mem out = buffer(sizeof back, NULL), o = buffer(sizeof off, off);
+    CL_OK(clSetKernelArg(k, 0, sizeof out, &out));
+    CL_OK(clSetKernelArg(k, 1, sizeof o, &o));
+    CL_OK(clSetKernelArg(k, 2, L * 8 * sizeof(float), NULL));
+    CL_OK(clSetKernelArg(k, 3, sizeof stride, &stride));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, &l, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, out, CL_TRUE, 0, sizeof back, back, 0, NULL, NULL));
+    for (int x = 0; x < L; x++) {
+        int b = x + stride, p = b, h = 0;
+        float want = 0;
+        for (int n = 0; n < 4; n++) {
+            if (off[n].s[0] == 1)
+                continue;
+            p = b + off[n].s[1] * stride + off[n].s[0];
+            h = n * 8;
+        }
+        for (int c = 0; c < 6; c++)
+            want += p + off[h + c].s[1] * stride + off[h + c].s[0];
+        CHECK(back[x] == want, "out[%d] = %f, want %f", x, back[x], want);
+    }
+    clReleaseMemObject(out);
+    clReleaseMemObject(o);
+    clReleaseKernel(k);
+}
+
+/* the binary clGetProgramInfo returns builds again, as darktable's kernel
+   cache does; a binary from somewhere else fails cleanly */
+static void program_binaries_round_trip(void)
+{
+    const char *src = "kernel void k(global int *a) { a[get_global_id(0)] += 5; }\n";
+    const unsigned char junk[64] = { 0xca, 0xfe, 0xba, 0xbe };
+    const unsigned char *bins[1];
+    unsigned char *bin;
+    size_t size = 0, g = 4, junk_size = sizeof junk;
+    cl_int err, status = 0;
+    int v[4] = { 1, 2, 3, 4 };
+    cl_program p = clCreateProgramWithSource(ctx, 1, &src, NULL, &err);
+
+    CHECK(p, "no program");
+    CL_OK(clBuildProgram(p, 1, &dev, NULL, NULL, NULL));
+    CL_OK(clGetProgramInfo(p, CL_PROGRAM_BINARY_SIZES, sizeof size, &size, NULL));
+    CHECK(size > 0, "empty binary");
+    bin = malloc(size);
+    bins[0] = bin;
+    CL_OK(clGetProgramInfo(p, CL_PROGRAM_BINARIES, sizeof bins, bins, NULL));
+    clReleaseProgram(p);
+
+    p = clCreateProgramWithBinary(ctx, 1, &dev, &size, bins, &status, &err);
+    free(bin);
+    CHECK(p && err == CL_SUCCESS && status == CL_SUCCESS, "binary rejected: %d %d", err, status);
+    CL_OK(clBuildProgram(p, 1, &dev, NULL, NULL, NULL));
+    cl_kernel k = clCreateKernel(p, "k", &err);
+    clReleaseProgram(p);
+    CHECK(k, "no kernel from the binary: %d", err);
+    cl_mem a = buffer(sizeof v, v);
+    CL_OK(clSetKernelArg(k, 0, sizeof a, &a));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, a, CL_TRUE, 0, sizeof v, v, 0, NULL, NULL));
+    for (int i = 0; i < 4; i++)
+        CHECK(v[i] == i + 6, "a[%d] = %d", i, v[i]);
+    clReleaseMemObject(a);
+    clReleaseKernel(k);
+
+    bins[0] = junk;
+    p = clCreateProgramWithBinary(ctx, 1, &dev, &junk_size, bins, &status, &err);
+    CHECK(!p && err == CL_INVALID_BINARY, "junk binary gave %d", err);
+}
+
+/* every kernel of a program runs, not only the first */
+static void every_kernel_of_a_program_runs(void)
+{
+    const char *src =
+        "kernel void one(global int *a) { a[0] = 1; }\n"
+        "kernel void two(global int *a) { a[0] = 2; }\n"
+        "kernel void three(global int *a) { a[0] = 3; }\n";
+    const char *names[3] = { "one", "two", "three" };
+    cl_int err;
+    size_t g = 1;
+    cl_program p = clCreateProgramWithSource(ctx, 1, &src, NULL, &err);
+
+    CHECK(p, "no program");
+    CL_OK(clBuildProgram(p, 1, &dev, NULL, NULL, NULL));
+    cl_mem a = buffer(4, NULL);
+    for (int i = 0; i < 3; i++) {
+        int v = 0;
+        cl_kernel k = clCreateKernel(p, names[i], &err);
+        CHECK(k, "no kernel %s", names[i]);
+        CL_OK(clSetKernelArg(k, 0, sizeof a, &a));
+        CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+        CL_OK(clEnqueueReadBuffer(queue, a, CL_TRUE, 0, 4, &v, 0, NULL, NULL));
+        CHECK(v == i + 1, "%s wrote %d", names[i], v);
+        clReleaseKernel(k);
+    }
+    clReleaseMemObject(a);
+    clReleaseProgram(p);
+}
+
+/* 1D, 1D array and 1D buffer images through a kernel */
+static void images_1d(void)
+{
+    const char *src =
+        "kernel void k(read_only image1d_t a, read_only image1d_array_t b, read_only image1d_buffer_t c,\n"
+        "              write_only image1d_t d, global float *out) {\n"
+        "  int x = get_global_id(0);\n"
+        "  float v = read_imagef(a, x).x + read_imagef(b, (int2)(x, 1)).x + read_imagef(c, x).x;\n"
+        "  out[x] = v;\n"
+        "  write_imagef(d, x, (float4)(v, 0, 0, 1));\n"
+        "}\n";
+    enum { W = 40 };
+    float va[W], vb[2 * W], vc[W], back[W], dback[W];
+    cl_image_format f = { CL_R, CL_FLOAT };
+    cl_image_desc desc = { 0 };
+    size_t g = W, origin[3] = { 0 }, region[3] = { W, 1, 1 };
+    cl_int err;
+    cl_kernel k = build(src, "k");
+
+    CHECK(k, "build failed");
+    for (int i = 0; i < W; i++) {
+        va[i] = i;
+        vb[i] = -1000;
+        vb[W + i] = 100 * i;
+        vc[i] = 10000 * i;
+    }
+    desc.image_type = CL_MEM_OBJECT_IMAGE1D;
+    desc.image_width = W;
+    cl_mem a = clCreateImage(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &f, &desc, va, &err);
+    cl_mem d = clCreateImage(ctx, CL_MEM_WRITE_ONLY, &f, &desc, NULL, &err);
+    desc.image_type = CL_MEM_OBJECT_IMAGE1D_ARRAY;
+    desc.image_array_size = 2;
+    cl_mem b = clCreateImage(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &f, &desc, vb, &err);
+    cl_mem cbuf = buffer(sizeof vc, vc);
+    desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+    desc.image_array_size = 0;
+    desc.buffer = cbuf;
+    cl_mem c = clCreateImage(ctx, CL_MEM_READ_ONLY, &f, &desc, NULL, &err);
+    cl_mem out = buffer(sizeof back, NULL);
+    CHECK(a && b && c && d, "image creation failed");
+    CL_OK(clSetKernelArg(k, 0, sizeof a, &a));
+    CL_OK(clSetKernelArg(k, 1, sizeof b, &b));
+    CL_OK(clSetKernelArg(k, 2, sizeof c, &c));
+    CL_OK(clSetKernelArg(k, 3, sizeof d, &d));
+    CL_OK(clSetKernelArg(k, 4, sizeof out, &out));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, out, CL_TRUE, 0, sizeof back, back, 0, NULL, NULL));
+    CL_OK(clEnqueueReadImage(queue, d, CL_TRUE, origin, region, 0, 0, dback, 0, NULL, NULL));
+    for (int i = 0; i < W; i++) {
+        float want = va[i] + vb[W + i] + vc[i];
+        CHECK(back[i] == want && dback[i] == want, "x %d: %f and %f, want %f", i, back[i], dback[i], want);
+    }
+    clReleaseMemObject(a);
+    clReleaseMemObject(b);
+    clReleaseMemObject(c);
+    clReleaseMemObject(cbuf);
+    clReleaseMemObject(d);
+    clReleaseMemObject(out);
+    clReleaseKernel(k);
+}
+
+/* the image commands: fill, copy, map, and a kernel seeing the result */
+static void image_fill_copy_and_map(void)
+{
+    const char *src =
+        "kernel void k(read_only image2d_t in, global uint *out) {\n"
+        "  int x = get_global_id(0), y = get_global_id(1);\n"
+        "  uint4 p = read_imageui(in, (int2)(x, y));\n"
+        "  out[y * get_image_width(in) + x] = p.x | p.y << 8 | p.z << 16 | p.w << 24;\n"
+        "}\n";
+    enum { W = 9, H = 7 };
+    cl_uint4 fill = { { 1, 2, 3, 4 } };
+    unsigned back[W * H];
+    size_t origin[3] = { 0 }, region[3] = { W, H, 1 }, sub_origin[3] = { 2, 3, 0 }, sub[3] = { 4, 2, 1 };
+    size_t row = 0, g[2] = { W, H };
+    cl_int err;
+    cl_kernel k = build(src, "k");
+
+    CHECK(k, "build failed");
+    cl_mem a = image(CL_MEM_OBJECT_IMAGE2D, CL_RGBA, CL_UNSIGNED_INT8, W, H, 1, NULL);
+    cl_mem b = image(CL_MEM_OBJECT_IMAGE2D, CL_RGBA, CL_UNSIGNED_INT8, W, H, 1, NULL);
+    cl_mem out = buffer(sizeof back, NULL);
+    CL_OK(clEnqueueFillImage(queue, a, &fill, origin, region, 0, NULL, NULL));
+    CL_OK(clEnqueueCopyImage(queue, a, b, origin, origin, region, 0, NULL, NULL));
+    unsigned char *m = clEnqueueMapImage(queue, b, CL_TRUE, CL_MAP_WRITE, sub_origin, sub, &row, NULL, 0, NULL, NULL, &err);
+    CL_OK(err);
+    for (size_t y = 0; y < sub[1]; y++)
+        for (size_t x = 0; x < sub[0] * 4; x++)
+            m[y * row + x] = 9;
+    CL_OK(clEnqueueUnmapMemObject(queue, b, m, 0, NULL, NULL));
+    CL_OK(clSetKernelArg(k, 0, sizeof b, &b));
+    CL_OK(clSetKernelArg(k, 1, sizeof out, &out));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 2, NULL, g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, out, CL_TRUE, 0, sizeof back, back, 0, NULL, NULL));
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            int inside = x >= 2 && x < 6 && y >= 3 && y < 5;
+            unsigned want = inside ? 0x09090909u : 0x04030201u;
+            CHECK(back[y * W + x] == want, "(%d, %d) = %08x, want %08x", x, y, back[y * W + x], want);
+        }
+    clReleaseMemObject(a);
+    clReleaseMemObject(b);
+    clReleaseMemObject(out);
+    clReleaseKernel(k);
+}
+
+/* a sampled array image clamps the layer: below 0 reads layer 0, even when
+   the layer is an int made float */
+static void array_layers_clamp(void)
+{
+    const char *src =
+        "constant sampler_t s = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_NEAREST;\n"
+        "kernel void k(read_only image2d_array_t img, global const int *layer, global float *out) {\n"
+        "  int i = get_global_id(0);\n"
+        "  out[i] = read_imagef(img, s, (float4)(0.5f, 0.5f, (float)layer[i], 0.0f)).x;\n"
+        "}\n";
+    float px[3] = { 10, 20, 30 }, back[3];
+    int layers[3] = { -3, 1, 99 };
+    size_t g = 3;
+    cl_kernel k = build(src, "k");
+
+    CHECK(k, "build failed");
+    cl_mem img = image(CL_MEM_OBJECT_IMAGE2D_ARRAY, CL_R, CL_FLOAT, 1, 1, 3, px);
+    cl_mem out = buffer(sizeof back, NULL), l = buffer(sizeof layers, layers);
+    CL_OK(clSetKernelArg(k, 0, sizeof img, &img));
+    CL_OK(clSetKernelArg(k, 1, sizeof l, &l));
+    CL_OK(clSetKernelArg(k, 2, sizeof out, &out));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, out, CL_TRUE, 0, sizeof back, back, 0, NULL, NULL));
+    clReleaseMemObject(l);
+    CHECK(back[0] == 10 && back[1] == 20 && back[2] == 30, "layers -3, 1, 99 read %g %g %g", back[0], back[1], back[2]);
+    clReleaseMemObject(img);
+    clReleaseMemObject(out);
+    clReleaseKernel(k);
+}
+
+/* commands waiting on a user event that fails are dropped cleanly, and the
+   queue keeps working afterwards */
+static void failed_user_event_cancels_waiting_commands(void)
+{
+    const char *src = "kernel void k(global int *a) { a[get_global_id(0)] += 1; }\n";
+    cl_kernel k = build(src, "k");
+    size_t g = 4;
+    int v[4] = { 0 };
+    cl_int err, status = 0;
+    cl_event done[3];
+
+    CHECK(k, "build failed");
+    cl_mem a = buffer(sizeof v, v);
+    CL_OK(clSetKernelArg(k, 0, sizeof a, &a));
+    for (int round = 0; round < 3; round++) {
+        cl_event gate = clCreateUserEvent(ctx, &err);
+        CL_OK(err);
+        for (int i = 0; i < 3; i++)
+            CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 1, &gate, &done[i]));
+        CL_OK(clSetUserEventStatus(gate, -1));
+        for (int i = 0; i < 3; i++) {
+            CL_OK(clGetEventInfo(done[i], CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof status, &status, NULL));
+            CHECK(status < 0, "command %d ran after its gate failed: %d", i, status);
+            clReleaseEvent(done[i]);
+        }
+        clReleaseEvent(gate);
+        CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+        CL_OK(clFinish(queue));
+    }
+    CL_OK(clEnqueueReadBuffer(queue, a, CL_TRUE, 0, sizeof v, v, 0, NULL, NULL));
+    for (int i = 0; i < 4; i++)
+        CHECK(v[i] == 3, "a[%d] = %d, want 3", i, v[i]);
+    clReleaseMemObject(a);
+    clReleaseKernel(k);
+}
+
+/* printf from a kernel reaches stdout, scalars, strings and vectors */
+static void printf_from_a_kernel(void)
+{
+    const char *src =
+        "kernel void k(int n) {\n"
+        "  printf(\"n=%d f=%.2f s=%s v=%v4hld %%\\n\", n, n / 28.0f, \"hi\", (int4)(1, 2, 3, 4));\n"
+        "}\n";
+    char out[256] = "";
+    int n = 42, saved;
+    size_t g = 1;
+    FILE *f = tmpfile();
+    cl_kernel k = build(src, "k");
+
+    CHECK(k && f, "build failed");
+    CL_OK(clSetKernelArg(k, 0, sizeof n, &n));
+    fflush(stdout);
+    saved = dup(fileno(stdout));
+    dup2(fileno(f), fileno(stdout));
+    cl_int err = clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL);
+    cl_int fin = clFinish(queue);
+    fflush(stdout);
+    dup2(saved, fileno(stdout));
+    close(saved);
+    CL_OK(err);
+    CL_OK(fin);
+    rewind(f);
+    fread(out, 1, sizeof out - 1, f);
+    fclose(f);
+    CHECK(!strcmp(out, "n=42 f=1.50 s=hi v=1,2,3,4 %\n"), "printed '%s'", out);
+    clReleaseKernel(k);
+}
+
+/* an out-of-order queue runs commands once what they wait on is done */
+static void out_of_order_queue(void)
+{
+    const char *src = "kernel void k(global int *a, int v) { a[get_global_id(0)] = a[get_global_id(0)] * 10 + v; }\n";
+    cl_int err;
+    /* the 1.2 call: Apple's OpenCL.framework, which these tests also link, has no other */
+    cl_command_queue q = clCreateCommandQueue(ctx, dev, CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE, &err);
+    cl_kernel k = build(src, "k");
+    cl_event e[3];
+    size_t g = 4;
+    int v[4] = { 0 };
+
+    CHECK(q && err == CL_SUCCESS, "no out-of-order queue: %d", err);
+    CHECK(k, "build failed");
+    cl_mem a = buffer(sizeof v, v);
+    CL_OK(clSetKernelArg(k, 0, sizeof a, &a));
+    for (int i = 0; i < 3; i++) {
+        int n = i + 1;
+        CL_OK(clSetKernelArg(k, 1, sizeof n, &n));
+        CL_OK(clEnqueueNDRangeKernel(q, k, 1, NULL, &g, NULL, i ? 1 : 0, i ? &e[i - 1] : NULL, &e[i]));
+    }
+    CL_OK(clEnqueueReadBuffer(q, a, CL_TRUE, 0, sizeof v, v, 1, &e[2], NULL));
+    for (int i = 0; i < 4; i++)
+        CHECK(v[i] == 123, "a[%d] = %d, want 123", i, v[i]);
+    for (int i = 0; i < 3; i++)
+        clReleaseEvent(e[i]);
+    clReleaseMemObject(a);
+    clReleaseKernel(k);
+    clReleaseCommandQueue(q);
+}
+
+/* clCompileProgram with an embedded header, a library, then clLinkProgram */
+static void separate_compile_and_link(void)
+{
+    const char *header = "#define SCALE 3\nint scale(int v);\n";
+    const char *lib_src = "#include \"scale.h\"\nint scale(int v) { return v * SCALE; }\n";
+    const char *main_src = "#include \"scale.h\"\nkernel void k(global int *a) { a[get_global_id(0)] = scale(a[get_global_id(0)]) + SCALE; }\n";
+    const char *names[1] = { "scale.h" };
+    cl_int err;
+    int v[4] = { 1, 2, 3, 4 };
+    size_t g = 4;
+    cl_program h = clCreateProgramWithSource(ctx, 1, &header, NULL, &err);
+    cl_program pl = clCreateProgramWithSource(ctx, 1, &lib_src, NULL, &err);
+    cl_program pm = clCreateProgramWithSource(ctx, 1, &main_src, NULL, &err);
+
+    CL_OK(clCompileProgram(pl, 1, &dev, NULL, 1, &h, names, NULL, NULL));
+    CL_OK(clCompileProgram(pm, 1, &dev, NULL, 1, &h, names, NULL, NULL));
+    cl_program lib = clLinkProgram(ctx, 1, &dev, "-create-library", 1, &pl, NULL, NULL, &err);
+    CHECK(lib && err == CL_SUCCESS, "library link failed: %d", err);
+    cl_program both[2] = { pm, lib };
+    cl_program exe = clLinkProgram(ctx, 1, &dev, NULL, 2, both, NULL, NULL, &err);
+    CHECK(exe && err == CL_SUCCESS, "link failed: %d", err);
+    cl_kernel k = clCreateKernel(exe, "k", &err);
+    CHECK(k, "no kernel: %d", err);
+    cl_mem a = buffer(sizeof v, v);
+    CL_OK(clSetKernelArg(k, 0, sizeof a, &a));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, a, CL_TRUE, 0, sizeof v, v, 0, NULL, NULL));
+    for (int i = 0; i < 4; i++)
+        CHECK(v[i] == (i + 1) * 3 + 3, "a[%d] = %d", i, v[i]);
+    clReleaseMemObject(a);
+    clReleaseKernel(k);
+    clReleaseProgram(exe);
+    clReleaseProgram(lib);
+    clReleaseProgram(pm);
+    clReleaseProgram(pl);
+    clReleaseProgram(h);
+}
+
+/* an ICD loader finds the platform through clIcdGetPlatformIDsKHR, and every
+   object starts with the dispatch table */
+static void icd_entry_point(void)
+{
+    typedef cl_int (*get_ids_fn)(cl_uint, cl_platform_id *, cl_uint *);
+    get_ids_fn get_ids = (get_ids_fn)clGetExtensionFunctionAddress("clIcdGetPlatformIDsKHR");
+    cl_platform_id plat = NULL;
+    cl_uint n = 0;
+    char ext[2048] = "";
+
+    CHECK(get_ids, "no clIcdGetPlatformIDsKHR");
+    CL_OK(get_ids(1, &plat, &n));
+    CHECK(n == 1 && plat, "%u platforms", n);
+    CHECK(*(void **)plat != NULL, "platform has no dispatch table");
+    CHECK(*(void **)ctx == *(void **)plat, "context has another dispatch table");
+    CL_OK(clGetPlatformInfo(plat, CL_PLATFORM_EXTENSIONS, sizeof ext, ext, NULL));
+    CHECK(strstr(ext, "cl_khr_icd"), "no cl_khr_icd in '%s'", ext);
+}
+
+/* enqueueing returns while the kernel still runs */
+static void enqueue_does_not_wait_for_the_kernel(void)
+{
+    const char *src =
+        "kernel void spin(global float *a, int n) {\n"
+        "  float x = a[get_global_id(0)];\n"
+        "  for (int i = 0; i < n; i++) x = x * 1.000001f + 0.5f;\n"
+        "  a[get_global_id(0)] = x;\n"
+        "}\n";
+    cl_kernel k = build(src, "spin");
+    cl_int status = CL_COMPLETE;
+    cl_event e;
+    size_t g = 64;
+    int n = 5000000;
+    double t0;
+
+    CHECK(k, "build failed");
+    cl_mem a = buffer(g * sizeof(float), NULL);
+    CL_OK(clSetKernelArg(k, 0, sizeof a, &a));
+    CL_OK(clSetKernelArg(k, 1, sizeof n, &n));
+    t0 = now();
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, &e));
+    CL_OK(clGetEventInfo(e, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof status, &status, NULL));
+    double enqueue_ms = (now() - t0) * 1000;
+    CL_OK(clWaitForEvents(1, &e));
+    double total_ms = (now() - t0) * 1000;
+    CHECK(status != CL_COMPLETE, "the kernel had finished when enqueue returned (%.0f of %.0f ms)", enqueue_ms, total_ms);
+    clReleaseEvent(e);
+    clReleaseMemObject(a);
+    clReleaseKernel(k);
+}
+
+/* a private array of 256 bytes read at run-time indices */
+static void large_private_array(void)
+{
+    const char *src =
+        "kernel void k(global const long *src, global const uint *offsets, global long *out) {\n"
+        "  private long priv[32];\n"
+        "  int tid = get_global_id(0);\n"
+        "  for (int i = 0; i < 32; i++) priv[i] = src[i];\n"
+        "  vstore3(vload3(offsets[tid], priv + 1), tid, out);\n"
+        "}\n";
+    cl_long in[32], out[6];
+    cl_uint offs[2] = { 0, 2 };
+    size_t g = 2;
+    cl_kernel k = build(src, "k");
+
+    CHECK(k, "build failed");
+    for (int i = 0; i < 32; i++)
+        in[i] = 1000 + i;
+    cl_mem a = buffer(sizeof in, in), o = buffer(sizeof offs, offs), b = buffer(sizeof out, NULL);
+    CL_OK(clSetKernelArg(k, 0, sizeof a, &a));
+    CL_OK(clSetKernelArg(k, 1, sizeof o, &o));
+    CL_OK(clSetKernelArg(k, 2, sizeof b, &b));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, b, CL_TRUE, 0, sizeof out, out, 0, NULL, NULL));
+    for (int t = 0; t < 2; t++)
+        for (int i = 0; i < 3; i++)
+            CHECK(out[t * 3 + i] == 1001 + offs[t] * 3 + i, "out[%d] = %lld", t * 3 + i, (long long)out[t * 3 + i]);
+    clReleaseMemObject(a);
+    clReleaseMemObject(o);
+    clReleaseMemObject(b);
+    clReleaseKernel(k);
+}
+
+/* a NULL buffer argument is NULL in the kernel */
+static void null_buffer_argument(void)
+{
+    const char *src = "kernel void k(global float *src, global int *dst) { dst[get_global_id(0)] = src != 0; }\n";
+    cl_kernel k = build(src, "k");
+    cl_mem none = NULL;
+    int v[2] = { 7, 7 };
+    size_t g = 1;
+
+    CHECK(k, "build failed");
+    cl_mem a = buffer(4, NULL), d = buffer(sizeof v, v);
+    CL_OK(clSetKernelArg(k, 1, sizeof d, &d));
+    CL_OK(clSetKernelArg(k, 0, sizeof none, &none));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, d, CL_TRUE, 0, sizeof v, v, 0, NULL, NULL));
+    CHECK(v[0] == 0, "NULL argument seen as %d", v[0]);
+    CL_OK(clSetKernelArg(k, 0, sizeof a, &a));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, d, CL_TRUE, 0, sizeof v, v, 0, NULL, NULL));
+    CHECK(v[0] == 1, "a buffer seen as %d", v[0]);
+    clReleaseMemObject(a);
+    clReleaseMemObject(d);
+    clReleaseKernel(k);
+}
+
+/* CL_MEM_USE_HOST_PTR shares the host's memory: kernel writes land there */
+static void use_host_ptr_shares_memory(void)
+{
+    const char *src = "kernel void k(global int *a) { a[get_global_id(0)] += 100; }\n";
+    static int host[1024] __attribute__((aligned(16384)));
+    size_t g = 1024;
+    cl_int err;
+    cl_kernel k = build(src, "k");
+
+    CHECK(k, "build failed");
+    for (int i = 0; i < 1024; i++)
+        host[i] = i;
+    cl_mem a = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_USE_HOST_PTR, sizeof host, host, &err);
+    CL_OK(err);
+    CL_OK(clSetKernelArg(k, 0, sizeof a, &a));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(clFinish(queue));
+    for (int i = 0; i < 1024; i++)
+        CHECK(host[i] == i + 100, "host[%d] = %d", i, host[i]);
+    clReleaseMemObject(a);
+    clReleaseKernel(k);
+}
+
+/* 8- and 16-wide char vectors as arguments, among other arguments */
+static void char_vector_arguments(void)
+{
+    const char *src =
+        "kernel void k(uchar8 a, global int *out, char16 b, int c) {\n"
+        "  out[0] = a.s0 + a.s7 * 10 + b.s0 * 100 + b.sf * 1000 + c * 10000;\n"
+        "}\n";
+    cl_uchar8 a = { { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    cl_char16 b = { { 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4 } };
+    int c = 5, v = 0;
+    size_t g = 1;
+    cl_kernel k = build(src, "k");
+
+    CHECK(k, "build failed");
+    cl_mem out = buffer(sizeof v, NULL);
+    CL_OK(clSetKernelArg(k, 0, sizeof a, &a));
+    CL_OK(clSetKernelArg(k, 1, sizeof out, &out));
+    CL_OK(clSetKernelArg(k, 2, sizeof b, &b));
+    CL_OK(clSetKernelArg(k, 3, sizeof c, &c));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, out, CL_TRUE, 0, sizeof v, &v, 0, NULL, NULL));
+    CHECK(v == 1 + 80 + 300 + 4000 + 50000, "got %d", v);
+    clReleaseMemObject(out);
+    clReleaseKernel(k);
+}
+
 static const struct { const char *name; void (*fn)(void); } tests[] = {
 #define T(f) { #f, f }
     T(platform_and_device_answer_queries),
+    T(icd_entry_point),
     T(vector_add),
+    T(null_buffer_argument),
     T(scalar_arguments_and_global_offset),
     T(three_element_vector_arguments),
+    T(char_vector_arguments),
+    T(large_private_array),
     T(ids_in_two_dimensions),
     T(local_memory_reduction),
     T(program_scope_constants),
     T(global_atomics),
     T(math_builtins),
     T(events_copy_fill_and_map),
+    T(use_host_ptr_shares_memory),
+    T(failed_user_event_cancels_waiting_commands),
+    T(out_of_order_queue),
+    T(enqueue_does_not_wait_for_the_kernel),
     T(build_errors_come_back_in_the_log),
     T(bad_arguments_are_rejected),
+    T(images_2d_through_a_kernel),
+    T(image_linear_sampling),
+    T(images_3d_and_arrays),
+    T(images_1d),
+    T(array_layers_clamp),
+    T(image_fill_copy_and_map),
+    T(image_and_buffer_kernels_in_one_program),
+    T(pointer_array_indexed_at_run_time),
+    T(pointers_picked_in_a_loop),
+    T(program_binaries_round_trip),
+    T(separate_compile_and_link),
+    T(every_kernel_of_a_program_runs),
+    T(printf_from_a_kernel),
 #undef T
 };
 
@@ -432,7 +1228,10 @@ int main(int argc, char **argv)
         double t0;
         int before = failed_checks;
 
-        if (argc > 1 && !strstr(tests[i].name, argv[1]))
+        int want = argc < 2;
+        for (int a = 1; a < argc; a++)
+            want |= strstr(tests[i].name, argv[a]) != NULL;
+        if (!want)
             continue;
         t0 = now();
         tests[i].fn();
