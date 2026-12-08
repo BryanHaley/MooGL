@@ -42,6 +42,13 @@ endif
 es_flags := $(if $(OGL_ES),-DMGL_OGL_ES)
 CFLAGS += $(es_flags)
 
+# MooCL, OpenCL through PoCL, is on by default; make OPENCL=0 leaves it out.
+OPENCL ?= 1
+ifeq ($(OPENCL),1)
+CFLAGS += -DMGL_OPENCL
+endif
+mcl_dir := build/pocl/install
+
 CFLAGS += -arch $(shell uname -m)
 LIBS += -arch $(shell uname -m)
 
@@ -193,13 +200,13 @@ $(version_h): FORCE
 
 $(build_core_dir)/src/get.o $(build_core_dir)/src/es_context.o: $(version_h)
 
-# OGL_ES and MGL_NO_COMPAT change the context's layout, so a change to either
-# rebuilds everything that reads it
+# OGL_ES, MGL_NO_COMPAT and OPENCL change what the core compiles, so a change
+# to any of them rebuilds everything that reads it
 flags_stamp := $(build_dir)/.flags
 
 $(flags_stamp): FORCE
 	@mkdir -p $(dir $@)
-	@echo '$(es_flags) $(MGL_NO_COMPAT)' > $@.tmp
+	@echo '$(es_flags) $(MGL_NO_COMPAT) $(OPENCL)' > $@.tmp
 	@cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@
 
 $(mgl_core_objs) $(mgl_core_arc_objs) $(mgl_core_obj): $(flags_stamp)
@@ -331,6 +338,35 @@ $(fw_bin): tools/framework/framework.c tools/framework/Info.plist $(fw_interpose
 
 framework: $(fw_bin)
 
+# MooCL.framework: drops in for OpenCL.framework (tools/moogl-dropin). Its
+# binary re-exports libmoocl, keeps PoCL's drivers and data beside it, and adds
+# what Apple's framework exports beyond OpenCL (tools/opencl_framework/apple.c).
+clfw_dir := $(build_dir)/MooCL.framework
+clfw_ver := $(clfw_dir)/Versions/A
+clfw_bin := $(clfw_ver)/MooCL
+$(clfw_bin): tools/opencl_framework/apple.c tools/opencl_framework/Info.plist tools/opencl_framework/opencl_exports.txt \
+		$(mcl_dir)/lib/libmoocl.2.dylib
+	rm -rf $(clfw_dir)
+	mkdir -p $(clfw_ver)/Libraries $(clfw_ver)/Resources $(clfw_ver)/share
+	cp $(mcl_dir)/lib/libmoocl.2.dylib $(clfw_ver)/Libraries/
+	cp -R $(mcl_dir)/lib/pocl $(clfw_ver)/Libraries/pocl
+	cp -R $(mcl_dir)/share/pocl $(clfw_ver)/share/pocl
+	sed 's/@VERSION@/$(MOOGL_VERSION)/' tools/opencl_framework/Info.plist > $(clfw_ver)/Resources/Info.plist
+	$(CC) -dynamiclib -arch arm64 -O2 -Isubmodules/OpenCL-Headers -o $@ tools/opencl_framework/apple.c \
+		-install_name @rpath/MooCL.framework/Versions/A/MooCL -current_version $(moogl_version_number) -compatibility_version 1.0.0 \
+		-framework CoreFoundation -Wl,-rpath,@loader_path/Libraries -Wl,-reexport_library,$(clfw_ver)/Libraries/libmoocl.2.dylib
+	# every name Apple's framework exports, or an app bound to the missing one will not launch
+	nm -gU $@ $(clfw_ver)/Libraries/libmoocl.2.dylib | awk '/ [TSD] _/ { print substr($$3, 2) }' | \
+		LC_ALL=C sort -u | LC_ALL=C comm -23 tools/opencl_framework/opencl_exports.txt - > $(build_dir)/clframework_missing.txt
+	@test ! -s $(build_dir)/clframework_missing.txt || { echo "MooCL lacks these OpenCL.framework exports:"; \
+		cat $(build_dir)/clframework_missing.txt; rm -rf $(clfw_dir); exit 1; }
+	ln -s A $(clfw_dir)/Versions/Current
+	ln -s Versions/Current/MooCL $(clfw_dir)/MooCL
+	ln -s Versions/Current/Resources $(clfw_dir)/Resources
+	codesign -f -s - $(clfw_ver)/Libraries/libmoocl.2.dylib $(clfw_ver)/Libraries/pocl/*.dylib
+	codesign -f -s - $(clfw_dir)
+clframework: $(clfw_bin)
+
 # installed into build/sdl2/install for its headers and CMake package
 sdl2_dir := submodules/SDL2
 sdl2_install := $(build_dir)/sdl2/install
@@ -428,7 +464,89 @@ $(imgui_lib): $(imgui_srcs) $(sdl2_lib)
 	done
 	libtool -static -o $@ $(build_dir)/imgui/*.o
 
-lib: $(mgl_lib) $(fw_bin) $(build_dir)/libglfw.dylib $(fsr2_lib) $(sdl2_lib) $(sdl3_lib) $(sfml3_lib) $(sfml2_lib) $(raylib_lib) $(imgui_lib) $(glut_lib) $(glu_lib)
+# --- MooCL: OpenCL through PoCL, with PoCL's CPU drivers and a Metal driver ---
+# OPENCL=0 leaves it out (see OPENCL near the top). The Metal driver compiles
+# OpenCL C with clspv (libclspv_core.dylib, with its own LLVM) and SPIRV-Cross.
+# tools/build_clspv.sh builds clspv and that LLVM, which PoCL's CPU compiler
+# also links, the first time; tools/build_pocl.sh builds and installs PoCL.
+clspv_llvm := build/clspv/third_party/llvm/bin/llc
+mcl_test_exe := $(build_dir)/mcl_tests
+
+$(clspv_llvm):
+	tools/fetch_clspv_deps.sh
+	tools/build_clspv.sh
+
+# PoCL's own build is incremental, so this always hands over to it
+opencl: $(clspv_llvm) $(spirv_cross_archives)
+	tools/build_pocl.sh
+
+$(mcl_test_exe): tests/cl/test_cl.c
+	@mkdir -p $(dir $@)
+	$(CC) -Wall -g -O1 -arch $(shell uname -m) -Isubmodules/OpenCL-Headers -o $@ $< \
+	  -L$(mcl_dir)/lib -lmoocl -Wl,-rpath,$(CURDIR)/$(mcl_dir)/lib
+
+$(build_dir)/mcl_gl_tests: tests/cl/test_cl_gl.c $(mgl_lib)
+	$(CC) -Wall -g -O1 -arch $(shell uname -m) -Iinclude -Isubmodules/OpenCL-Headers -o $@ $< \
+	  -L$(mcl_dir)/lib -lmoocl -Wl,-rpath,$(CURDIR)/$(mcl_dir)/lib $(window_libs)
+
+# the same tests linked to Apple's OpenCL.framework, then moved onto
+# MooCL.framework the way an app is, by tools/moogl-dropin
+cl_dropin_exe := $(build_dir)/cl_dropin/mcl_tests
+$(cl_dropin_exe): tests/cl/test_cl.c $(clfw_bin) $(fw_bin)
+	rm -rf $(dir $@) && mkdir -p $(dir $@)
+	$(CC) -Wall -g -O1 -arch $(shell uname -m) -Isubmodules/OpenCL-Headers -o $(dir $@)apple_tests $< \
+	  -framework OpenCL -Wl,-headerpad_max_install_names
+	tools/moogl-dropin -o $@ $(dir $@)apple_tests
+
+# a GCD OpenCL app as Xcode builds one: openclc makes the kernel blocks and
+# GPU bitcode, the app links Apple's OpenCL.framework, then moogl-dropin
+openclc := /System/Library/Frameworks/OpenCL.framework/Libraries/openclc
+gcl_test_exe := $(build_dir)/gcl_test/test_gcl
+$(gcl_test_exe): tests/cl/test_gcl.c tests/cl/gcl_kernels.cl $(clfw_bin)
+	rm -rf $(dir $@) && mkdir -p $(dir $@)
+	cp tests/cl/gcl_kernels.cl $(dir $@)
+	cd $(dir $@) && $(openclc) -x cl -cl-std=CL1.2 -emit-gcl gcl_kernels.cl && \
+	  $(openclc) -x cl -cl-std=CL1.2 -arch gpu_64 -emit-llvm -c gcl_kernels.cl -o gcl_kernels.cl.gpu_64.bc
+	$(CC) -w -g -O1 -arch $(shell uname -m) -fblocks -I$(dir $@) -o $(dir $@)apple_test_gcl $< \
+	  $(dir $@)gcl_kernels.cl.c -framework OpenCL -Wl,-headerpad_max_install_names
+	tools/moogl-dropin -o $@ $(dir $@)apple_test_gcl
+
+# MooCL's tests through the Khronos ICD loader, MooCL named as the vendor
+icd_dir := $(build_dir)/icd-loader
+icd_test_exe := $(build_dir)/icd_test/mcl_tests
+$(icd_dir)/libOpenCL.dylib:
+	cmake -S submodules/OpenCL-ICD-Loader -B $(icd_dir) -G Ninja -DCMAKE_BUILD_TYPE=Release \
+	  -DOPENCL_ICD_LOADER_HEADERS_DIR=$(CURDIR)/submodules/OpenCL-Headers -DBUILD_TESTING=OFF \
+	  -DCMAKE_OSX_ARCHITECTURES=$(shell uname -m) > /dev/null
+	cmake --build $(icd_dir) > /dev/null
+$(icd_test_exe): tests/cl/test_cl.c $(icd_dir)/libOpenCL.dylib
+	mkdir -p $(dir $@)
+	$(CC) -w -g -O1 -arch $(shell uname -m) -Isubmodules/OpenCL-Headers -o $@ $< \
+	  -L$(icd_dir) -lOpenCL -Wl,-rpath,$(CURDIR)/$(icd_dir)
+
+cl-test: opencl $(mcl_test_exe) $(build_dir)/mcl_gl_tests $(cl_dropin_exe) $(gcl_test_exe) $(icd_test_exe)
+	MCL_DEVICE=gpu $(mcl_test_exe) $(T)
+	MCL_DEVICE=cpu $(mcl_test_exe) $(T)
+	$(build_dir)/mcl_gl_tests
+	MCL_DEVICE=gpu $(cl_dropin_exe) platform_and_device_answer_queries vector_add images_2d
+	$(gcl_test_exe)
+	@# the loader keeps clIcdGetPlatformIDsKHR to itself, so icd_entry_point is left out
+	OCL_ICD_FILENAMES=$(CURDIR)/$(mcl_dir)/lib/libmoocl.dylib MCL_DEVICE=gpu $(icd_test_exe) \
+	  platform vector_add images_2d out_of_order printf program_binaries separate_compile
+	@# exporting a CPU program binary links its kernels in-process with lld;
+	@# the Clang driver fallback is far slower
+	@if MCL_DEVICE=cpu POCL_DEBUG=warn POCL_KERNEL_CACHE=0 $(mcl_test_exe) program_binaries 2>&1 | grep -q "lld link"; then \
+	  echo "  FAIL  CPU kernels fell back from the in-process lld link"; exit 1; \
+	else echo "  ok    CPU kernels link in-process with lld"; fi
+	@if otool -L $(mcl_dir)/lib/libmoocl.dylib $(mcl_dir)/lib/pocl/*.dylib | grep -q /opt/homebrew; then \
+	  echo "  FAIL  MooCL links a Homebrew library"; exit 1; \
+	else echo "  ok    MooCL links no Homebrew libraries"; fi
+
+# the curated OpenCL-CTS tests; tools/build_cl_cts.sh builds them
+cl-cts: opencl
+	tools/run_cl_cts.sh $(T)
+
+lib: $(mgl_lib) $(fw_bin) $(build_dir)/libglfw.dylib $(fsr2_lib) $(sdl2_lib) $(sdl3_lib) $(sfml3_lib) $(sfml2_lib) $(raylib_lib) $(imgui_lib) $(glut_lib) $(glu_lib) $(if $(filter 1,$(OPENCL)),opencl $(clfw_bin))
 
 toolchain: $(mgl_toolchain_lib)
 
@@ -681,6 +799,6 @@ clean:
 	rm -f libmoogl.dylib
 	rm -f libglfw.dylib
 
-.PHONY: default test tests cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
+.PHONY: default test tests cl-test cl-cts opencl cts gears gears-test window-test gles-demo dbg lib framework clframework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
 
 -include $(deps)

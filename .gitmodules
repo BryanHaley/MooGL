@@ -15,7 +15,7 @@
 	branch = mgl
 [submodule "submodules/OpenCL-CTS"]
 	path = submodules/OpenCL-CTS
-	url = https://github.com/KhronosGroup/OpenCL-CTS.git
+	url = https://github.com/BryanHaley/OpenCL-CTS.git
 [submodule "submodules/FidelityFX-FSR2-OpenGL"]
 	path = submodules/FidelityFX-FSR2-OpenGL
 	url = https://github.com/JuanDiegoMontoya/FidelityFX-FSR2-OpenGL.git
@@ -78,3 +78,25 @@
 	path = submodules/OpenGLESDemo
 	url = https://github.com/BryanHaley/OpenGLESDemo.git
 	branch = mgl
+[submodule "submodules/clspv"]
+	path = submodules/clspv
+	url = https://github.com/BryanHaley/clspv.git
+[submodule "submodules/clvk"]
+	path = submodules/clvk
+	url = https://github.com/kpet/clvk.git
+[submodule "submodules/OpenCL-Headers"]
+	path = submodules/OpenCL-Headers
+	url = https://github.com/KhronosGroup/OpenCL-Headers.git
+[submodule "submodules/MoltenVK"]
+	path = submodules/MoltenVK
+	url = https://github.com/KhronosGroup/MoltenVK.git
+[submodule "submodules/mesa"]
+	path = submodules/mesa
+	url = https://gitlab.freedesktop.org/mesa/mesa.git
+	shallow = true
+[submodule "submodules/pocl"]
+	path = submodules/pocl
+	url = https://github.com/BryanHaley/pocl.git
+[submodule "submodules/OpenCL-ICD-Loader"]
+	path = submodules/OpenCL-ICD-Loader
+	url = https://github.com/KhronosGroup/OpenCL-ICD-Loader.git

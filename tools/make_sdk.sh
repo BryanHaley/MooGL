@@ -70,8 +70,9 @@ mkdir -p "$out/lib/cmake/MooGL" "$out/include/GL" "$out/include/KHR" "$out/inclu
 for lib in $libs; do
     cp "$build/$lib" "$out/lib/"
 done
-# drops in for OpenGL.framework in an existing app, with bin/moogl-dropin
+# drop in for OpenGL.framework and OpenCL.framework in an existing app, with bin/moogl-dropin
 cp -a "$build/MooGL.framework" "$out/lib/"
+cp -a "$build/MooCL.framework" "$out/lib/"
 mkdir -p "$out/bin"
 cp tools/moogl-dropin "$out/bin/"
 # programs built against a stock GLFW or SDL2 ask for them by these names
@@ -98,6 +99,12 @@ cp submodules/freeglut/include/GL/*.h "$out/include/GL/"
 cp tools/sdk/GLUT/glut.h "$out/include/GLUT/"
 cp submodules/glu/include/GL/glu.h tools/sdk/GL/gl.h tools/sdk/GL/glext.h "$out/include/GL/"
 cp include/AGL/agl.h "$out/include/AGL/"
+cp -R submodules/OpenCL-Headers/CL "$out/include/"
+# MooCL: libmoocl (PoCL), its drivers (CPU and Metal, with clspv) and kernel library
+cp -a build/pocl/install/lib/libmoocl*.dylib "$out/lib/"
+cp -R build/pocl/install/lib/pocl "$out/lib/"
+mkdir -p "$out/share"
+cp -R build/pocl/install/share/pocl "$out/share/"
 # Khronos's OpenGL ES headers, for code on ES contexts
 cp -R tools/sdk/GLES2 tools/sdk/GLES3 "$out/include/"
 cp -R "$build/sdl2/install/lib/cmake/SDL2" "$out/lib/cmake/"
@@ -146,6 +153,10 @@ cp submodules/glslang/LICENSE.txt "$out/licenses/glslang.txt"
 cp submodules/FidelityFX-FSR2-OpenGL/LICENSE.txt "$out/licenses/FidelityFX-FSR2.txt"
 cp submodules/SDL2/LICENSE.txt "$out/licenses/SDL2.txt"
 cp submodules/imgui/LICENSE.txt "$out/licenses/DearImGui.txt"
+cp submodules/clspv/LICENSE "$out/licenses/clspv.txt"
+cp submodules/clspv/third_party/llvm/llvm/LICENSE.TXT "$out/licenses/LLVM.txt"
+cp submodules/OpenCL-Headers/LICENSE "$out/licenses/OpenCL-Headers.txt"
+cp submodules/pocl/LICENSE "$out/licenses/PoCL.txt"
 cp submodules/freeglut/COPYING "$out/licenses/freeglut.txt"
 cp submodules/SDL3/LICENSE.txt "$out/licenses/SDL3.txt"
 cp submodules/SFML/license.md "$out/licenses/SFML.txt"
@@ -173,8 +184,8 @@ OpenGL 4.6 core on Metal, for Apple silicon Macs on macOS $MACOSX_DEPLOYMENT_TAR
 - \`sfml2/\`: SFML 2.6, with its own \`include/\`, \`lib/\` and CMake package
 - \`examples/\`: \`cmake -B build -DCMAKE_PREFIX_PATH=\$PWD/../.. && cmake --build build\`
 - \`nuget/\`: the FFX_FSR2 C# package for macOS, if present
-- \`bin/moogl-dropin\` and \`lib/MooGL.framework\`: run an existing app on MooGL without rebuilding it,
-  \`bin/moogl-dropin Some.app -o Some-MooGL.app\`
+- \`bin/moogl-dropin\`, \`lib/MooGL.framework\` and \`lib/MooCL.framework\`: run an existing app on MooGL,
+  and on MooCL if it uses OpenCL, without rebuilding it, \`bin/moogl-dropin Some.app -o Some-MooGL.app\`
 
 The full guide is at https://github.com/BryanHaley/MGL.
 EOF
@@ -221,6 +232,10 @@ if [ -n "${MOOGL_SIGN_IDENTITY:-}" ]; then
     codesign --force --timestamp --options runtime --sign "$MOOGL_SIGN_IDENTITY" \
         "$out"/lib/MooGL.framework/Versions/A/Libraries/*.dylib
     codesign --force --timestamp --options runtime --sign "$MOOGL_SIGN_IDENTITY" "$out/lib/MooGL.framework"
+    codesign --force --timestamp --options runtime --sign "$MOOGL_SIGN_IDENTITY" \
+        "$out"/lib/MooCL.framework/Versions/A/Libraries/*.dylib \
+        "$out"/lib/MooCL.framework/Versions/A/Libraries/pocl/*.dylib
+    codesign --force --timestamp --options runtime --sign "$MOOGL_SIGN_IDENTITY" "$out/lib/MooCL.framework"
 else
     codesign --force --sign - "$out/sfml2/lib/libsfml-window.2.6.2.dylib"
 fi
