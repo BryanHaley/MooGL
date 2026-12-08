@@ -6,7 +6,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 out=$root/build/cl-cts
 targets=("$@")
 if [ ${#targets[@]} -eq 0 ]; then
-    targets=($(grep -v '^#' "$root/tests/cl/cts_curated.txt" | awk 'NF {print $1}' | sort -u))
+    targets=($(grep -v '^#' "$root/tests/cl/cts_curated.txt" | awk 'NF {print ($1 ~ /:$/) ? $2 : $1}' | sort -u))
 fi
 cmake -S "$root/submodules/OpenCL-CTS" -B "$out" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
