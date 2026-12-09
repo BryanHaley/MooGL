@@ -805,6 +805,685 @@ GPU_TEST(compat_profile, old_glsl_reads_the_fixed_function_state)
     closeCompat(c, &t);
 }
 
+// a full-screen quad of position, texture coordinate and colour at locations
+// 0, 1 and 2, the way a game that set its own attributes up would feed it
+static GLuint attribQuad(void)
+{
+    static const GLfloat v[] = {
+        -1, -1, 0, 0, 1, 1, 1, 1,
+         1, -1, 1, 0, 1, 1, 1, 1,
+        -1,  1, 0, 1, 1, 1, 1, 1,
+         1,  1, 1, 1, 1, 1, 1, 1,
+    };
+    GLuint buf;
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_ARRAY_BUFFER, buf);
+    glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(GLfloat), (void *)0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(GLfloat), (void *)(2 * sizeof(GLfloat)));
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 8 * sizeof(GLfloat), (void *)(4 * sizeof(GLfloat)));
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glEnableVertexAttribArray(2);
+    return buf;
+}
+
+GPU_TEST(compat_profile, compatibility_context_is_not_forward_compatible)
+{
+    MGLTestTarget t;
+    GLint flags = -1;
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    // a forward-compatible context has none of the deprecated functions, so a
+    // loader that reads this bit (LWJGL does) drops glAlphaFunc and the rest
+    glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
+    CHECK_MSG(!(flags & GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT), "flags 0x%x", flags);
+
+    // asking for it later does not make a compatibility context lose them
+    MGLsetContextFlags(c, GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT | GL_CONTEXT_FLAG_DEBUG_BIT);
+    glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
+    CHECK_MSG(!(flags & GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT), "flags 0x%x", flags);
+    CHECK_MSG(flags & GL_CONTEXT_FLAG_DEBUG_BIT, "flags 0x%x", flags);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, core_context_stays_forward_compatible)
+{
+    GLint flags = 0;
+    GLMContext prev = MGLgetCurrentContext();
+    // a new one: other tests change the shared context's flags
+    GLMContext c = createGLMContextProfile(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT,
+                                           GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE, NULL, GL_CONTEXT_CORE_PROFILE_BIT);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    MGLsetCurrentContext(c);
+    CppCreateMGLRendererHeadless(c);
+    glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
+    MGLsetCurrentContext(prev);
+    destroyGLMContext(c);
+
+    CHECK_MSG(flags & GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT, "flags 0x%x", flags);
+}
+
+GPU_TEST(compat_profile, clear_takes_the_accumulation_buffer_bit)
+{
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    // there is no accumulation buffer to clear, so its bit is a no-op, but
+    // the other buffers named with it are still cleared
+    mgl_drain_errors();
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT | GL_ACCUM_BUFFER_BIT);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    pixel(&t, W / 2, H / 2, p);
+    CHECK_MSG(IS(p, 0, 0, 255), "centre %d %d %d", p[0], p[1], p[2]);
+
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, core_clear_refuses_the_accumulation_buffer_bit)
+{
+    mgl_drain_errors();
+    glClear(GL_COLOR_BUFFER_BIT | GL_ACCUM_BUFFER_BIT);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_VALUE);
+}
+
+GPU_TEST(compat_profile, glsl_330_may_use_the_old_texture_and_output_names)
+{
+    MGLTestTarget t;
+    unsigned char bl[4], br[4], tl[4];
+    GLMContext c = openCompat(&t);
+    // the shape of Project Zomboid's default shader: a 3.30 shader with no
+    // profile, which a compatibility context's drivers take with texture2D,
+    // its bias argument and gl_FragColor
+    static const char *vs =
+        "#version 330\n"
+        "layout (location = 0) in vec2 vPos;\n"
+        "layout (location = 1) in vec2 vUV;\n"
+        "layout (location = 2) in vec4 vCol;\n"
+        "out vec4 col;\n"
+        "out vec2 texCoord;\n"
+        "void main() {\n"
+        "    gl_Position = vec4(vPos, 0, 1);\n"
+        "    texCoord = vUV;\n"
+        "    col = vCol;\n"
+        "}\n";
+    static const char *fs =
+        "#version 330\n"
+        "uniform sampler2D DIFFUSE;\n"
+        "uniform int useTexture = 1;\n"
+        "in vec4 col;\n"
+        "in vec2 texCoord;\n"
+        "void main() {\n"
+        "    vec4 c = vec4(1.0);\n"
+        "    if (useTexture == 1)\n"
+        "        c = texture2D(DIFFUSE, texCoord.st, 0.0);\n"
+        "    c *= col;\n"
+        "    if (c.a == 0.0)\n"
+        "        discard;\n"
+        "    gl_FragColor = c;\n"
+        "}\n";
+    char log[1024] = "";
+    GLuint tex, prog, buf;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof(log));
+    CHECK_MSG(prog != 0, "build: %s", log);
+    if (!prog)
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    tex = checker();
+    buf = attribQuad();
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "DIFFUSE"), 0);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    // red, green / blue, white, stretched over the target
+    pixel(&t, 4, 4, bl);
+    pixel(&t, W - 4, 4, br);
+    pixel(&t, 4, H - 4, tl);
+    CHECK_MSG(IS(bl, 255, 0, 0), "bottom left %d %d %d", bl[0], bl[1], bl[2]);
+    CHECK_MSG(IS(br, 0, 255, 0), "bottom right %d %d %d", br[0], br[1], br[2]);
+    CHECK_MSG(IS(tl, 0, 0, 255), "top left %d %d %d", tl[0], tl[1], tl[2]);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteBuffers(1, &buf);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, glsl_150_core_may_use_texture2D)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    // the shape of Project Zomboid's world shader; Mesa takes the old lookup
+    // functions below GLSL 4.20 whatever profile the shader names
+    static const char *vs =
+        "#version 150 core\n"
+        "in vec4 in_Position;\n"
+        "in vec2 in_TextureCoord;\n"
+        "out vec2 pass_TextureCoord;\n"
+        "void main() {\n"
+        "    gl_Position = in_Position;\n"
+        "    pass_TextureCoord = in_TextureCoord;\n"
+        "}\n";
+    static const char *fs =
+        "\xEF\xBB\xBF#version 150 core\n"
+        "uniform sampler2D texture_diffuse;\n"
+        "in vec2 pass_TextureCoord;\n"
+        "out vec4 out_Color;\n"
+        "void main() {\n"
+        "    out_Color = vec4(texture2D(texture_diffuse, pass_TextureCoord).xyz, 1.0);\n"
+        "}\n";
+    char log[1024] = "";
+    GLuint prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof(log));
+    CHECK_MSG(prog != 0, "build: %s", log);
+    if (prog)
+        glDeleteProgram(prog);
+
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, texture2D_reads_integer_samplers)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    // the shape of Project Zomboid's imposter shader: texture2D on an
+    // unsigned sampler, which NVIDIA's compiler takes
+    static const char *vs =
+        "#version 330\n"
+        "layout (location = 0) in vec2 pos;\n"
+        "out vec2 texcoord;\n"
+        "void main() { texcoord = pos; gl_Position = vec4(pos, 0, 1); }\n";
+    static const char *fs =
+        "#version 330\n"
+        "uniform sampler2D tex;\n"
+        "uniform usampler2D stencil;\n"
+        "uniform isampler2D counts;\n"
+        "in vec2 texcoord;\n"
+        "layout (location = 0) out vec4 colour;\n"
+        "void main() {\n"
+        "    uint s = texture2D(stencil, texcoord, 0.0).r;\n"
+        "    int n = texture2D(counts, texcoord).r;\n"
+        "    colour = texture2D(tex, texcoord, 0.0) * float(s) * float(n);\n"
+        "}\n";
+    char log[1024] = "";
+    GLuint prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof(log));
+    CHECK_MSG(prog != 0, "build: %s", log);
+    if (prog)
+        glDeleteProgram(prog);
+
+    closeCompat(c, &t);
+}
+
+static GLuint compiled(GLenum type, const char *src)
+{
+    GLuint sh = glCreateShader(type);
+    GLint ok = GL_FALSE;
+    char log[1024] = "";
+
+    glShaderSource(sh, 1, &src, NULL);
+    glCompileShader(sh);
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    glGetShaderInfoLog(sh, sizeof log, NULL, log);
+    CHECK_MSG(ok == GL_TRUE, "compile: %s", log);
+    return sh;
+}
+
+GPU_TEST(compat_profile, old_glsl_helper_units_link_into_a_330_stage_twice)
+{
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+    // the shape of Project Zomboid's shaders: a 3.30 main declares what its
+    // #include pasted in, and helper units in older GLSL hold the bodies; a
+    // second program links the same helpers again
+    static const char *vs =
+        "#version 330\n"
+        "layout (location = 0) in vec2 vPos;\n"
+        "void main() { gl_Position = vec4(vPos, 0, 1); }\n";
+    static const char *fs_main =
+        "#version 330\n"
+        "uniform float amount;\n"
+        "vec3 rgb2hsv(vec3 c);\n"
+        "vec3 hueShift(vec3 col, float amount);\n"
+        "void main() {\n"
+        "    gl_FragColor = vec4(hueShift(vec3(1.0, 0.0, 0.5), amount), 1.0);\n"
+        "}\n";
+    static const char *fs_math =
+        "#version 110\n"
+        "vec3 rgb2hsv(vec3 c) { return c.zyx; }\n"
+        "vec3 hsv2rgb(vec3 c) { return c.zyx; }\n";
+    static const char *fs_hue =
+        "#version 120\n"
+        "vec3 rgb2hsv(vec3 c);\n"
+        "vec3 hueShift(vec3 col, float amount) { return rgb2hsv(col) * amount; }\n";
+    GLuint v, f, math, hue, buf;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    v = compiled(GL_VERTEX_SHADER, vs);
+    f = compiled(GL_FRAGMENT_SHADER, fs_main);
+    math = compiled(GL_FRAGMENT_SHADER, fs_math);
+    hue = compiled(GL_FRAGMENT_SHADER, fs_hue);
+    buf = attribQuad();
+
+    for (int i = 0; i < 2; i++)
+    {
+        GLuint prog = glCreateProgram();
+        GLint ok = GL_FALSE;
+        char log[1024] = "";
+
+        glAttachShader(prog, v);
+        glAttachShader(prog, f);
+        glAttachShader(prog, math);
+        glAttachShader(prog, hue);
+        glLinkProgram(prog);
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        CHECK_MSG(ok == GL_TRUE, "program %d link: %s", i, log);
+
+        if (ok)
+        {
+            glClear(GL_COLOR_BUFFER_BIT);
+            glUseProgram(prog);
+            glUniform1f(glGetUniformLocation(prog, "amount"), 1.0f);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+            // (1, 0, 0.5) reversed by the helper
+            pixel(&t, W / 2, H / 2, p);
+            CHECK_MSG(IS(p, 128, 0, 255), "program %d drew %d %d %d", i, p[0], p[1], p[2]);
+            glUseProgram(0);
+        }
+
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDeleteShader(v);
+    glDeleteShader(f);
+    glDeleteShader(math);
+    glDeleteShader(hue);
+    glDeleteBuffers(1, &buf);
+    closeCompat(c, &t);
+}
+
+// a program of one vertex unit and several fragment units, drawn over the
+// whole target; 0 when it does not link
+static GLuint linkUnits(const char *vs, const char **fs, int nfs)
+{
+    GLuint prog = glCreateProgram(), units[8];
+    GLint ok = GL_FALSE;
+    char log[2048] = "";
+
+    units[0] = compiled(GL_VERTEX_SHADER, vs);
+    for (int i = 0; i < nfs; i++)
+        units[i + 1] = compiled(GL_FRAGMENT_SHADER, fs[i]);
+    for (int i = 0; i <= nfs; i++)
+        glAttachShader(prog, units[i]);
+
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    glGetProgramInfoLog(prog, sizeof log, NULL, log);
+    CHECK_MSG(ok == GL_TRUE, "link: %s", log);
+
+    for (int i = 0; i <= nfs; i++)
+        glDeleteShader(units[i]);
+
+    if (!ok)
+    {
+        glDeleteProgram(prog);
+        return 0;
+    }
+
+    return prog;
+}
+
+static const char *posOnly =
+    "#version 330\n"
+    "layout (location = 0) in vec2 vPos;\n"
+    "void main() { gl_Position = vec4(vPos, 0, 1); }\n";
+
+GPU_TEST(compat_profile, old_glsl_units_of_one_stage_may_each_use_texture2D)
+{
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+    // each unit gets the old lookups' replacements; two of one stage must not
+    // both define them for the link
+    const char *fs[2] = {
+        "#version 120\n"
+        "uniform sampler2D tex;\n"
+        "vec4 corner();\n"
+        "void main() { gl_FragColor = texture2D(tex, vec2(0.25, 0.25)) + corner(); }\n",
+        "#version 120\n"
+        "uniform sampler2D tex;\n"
+        "vec4 corner() { return texture2D(tex, vec2(0.75, 0.75)) * vec4(0.0, 0.0, 1.0, 0.0); }\n",
+    };
+    GLuint tex, buf, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    tex = checker();
+    buf = attribQuad();
+    prog = linkUnits(posOnly, fs, 2);
+
+    if (prog)
+    {
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        // red from the first texel, and the blue of white's from the last
+        pixel(&t, W / 2, H / 2, p);
+        CHECK_MSG(IS(p, 255, 0, 255), "drew %d %d %d", p[0], p[1], p[2]);
+
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteBuffers(1, &buf);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, old_glsl_may_redefine_a_built_in_function)
+{
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+    // the shape of Project Zomboid's util/math: GLSL 1.10 lets a shader
+    // define clamp, min and max of its own, and its calls then use those.
+    // Metal has functions of the same names, which must not collide; the
+    // early returns keep the helper from being inlined
+    const char *fs[2] = {
+        "#version 330\n"
+        "uniform vec3 v;\n"
+        "vec3 clamp(vec3 a, float min, float max);\n"
+        "float min(float a, float b);\n"
+        "void main() { gl_FragColor = vec4(clamp(v, 0.0, 1.0).xy, min(v.z, 1.0), 1.0); }\n",
+        "#version 110\n"
+        "float min(float a, float b) { return b; }\n"
+        "float max(float a, float b) { return a; }\n"
+        "float clamp(float a, float min, float max) {\n"
+        "    if (a > max) return max;\n"
+        "    if (a < min) return min;\n"
+        "    return max;\n"
+        "}\n"
+        "vec3 clamp(vec3 a, float min, float max) {\n"
+        "    vec3 result;\n"
+        "    result.x = clamp(a.x, min, max);\n"
+        "    result.y = clamp(a.y, min, max);\n"
+        "    result.z = clamp(a.z, min, max);\n"
+        "    return result;\n"
+        "}\n",
+    };
+    GLuint buf, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    buf = attribQuad();
+    prog = linkUnits(posOnly, fs, 2);
+
+    if (prog)
+    {
+        glUseProgram(prog);
+        glUniform3f(glGetUniformLocation(prog, "v"), 0.25f, 0.5f, 0.0f);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        // the shader's own clamp gives its maximum for a value inside the
+        // range, and its min the second value
+        pixel(&t, W / 2, H / 2, p);
+        CHECK_MSG(IS(p, 255, 255, 255), "drew %d %d %d", p[0], p[1], p[2]);
+
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteBuffers(1, &buf);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_name_the_shader_defines_is_its_own)
+{
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+    // ported shaders often map the old lookup to the new one themselves; the
+    // rewrite of gl_FragColor must leave their macro working
+    const char *fs[1] = {
+        "#version 330\n"
+        "#define texture2D texture\n"
+        "uniform sampler2D tex;\n"
+        "void main() { gl_FragColor = texture2D(tex, vec2(0.25, 0.25)); }\n",
+    };
+    GLuint tex, buf, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    tex = checker();
+    buf = attribQuad();
+    prog = linkUnits(posOnly, fs, 1);
+
+    if (prog)
+    {
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        pixel(&t, W / 2, H / 2, p);
+        CHECK_MSG(IS(p, 255, 0, 0), "drew %d %d %d", p[0], p[1], p[2]);
+
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteBuffers(1, &buf);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+// draws the checker's red corner through fs and says what came out
+static void checkerCorner(const char *fs, int r, int g, int b)
+{
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+    GLuint tex, buf, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    tex = checker();
+    buf = attribQuad();
+    prog = linkUnits(posOnly, &fs, 1);
+
+    if (prog)
+    {
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        pixel(&t, W / 2, H / 2, p);
+        CHECK_MSG(IS(p, r, g, b), "drew %d %d %d", p[0], p[1], p[2]);
+
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteBuffers(1, &buf);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_lookup_the_shader_writes_itself_is_its_own)
+{
+    // GLSL lets a shader define a function a built-in has the name of; this
+    // one swaps red and blue, so it shows which of the two was called
+    checkerCorner("#version 330\n"
+                  "uniform sampler2D tex;\n"
+                  "vec4 texture2D(sampler2D s, vec2 c) { return texture(s, c).bgra; }\n"
+                  "void main() { gl_FragColor = texture2D(tex, vec2(0.25, 0.25)); }\n",
+                  0, 0, 255);
+}
+
+GPU_TEST(compat_profile, a_330_shader_may_name_a_variable_sample)
+{
+    // sample, patch, subroutine and precise are names until GLSL 4.00, and
+    // the rewrite hands glslang a 4.10 shader
+    checkerCorner("#version 330\n"
+                  "uniform sampler2D tex;\n"
+                  "vec4 tint(vec4 patch) { return patch; }\n"
+                  "void main() { vec4 sample = texture2D(tex, vec2(0.25, 0.25)); gl_FragColor = tint(sample); }\n",
+                  255, 0, 0);
+}
+
+GPU_TEST(compat_profile, a_uniform_named_sample_keeps_its_name)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    // a name the application asks for cannot be changed under it; this
+    // shader does not compile, as before
+    const char *fs =
+        "#version 330\n"
+        "uniform vec4 sample;\n"
+        "void main() { gl_FragColor = sample; }\n";
+    GLuint sh;
+    GLint ok = GL_TRUE;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    sh = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(sh, 1, &fs, NULL);
+    glCompileShader(sh);
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    CHECK(ok == GL_FALSE);
+
+    glDeleteShader(sh);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, glsl_430_without_a_profile_may_use_texture2D)
+{
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+    // the shape of Project Zomboid's blitSimple; its 4.30 features stay
+    const char *fs[1] = {
+        "#version 430\n"
+        "layout (binding = 0) uniform sampler2D Tex;\n"
+        "layout (location = 0) out vec4 colour;\n"
+        "void main() { colour = texture2D(Tex, vec2(0.25, 0.25), 1.0); }\n",
+    };
+    GLuint tex, buf, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    tex = checker();
+    buf = attribQuad();
+    prog = linkUnits(posOnly, fs, 1);
+
+    if (prog)
+    {
+        glUseProgram(prog);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        pixel(&t, W / 2, H / 2, p);
+        CHECK_MSG(IS(p, 255, 0, 0), "drew %d %d %d", p[0], p[1], p[2]);
+
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteBuffers(1, &buf);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, glsl_330_without_old_names_is_left_alone)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    static const char *fs =
+        "#version 330\n"
+        "uniform sampler2D tex;\n"
+        "in vec2 uv;\n"
+        "out vec4 colour;\n"
+        "void main() {\n"
+        "    colour = texture(tex, uv);\n"
+        "}\n";
+    char back[1024] = "";
+    GLuint sh;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    sh = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(sh, 1, &fs, NULL);
+    glGetShaderSource(sh, sizeof back, NULL, back);
+    CHECK_STR_EQ(back, fs);
+    glDeleteShader(sh);
+
+    closeCompat(c, &t);
+}
+
 static void twoQuads(void)
 {
     // green on the left, the same value given for every vertex

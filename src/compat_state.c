@@ -2051,4 +2051,12 @@ void mglCompatFree(GLMContext ctx)
     ctx->compat = NULL;
 }
 
+unsigned mglCompatTexturesOn(GLMContext ctx)
+{
+    if (ctx->compat == NULL)
+        return 0;
+
+    return (ctx->compat->tex[0].enabled & 0xff) | ((ctx->compat->tex[1].enabled & 0xff) << 8);
+}
+
 #endif /* MGL_COMPAT_CONTEXTS */

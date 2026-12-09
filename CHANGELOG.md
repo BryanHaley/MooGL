@@ -25,6 +25,8 @@
 - A shader cache in `~/Library/Caches/MooGL`: a second launch skips glslang and SPIRV-Cross.
   Minecraft with BetterVoxels builds its shaders in about 6 s on a second launch, down from 20.
 - `MGL_BUILD_TIMES=1` prints how long each step of building shaders took.
+- `MGL_DEBUG_FRAMES=n` prints, every n seconds, what one frame did: its clears, draws and
+  blits with the state each was made with.
 - `GL_GENERATE_MIPMAP` in compatibility contexts: an upload to a 2D texture's base level makes
   its mipmaps again.
 - Plain pixels uploaded to an S3TC format are compressed on the way in, as Apple's driver does.
@@ -171,6 +173,38 @@
     each draw.
 
 ### Fixed
+- Project Zomboid runs on MooGL through LWJGL.
+  - A compatibility context no longer reports itself forward compatible, so LWJGL keeps the
+    deprecated functions; it dropped them all, and the first glAlphaFunc aborted the JVM.
+  - glClear takes GL_ACCUM_BUFFER_BIT in a compatibility context, where it clears nothing.
+  - A desktop shader below GLSL 4.20, or from 4.20 one that names no profile, may use the old
+    lookups and outputs (texture2D, gl_FragColor and the rest) in a compatibility context, as
+    Mesa and NVIDIA take them. Only shaders that use them are rewritten, and a name the shader
+    #defines itself is left alone. texture2D also reads integer samplers, as NVIDIA's does.
+  - A UTF-8 byte order mark ahead of #version is skipped.
+  - Several units of one stage that each use texture2D link; each unit's replacements have
+    names of its own.
+  - A shader's own function named like a built-in one, as GLSL 1.10 lets a shader define
+    clamp or min, no longer makes Metal's calls to it ambiguous.
+  - A shader function may hand one element of a sampler array, or the whole array, on to
+    another function; Metal refused the shader. Each element of a sampler array also has its
+    own LOD bias and border colour now; they all took the first element's.
+  - There are 192 texture units, up from 128, as desktop drivers give; Viewpoint binds
+    textures on units up to 159.
+  - A program bound in the middle of a render pass draws with its own uniforms. Unless one
+    had been written since it last drew, it drew with the buffers of the program before it:
+    with Viewpoint in first person the game's interface shader read 0 for `useTexture`, and
+    the screen went white whenever a menu was up.
+  - Blending is left off for an integer colour buffer, as GL has it; Metal aborted the
+    process on Viewpoint's draw into an `R16UI` target with `GL_BLEND` on.
+  - A shader's own function with an old lookup's name, `vec4 texture2D(sampler2D, vec2)`, is
+    its own again; the rewrite of the old names gave it a second definition.
+  - A shader below GLSL 4.00 that the rewrite moves to 4.10 may still name a local `sample`,
+    `patch`, `subroutine` or `precise`, which are words of the language from 4.00.
+- A stage split across several shaders links again, and so does the next program that shares
+  them. The glslang fix that did this was never published, so the submodule now points at a
+  fork that has it again: the merged stage starts from a copy of the first unit's globals
+  instead of the unit's own.
 - Metal's own shader cache now finds MooGL's shaders on a second launch. Their entry points
   were named after GL shader numbers, which change between runs, so every Metal compile
   started over; a warm Minecraft launch spent 26 s on it.

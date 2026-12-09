@@ -671,6 +671,71 @@ GPU_TEST(uniform, update_between_draws_takes_effect)
     mgl_target_destroy(&t);
 }
 
+// Each program keeps its uniforms in buffers of its own. A program bound in
+// the middle of a pass, whose uniforms nobody had written since they were last
+// on an encoder, drew with the buffers of the program before it: Project
+// Zomboid's interface shader read 0 for the switch that says to use its
+// texture, and painted the screen white.
+GPU_TEST(uniform, a_program_bound_mid_pass_reads_its_own)
+{
+    MGLTestTarget t;
+    char log[2048] = { 0 };
+    GLuint first, second, vao, vbo = 0;
+    unsigned char *px, c[4];
+
+    static const char *fs_first =
+        "#version 460 core\n"
+        "uniform vec4 shade;\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = shade; }\n";
+    static const char *fs_second =
+        "#version 460 core\n"
+        "uniform int green;\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = green == 1 ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(1.0); }\n";
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+
+    first = mgl_build_program(VS_PASSTHRU, fs_first, log, sizeof log);
+    second = mgl_build_program(VS_PASSTHRU, fs_second, log, sizeof log);
+    if (!first || !second) { mgl_target_destroy(&t); SKIP("shader failed to build"); }
+
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+
+    // the second program's uniform is set and drawn with once, so its buffer
+    // has been on an encoder and has nothing new in it
+    glUseProgram(second);
+    glUniform1i(glGetUniformLocation(second, "green"), 1);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // one pass: the first program, then the second with nothing else changed
+    glUseProgram(first);
+    glUniform4f(glGetUniformLocation(first, "shade"), 0.0f, 0.0f, 0.0f, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    glUseProgram(second);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    px = mgl_read_rgba8(&t);
+    if (!px) SKIP("readback failed");
+
+    mgl_pixel_at(px, &t, W / 2, H / 2, c);
+    CHECK_MSG(c[0] < 60 && c[1] > 200 && c[2] < 60, "drew %d %d %d, want the second program's green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    free(px);
+    glUseProgram(0);
+    glDeleteProgram(first);
+    glDeleteProgram(second);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
 // GL draws with no fragment shader at all: nothing is coloured, but depth
 // and stencil are still written. The vertex function such a program is
 // built with returns nothing, for GL_RASTERIZER_DISCARD, so a second one

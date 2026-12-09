@@ -88,6 +88,11 @@ void initGLSLInput(GLMContext ctx, GLuint type, const char *src, glslang_input_t
     // the fields set below are not all of them, and glslang reads the rest
     memset(input, 0, sizeof(*input));
 
+    // a UTF-8 byte order mark, as Windows editors save, is no token of GLSL's;
+    // drivers skip it, and glslang would refuse the #version after it
+    if (!strncmp(src, "\xEF\xBB\xBF", 3))
+        src += 3;
+
     input->language = GLSLANG_SOURCE_GLSL;
     input->stage = getGLSLStage(type);
     input->client = GLSLANG_CLIENT_OPENGL;

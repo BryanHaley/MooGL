@@ -414,7 +414,7 @@ void mglBindTexture(GLMContext ctx, GLenum target, GLuint texture)
     active_texture = STATE(active_texture);
 
     GLuint mask_index = active_texture / 32;
-    GLuint mask = (0x1 << active_texture);
+    GLuint mask = 0x1u << (active_texture % 32);
 
     if (ptr)
     {

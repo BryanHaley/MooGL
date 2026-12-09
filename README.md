@@ -277,6 +277,7 @@ On a Retina screen the framebuffer has more pixels than the window has points. S
 - `MGL_DEBUG_MSL=1` prints the Metal shader each GL shader turned into.
 - `MGL_DEBUG_CONTEXT=1` prints every function a loader asked for that MooGL lacks.
 - `MGL_BUILD_TIMES=1` prints, at exit, how long shader compiles, links, translation, Metal compiles and pipelines took.
+- `MGL_DEBUG_FRAMES=n` prints, every n seconds, one frame's clears, draws and blits with their state.
 
 MooGL keeps what it made from each shader in `~/Library/Caches/MooGL/<program>`, so a second launch skips most of the work. Each program's folder is kept under 256 MB (`MGL_SHADER_CACHE_MAX_MB` changes it), and a new build of MooGL starts it over. `MGL_SHADER_CACHE=0` turns it off; `MGL_SHADER_CACHE_VERIFY=1` does the work anyway and reports anything that differs.
 

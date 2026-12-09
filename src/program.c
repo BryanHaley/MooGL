@@ -2184,6 +2184,87 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp
     return msl;
 }
 
+// A shader's own function may have the name of a built-in one: GLSL 1.10 and
+// 1.20 let it define clamp or min, and any version overload them. Metal has
+// functions of the same names, and a call with the same argument types then
+// matches the shader's and Metal's equally well. These are the shader's
+// functions with such names, which are renamed before the MSL is written.
+#define MGL_MAX_RENAMED_FUNCTIONS 64
+
+typedef struct {
+    uint32_t id;
+    char name[24];
+} BuiltinNamedFunction;
+
+static bool isFunction(const unsigned int *w, size_t n, uint32_t id)
+{
+    const uint32_t OpFunction = 54;
+
+    for (size_t i = 5; i < n;)
+    {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffff;
+
+        if (wc == 0 || i + wc > n)
+            break;
+
+        if (op == OpFunction && wc >= 3 && w[i + 2] == id)
+            return true;
+
+        i += wc;
+    }
+
+    return false;
+}
+
+static int builtinNamedFunctions(const unsigned int *w, size_t n, BuiltinNamedFunction *out, int max)
+{
+    static const char *const builtins[] = {
+        "abs", "acos", "acosh", "all", "any", "asin", "asinh", "atan", "atanh", "ceil", "clamp", "cos",
+        "cosh", "cross", "degrees", "determinant", "distance", "dot", "exp", "exp2", "faceforward", "floor",
+        "fma", "fract", "frexp", "isinf", "isnan", "ldexp", "length", "log", "log2", "max", "min", "mix",
+        "modf", "normalize", "pow", "radians", "reflect", "refract", "round", "sign", "sin", "sinh",
+        "smoothstep", "sqrt", "step", "tan", "tanh", "transpose", "trunc",
+    };
+    const uint32_t OpName = 5;
+    int count = 0;
+
+    if (w == NULL || n < 5)
+        return 0;
+
+    for (size_t i = 5; i < n && count < max;)
+    {
+        uint32_t wc = w[i] >> 16, op = w[i] & 0xffff;
+
+        if (wc == 0 || i + wc > n)
+            break;
+
+        // glslang names a function by its signature, as in "clamp(f1;f1;f1;"
+        if (op == OpName && wc >= 3)
+        {
+            const char *name = (const char *)&w[i + 2];
+            size_t len = strnlen(name, (size_t)(wc - 2) * 4);
+            const char *paren = memchr(name, '(', len);
+            size_t base = paren ? (size_t)(paren - name) : len;
+
+            for (size_t b = 0; b < sizeof builtins / sizeof builtins[0]; b++)
+            {
+                // a variable may be called min too; only functions are renamed
+                if (base == strlen(builtins[b]) && !strncmp(name, builtins[b], base) && isFunction(w, n, w[i + 1]))
+                {
+                    out[count].id = w[i + 1];
+                    snprintf(out[count].name, sizeof out[count].name, "mgl_%s", builtins[b]);
+                    count++;
+                    break;
+                }
+            }
+        }
+
+        i += wc;
+    }
+
+    return count;
+}
+
 static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, const char *entry_override)
 {
     const SpvId *spirv;
@@ -2198,6 +2279,8 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
     spvc_resources resources = NULL;
     const spvc_reflected_resource *list = NULL;
     const char *result = NULL;
+    BuiltinNamedFunction renamed[MGL_MAX_RENAMED_FUNCTIONS];
+    int renamed_count = 0;
     size_t count;
     size_t i;
     unsigned int *lowered = NULL;
@@ -2323,6 +2406,7 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
             }
         }
 
+        renamed_count = builtinNamedFunctions(src, n, renamed, MGL_MAX_RENAMED_FUNCTIONS);
         parse_res = spvc_context_parse_spirv(context, src, n, &ir);
         free(zeroed);
     }
@@ -2349,6 +2433,10 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
 
         ERROR_RETURN_VALUE(GL_INVALID_OPERATION, NULL);
     }
+
+    for (int r = 0; r < renamed_count; r++)
+        spvc_compiler_set_name(compiler_msl, renamed[r].id, renamed[r].name);
+
     // Metal has no cull distance and SPIRV-Cross's MSL backend writes broken
     // code for it, so the builtin never reaches the output. MGL culls in a
     // compute pass of its own instead. The stages ahead of the tessellator
