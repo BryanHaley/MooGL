@@ -480,9 +480,18 @@ $(clspv_llvm):
 opencl: $(clspv_llvm) $(spirv_cross_archives)
 	tools/build_pocl.sh
 
-$(mcl_test_exe): tests/cl/test_cl.c
+# SPIR-V for the clCreateProgramWithIL test, as a C array
+cl_il_header := $(build_dir)/cl_il/il_kernels.h
+$(cl_il_header): tests/cl/il_kernels.cl
 	@mkdir -p $(dir $@)
-	$(CC) -Wall -g -O1 -arch $(shell uname -m) -Isubmodules/OpenCL-Headers -o $@ $< \
+	build/clspv/third_party/llvm/bin/clang -cc1 -triple spir64-unknown-unknown -cl-std=CL1.2 \
+	  -finclude-default-header -emit-llvm-bc -o $(dir $@)il_kernels.bc $<
+	build/spirv-llvm-translator/install/bin/llvm-spirv $(dir $@)il_kernels.bc -o $(dir $@)il_kernels.spv
+	cd $(dir $@) && xxd -i -n il_kernels_spv il_kernels.spv > il_kernels.h
+
+$(mcl_test_exe): tests/cl/test_cl.c $(cl_il_header)
+	@mkdir -p $(dir $@)
+	$(CC) -Wall -g -O1 -arch $(shell uname -m) -Isubmodules/OpenCL-Headers -I$(dir $(cl_il_header)) -o $@ $< \
 	  -L$(mcl_dir)/lib -lmoocl -Wl,-rpath,$(CURDIR)/$(mcl_dir)/lib
 
 $(build_dir)/mcl_gl_tests: tests/cl/test_cl_gl.c $(mgl_lib)
@@ -492,9 +501,9 @@ $(build_dir)/mcl_gl_tests: tests/cl/test_cl_gl.c $(mgl_lib)
 # the same tests linked to Apple's OpenCL.framework, then moved onto
 # MooCL.framework the way an app is, by tools/moogl-dropin
 cl_dropin_exe := $(build_dir)/cl_dropin/mcl_tests
-$(cl_dropin_exe): tests/cl/test_cl.c $(clfw_bin) $(fw_bin)
+$(cl_dropin_exe): tests/cl/test_cl.c $(cl_il_header) $(clfw_bin) $(fw_bin)
 	rm -rf $(dir $@) && mkdir -p $(dir $@)
-	$(CC) -Wall -g -O1 -arch $(shell uname -m) -Isubmodules/OpenCL-Headers -o $(dir $@)apple_tests $< \
+	$(CC) -Wall -g -O1 -arch $(shell uname -m) -Isubmodules/OpenCL-Headers -I$(dir $(cl_il_header)) -o $(dir $@)apple_tests $< \
 	  -framework OpenCL -Wl,-headerpad_max_install_names
 	tools/moogl-dropin -o $@ $(dir $@)apple_tests
 
@@ -519,9 +528,9 @@ $(icd_dir)/libOpenCL.dylib:
 	  -DOPENCL_ICD_LOADER_HEADERS_DIR=$(CURDIR)/submodules/OpenCL-Headers -DBUILD_TESTING=OFF \
 	  -DCMAKE_OSX_ARCHITECTURES=$(shell uname -m) > /dev/null
 	cmake --build $(icd_dir) > /dev/null
-$(icd_test_exe): tests/cl/test_cl.c $(icd_dir)/libOpenCL.dylib
+$(icd_test_exe): tests/cl/test_cl.c $(cl_il_header) $(icd_dir)/libOpenCL.dylib
 	mkdir -p $(dir $@)
-	$(CC) -w -g -O1 -arch $(shell uname -m) -Isubmodules/OpenCL-Headers -o $@ $< \
+	$(CC) -w -g -O1 -arch $(shell uname -m) -Isubmodules/OpenCL-Headers -I$(dir $(cl_il_header)) -o $@ $< \
 	  -L$(icd_dir) -lOpenCL -Wl,-rpath,$(CURDIR)/$(icd_dir)
 
 cl-test: opencl $(mcl_test_exe) $(build_dir)/mcl_gl_tests $(cl_dropin_exe) $(gcl_test_exe) $(icd_test_exe)

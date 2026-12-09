@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds MooCL: PoCL with its CPU drivers and the Metal driver, installed into
 # build/pocl/install (lib/libmoocl.dylib, lib/pocl/ drivers, share/pocl/).
-# Needs build/clspv (tools/build_clspv.sh) and SPIRV-Cross (tools/build_deps.sh).
+# Needs build/clspv and the SPIR-V translator (tools/build_clspv.sh) and SPIRV-Cross (tools/build_deps.sh).
 # PoCL's CPU compiler links statically to the LLVM, clang and lld that
 # tools/build_clspv.sh builds, so nothing points into Homebrew.
 # The platform is named Apple, as Apple's OpenCL is: apps such as darktable
@@ -40,6 +40,11 @@ cmake -S "$root/submodules/pocl" -B "$out" -G Ninja \
     -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}" \
     -DCMAKE_CXX_FLAGS="-I$llvm_src/lld/include -I$llvm_src/clang/include -I$llvm_build/tools/clang/include" \
     -DENABLE_HWLOC=OFF \
+    -DENABLE_OPENCL_3_1=ON \
+    -DENABLE_SPIRV=ON \
+    -DENABLE_CONFORMANCE=ON \
+    -DLLVM_SPIRV_ROOT="$root/build/spirv-llvm-translator/install" \
+    -DHOST_LLVM_SPIRV="$root/build/spirv-llvm-translator/install/bin/llvm-spirv" \
     -DCMAKE_DISABLE_FIND_PACKAGE_LIBJPEG_TURBO=ON \
     -DCMAKE_DISABLE_FIND_PACKAGE_onnxruntime=ON \
     -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON \

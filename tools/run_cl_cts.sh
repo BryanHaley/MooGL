@@ -7,7 +7,7 @@
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cts=$root/build/cl-cts
-budget=${BUDGET:-600}
+budget=${BUDGET:-900}
 logs=$root/build/cl-cts-logs
 mkdir -p "$logs"
 # an empty kernel cache, so the time doesn't depend on earlier runs

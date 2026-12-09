@@ -25,3 +25,23 @@ cmake --build "$out" -j "${JOBS:-8}" --target clspv_core clspv
 # PoCL's CPU compiler uses the same LLVM, with lld to link kernels
 cmake --build "$out" -j "${JOBS:-8}" --target llvm-libraries lldMachO lldCommon \
     llvm-config llc opt llvm-as llvm-dis llvm-link clang
+# The SPIR-V reader for clCreateProgramWithIL, on the same LLVM. It wants
+# newer SPIR-V headers than clspv's, at the commit it names.
+tr_headers=$root/build/spirv-headers-translator
+tag=$(cat "$root/submodules/SPIRV-LLVM-Translator/spirv-headers-tag.conf")
+if [ "$(cat "$tr_headers.tag" 2>/dev/null)" != "$tag" ]; then
+    git -C "$root/submodules/SPIRV-Headers" cat-file -e "$tag" 2>/dev/null ||
+        git -C "$root/submodules/SPIRV-Headers" fetch -q origin "$tag"
+    rm -rf "$tr_headers" && mkdir -p "$tr_headers"
+    git -C "$root/submodules/SPIRV-Headers" archive "$tag" | tar -x -C "$tr_headers"
+    echo "$tag" > "$tr_headers.tag"
+fi
+cmake -S "$root/submodules/SPIRV-LLVM-Translator" -B "$root/build/spirv-llvm-translator" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}" \
+    -DLLVM_DIR="$out/third_party/llvm/lib/cmake/llvm" \
+    -DLLVM_SPIRV_INCLUDE_TESTS=OFF \
+    -DLLVM_EXTERNAL_SPIRV_HEADERS_SOURCE_DIR="$tr_headers"
+cmake --build "$root/build/spirv-llvm-translator" -j "${JOBS:-8}"
+cmake --install "$root/build/spirv-llvm-translator" \
+    --prefix "$root/build/spirv-llvm-translator/install" > /dev/null

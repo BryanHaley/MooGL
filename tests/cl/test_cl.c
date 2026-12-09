@@ -21,12 +21,16 @@
 #define CL_TARGET_OPENCL_VERSION 300
 #define CL_USE_DEPRECATED_OPENCL_1_2_APIS
 #include <CL/cl.h>
+#include <dlfcn.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "il_kernels.h"
 
 static double now(void);
 static cl_context ctx;
@@ -654,6 +658,497 @@ static void pointers_picked_in_a_loop(void)
     clReleaseKernel(k);
 }
 
+/* the device says 3.x and builds and runs OpenCL C 3.0 */
+static void opencl_3_builds(void)
+{
+    char version[256] = "";
+    const char *src =
+        "kernel void k(global int *a) {\n"
+        "#if __OPENCL_C_VERSION__ >= 300 && defined(__opencl_c_int64)\n"
+        "  a[get_global_id(0)] = 30;\n"
+        "#endif\n"
+        "}\n";
+    int v[4] = { 0 };
+    size_t g = 4;
+    cl_int err;
+
+    CL_OK(clGetDeviceInfo(dev, CL_DEVICE_VERSION, sizeof version, version, NULL));
+    CHECK(!strncmp(version, "OpenCL 3.", 9), "version %s", version);
+    cl_program p = clCreateProgramWithSource(ctx, 1, &src, NULL, &err);
+    CHECK(p, "no program");
+    CL_OK(clBuildProgram(p, 1, &dev, "-cl-std=CL3.0", NULL, NULL));
+    cl_kernel k = clCreateKernel(p, "k", &err);
+    clReleaseProgram(p);
+    CHECK(k, "no kernel: %d", err);
+    cl_mem a = buffer(sizeof v, v);
+    CL_OK(clSetKernelArg(k, 0, sizeof a, &a));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, a, CL_TRUE, 0, sizeof v, v, 0, NULL, NULL));
+    for (int i = 0; i < 4; i++)
+        CHECK(v[i] == 30, "a[%d] = %d", i, v[i]);
+    clReleaseMemObject(a);
+    clReleaseKernel(k);
+}
+
+/* a range that isn't a multiple of the local size: the last groups are
+   smaller, on devices that support it */
+static void non_uniform_work_groups(void)
+{
+    const char *src =
+        "kernel void k(global uint *out) {\n"
+        "  uint i = get_global_id(1) * get_global_size(0) + get_global_id(0);\n"
+        "  out[4 * i + 0] = get_local_size(0) * 100 + get_local_size(1);\n"
+        "  out[4 * i + 1] = get_group_id(0) * 100 + get_group_id(1);\n"
+        "  out[4 * i + 2] = get_enqueued_local_size(0) * 100 + get_num_groups(0);\n"
+        "  out[4 * i + 3] = get_local_id(0) * 100 + get_local_id(1);\n"
+        "}\n";
+    enum { W = 37, H = 5, LW = 8, LH = 4 };
+    size_t g[2] = { W, H }, l[2] = { LW, LH };
+    cl_uint out[W * H * 4];
+    cl_bool supported = CL_FALSE;
+    cl_int err;
+
+    CL_OK(clGetDeviceInfo(dev, CL_DEVICE_NON_UNIFORM_WORK_GROUP_SUPPORT, sizeof supported,
+                          &supported, NULL));
+    if (!supported)
+        return;
+    cl_program p = clCreateProgramWithSource(ctx, 1, &src, NULL, &err);
+    CHECK(p, "no program");
+    CL_OK(clBuildProgram(p, 1, &dev, "-cl-std=CL3.0", NULL, NULL));
+    cl_kernel k = clCreateKernel(p, "k", &err);
+    clReleaseProgram(p);
+    CHECK(k, "no kernel: %d", err);
+    memset(out, 0xff, sizeof out);
+    cl_mem b = buffer(sizeof out, out);
+    CL_OK(clSetKernelArg(k, 0, sizeof b, &b));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 2, NULL, g, l, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, b, CL_TRUE, 0, sizeof out, out, 0, NULL, NULL));
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            const cl_uint *o = out + 4 * (y * W + x);
+            cl_uint lw = x < W / LW * LW ? LW : W % LW, lh = y < H / LH * LH ? LH : H % LH;
+            CHECK(o[0] == lw * 100 + lh, "(%d,%d) local size %u", x, y, o[0]);
+            CHECK(o[1] == (cl_uint)(x / LW * 100 + y / LH), "(%d,%d) group %u", x, y, o[1]);
+            CHECK(o[2] == LW * 100 + (W + LW - 1) / LW, "(%d,%d) enqueued %u", x, y, o[2]);
+            CHECK(o[3] == (cl_uint)(x % LW * 100 + y % LH), "(%d,%d) local id %u", x, y, o[3]);
+        }
+    clReleaseMemObject(b);
+    clReleaseKernel(k);
+}
+
+/* sub-group sizes and sums, with a last sub-group that isn't full and a
+   64-bit sum, on devices with sub-groups. clGetKernelSubGroupInfo is looked
+   up at run time, as Apple's OpenCL has none. */
+static void sub_groups(void)
+{
+    const char *src =
+        "#pragma OPENCL EXTENSION cl_khr_subgroups : enable\n"
+        "kernel void k(global uint *out, global ulong *big) {\n"
+        "  uint i = get_global_id(0);\n"
+        "  out[2 * i] = get_sub_group_size();\n"
+        "  out[2 * i + 1] = sub_group_reduce_add(get_sub_group_local_id() + 1);\n"
+        "  big[i] = sub_group_reduce_add((ulong)i << 33);\n"
+        "}\n";
+    enum { N = 40 };
+    size_t g = N, l = N;
+    cl_uint out[2 * N];
+    cl_ulong big[N];
+    cl_uint max_sub_groups = 0;
+    cl_int err;
+
+    CL_OK(clGetDeviceInfo(dev, CL_DEVICE_MAX_NUM_SUB_GROUPS, sizeof max_sub_groups,
+                          &max_sub_groups, NULL));
+    if (!max_sub_groups)
+        return;
+    cl_program p = clCreateProgramWithSource(ctx, 1, &src, NULL, &err);
+    CHECK(p, "no program");
+    CL_OK(clBuildProgram(p, 1, &dev, "-cl-std=CL3.0", NULL, NULL));
+    cl_kernel k = clCreateKernel(p, "k", &err);
+    clReleaseProgram(p);
+    CHECK(k, "no kernel: %d", err);
+    cl_int (*sub_group_info)(cl_kernel, cl_device_id, cl_kernel_sub_group_info, size_t,
+                             const void *, size_t, void *, size_t *)
+        = (cl_int (*)(cl_kernel, cl_device_id, cl_kernel_sub_group_info, size_t, const void *,
+                      size_t, void *, size_t *))dlsym(RTLD_DEFAULT, "clGetKernelSubGroupInfo");
+    size_t sg_size = 0;
+    CHECK(sub_group_info, "no clGetKernelSubGroupInfo");
+    CL_OK(sub_group_info(k, dev, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE, sizeof l, &l,
+                         sizeof sg_size, &sg_size, NULL));
+    CHECK(sg_size > 0 && sg_size <= N, "sub-group size %zu", sg_size);
+    cl_mem b = buffer(sizeof out, NULL), bb = buffer(sizeof big, NULL);
+    CL_OK(clSetKernelArg(k, 0, sizeof b, &b));
+    CL_OK(clSetKernelArg(k, 1, sizeof bb, &bb));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, &l, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, b, CL_TRUE, 0, sizeof out, out, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, bb, CL_TRUE, 0, sizeof big, big, 0, NULL, NULL));
+    for (cl_uint i = 0; i < N; i++) {
+        cl_uint first = i / sg_size * sg_size, n = N - first < sg_size ? N - first : sg_size;
+        cl_ulong sum = 0;
+        for (cl_uint j = first; j < first + n; j++)
+            sum += (cl_ulong)j << 33;
+        CHECK(out[2 * i] == n, "item %u: sub-group size %u, want %u", i, out[2 * i], n);
+        CHECK(out[2 * i + 1] == n * (n + 1) / 2, "item %u: sum %u", i, out[2 * i + 1]);
+        CHECK(big[i] == sum, "item %u: 64-bit sum %llx", i, (unsigned long long)big[i]);
+    }
+    clReleaseMemObject(b);
+    clReleaseMemObject(bb);
+    clReleaseKernel(k);
+}
+
+static int has_feature(const char *name)
+{
+    cl_name_version features[64];
+    size_t size = 0;
+
+    if (clGetDeviceInfo(dev, CL_DEVICE_OPENCL_C_FEATURES, sizeof features, features, &size))
+        return 0;
+    for (size_t i = 0; i < size / sizeof features[0]; i++)
+        if (!strcmp(features[i].name, name))
+            return 1;
+    return 0;
+}
+
+/* program-scope variables keep their values between launches, start from
+   their initializers, and can point at each other */
+static void program_scope_variables(void)
+{
+    const char *src =
+        "global int counter = 5;\n"
+        "global float table[4] = { 1, 2, 3, 4 };\n"
+        "global int *where = &counter;\n"
+        "kernel void bump(global int *out) {\n"
+        "  counter += 1;\n"
+        "  out[0] = counter;\n"
+        "  out[1] = *where;\n"
+        "  out[2] = (int)table[2];\n"
+        "}\n";
+    int out[3];
+    size_t g = 1, total = 0;
+    cl_int err;
+
+    if (!has_feature("__opencl_c_program_scope_global_variables"))
+        return;
+    cl_program p = clCreateProgramWithSource(ctx, 1, &src, NULL, &err);
+    CHECK(p, "no program");
+    err = clBuildProgram(p, 1, &dev, "-cl-std=CL3.0", NULL, NULL);
+    if (err != CL_SUCCESS) {
+        char log[4096] = "";
+        clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, sizeof log, log, NULL);
+        CHECK(0, "build failed %d: %s", err, log);
+    }
+    CL_OK(clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_GLOBAL_VARIABLE_TOTAL_SIZE,
+                                sizeof total, &total, NULL));
+    CHECK(total >= 4 + 16 + 8, "total size %zu", total);
+    cl_kernel k = clCreateKernel(p, "bump", &err);
+    clReleaseProgram(p);
+    CHECK(k, "no kernel: %d", err);
+    cl_mem b = buffer(sizeof out, NULL);
+    CL_OK(clSetKernelArg(k, 0, sizeof b, &b));
+    for (int run = 1; run <= 2; run++) {
+        CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+        CL_OK(clEnqueueReadBuffer(queue, b, CL_TRUE, 0, sizeof out, out, 0, NULL, NULL));
+        CHECK(out[0] == 5 + run && out[1] == 5 + run && out[2] == 3,
+              "run %d: %d %d %d", run, out[0], out[1], out[2]);
+    }
+    clReleaseMemObject(b);
+    clReleaseKernel(k);
+}
+
+/* work-group reductions, scans and broadcasts across several sub-groups,
+   with a last one that isn't full */
+static void work_group_functions(void)
+{
+    const char *src =
+        "kernel void k(global int *out) {\n"
+        "  int x = (int)get_local_id(0) * 7 % 13 - 5;\n"
+        "  uint i = get_global_id(0);\n"
+        "  out[4 * i] = work_group_reduce_add(x);\n"
+        "  out[4 * i + 1] = work_group_scan_inclusive_max(x);\n"
+        "  out[4 * i + 2] = work_group_scan_exclusive_add(x);\n"
+        "  out[4 * i + 3] = work_group_broadcast(x, (size_t)37);\n"
+        "}\n";
+    enum { N = 100 };
+    size_t g = N, l = N;
+    int out[4 * N];
+    cl_int err;
+
+    if (!has_feature("__opencl_c_work_group_collective_functions"))
+        return;
+    cl_program p = clCreateProgramWithSource(ctx, 1, &src, NULL, &err);
+    CHECK(p, "no program");
+    CL_OK(clBuildProgram(p, 1, &dev, "-cl-std=CL3.0", NULL, NULL));
+    cl_kernel k = clCreateKernel(p, "k", &err);
+    clReleaseProgram(p);
+    CHECK(k, "no kernel: %d", err);
+    cl_mem b = buffer(sizeof out, NULL);
+    CL_OK(clSetKernelArg(k, 0, sizeof b, &b));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, &l, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, b, CL_TRUE, 0, sizeof out, out, 0, NULL, NULL));
+    int sum = 0, max = -100, before = 0;
+    for (int i = 0; i < N; i++)
+        sum += i * 7 % 13 - 5;
+    for (int i = 0; i < N; i++) {
+        int x = i * 7 % 13 - 5;
+        max = x > max ? x : max;
+        CHECK(out[4 * i] == sum, "item %d: sum %d, want %d", i, out[4 * i], sum);
+        CHECK(out[4 * i + 1] == max, "item %d: max %d, want %d", i, out[4 * i + 1], max);
+        CHECK(out[4 * i + 2] == before, "item %d: exclusive %d, want %d", i, out[4 * i + 2], before);
+        CHECK(out[4 * i + 3] == 37 * 7 % 13 - 5, "item %d: broadcast %d", i, out[4 * i + 3]);
+        before += x;
+    }
+    clReleaseMemObject(b);
+    clReleaseKernel(k);
+}
+
+/* half arithmetic and math on devices with cl_khr_fp16 */
+static void half_precision(void)
+{
+    const char *src =
+        "#pragma OPENCL EXTENSION cl_khr_fp16 : enable\n"
+        "kernel void k(global ushort *out, float f) {\n"
+        "  half a = (half)f, b = a + 0.75h;\n"
+        "  out[0] = as_ushort(a * b);\n"
+        "  out[1] = as_ushort(sqrt(b));\n"
+        "  out[2] = as_ushort(fma(a, b, a));\n"
+        "  vstore_half(convert_float(a * b), 3, (global half *)out);\n"
+        "}\n";
+    char ext[4096] = "";
+    cl_ushort out[4];
+    float f = 1.5f;
+    size_t g = 1;
+    cl_int err;
+
+    CL_OK(clGetDeviceInfo(dev, CL_DEVICE_EXTENSIONS, sizeof ext, ext, NULL));
+    if (!strstr(ext, "cl_khr_fp16"))
+        return;
+    cl_program p = clCreateProgramWithSource(ctx, 1, &src, NULL, &err);
+    CHECK(p, "no program");
+    CL_OK(clBuildProgram(p, 1, &dev, NULL, NULL, NULL));
+    cl_kernel k = clCreateKernel(p, "k", &err);
+    clReleaseProgram(p);
+    CHECK(k, "no kernel: %d", err);
+    cl_mem b = buffer(sizeof out, NULL);
+    CL_OK(clSetKernelArg(k, 0, sizeof b, &b));
+    CL_OK(clSetKernelArg(k, 1, sizeof f, &f));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, b, CL_TRUE, 0, sizeof out, out, 0, NULL, NULL));
+    /* 1.5 * 2.25 = 3.375, sqrt(2.25) = 1.5, 1.5 * 2.25 + 1.5 = 4.875 */
+    CHECK(out[0] == 0x42c0 && out[1] == 0x3e00 && out[2] == 0x44e0 && out[3] == 0x42c0,
+          "got %04x %04x %04x %04x", out[0], out[1], out[2], out[3]);
+    clReleaseMemObject(b);
+    clReleaseKernel(k);
+}
+
+/* coarse-grain SVM: a linked list the host builds and the kernel walks,
+   and a pointer the kernel stores that the host follows. The SVM calls are
+   looked up at run time, as Apple's OpenCL has none. */
+typedef struct svm_node { int value; struct svm_node *next; } svm_node;
+
+static void svm_linked_list(void)
+{
+    const char *src =
+        "typedef struct node { int value; global struct node *next; } node;\n"
+        "kernel void walk(global node *head, global ulong *out) {\n"
+        "  int sum = 0;\n"
+        "  for (global node *n = head; n; n = n->next) sum += n->value;\n"
+        "  out[0] = sum;\n"
+        "  out[1] = (ulong)head->next;\n"
+        "  head[3].next = head;\n"
+        "}\n";
+    void *(*svm_alloc)(cl_context, cl_svm_mem_flags, size_t, cl_uint) =
+        (void *(*)(cl_context, cl_svm_mem_flags, size_t, cl_uint))dlsym(RTLD_DEFAULT, "clSVMAlloc");
+    void (*svm_free)(cl_context, void *) = (void (*)(cl_context, void *))dlsym(RTLD_DEFAULT, "clSVMFree");
+    cl_int (*set_arg)(cl_kernel, cl_uint, const void *) =
+        (cl_int (*)(cl_kernel, cl_uint, const void *))dlsym(RTLD_DEFAULT, "clSetKernelArgSVMPointer");
+    cl_int (*map)(cl_command_queue, cl_bool, cl_map_flags, void *, size_t, cl_uint, const cl_event *, cl_event *) =
+        (cl_int (*)(cl_command_queue, cl_bool, cl_map_flags, void *, size_t, cl_uint, const cl_event *, cl_event *))
+            dlsym(RTLD_DEFAULT, "clEnqueueSVMMap");
+    cl_int (*unmap)(cl_command_queue, void *, cl_uint, const cl_event *, cl_event *) =
+        (cl_int (*)(cl_command_queue, void *, cl_uint, const cl_event *, cl_event *))dlsym(RTLD_DEFAULT, "clEnqueueSVMUnmap");
+    cl_device_svm_capabilities caps = 0;
+    size_t g = 1;
+    cl_int err;
+
+    if (clGetDeviceInfo(dev, CL_DEVICE_SVM_CAPABILITIES, sizeof caps, &caps, NULL) || !caps)
+        return;
+    CHECK(svm_alloc && svm_free && set_arg && map && unmap, "no SVM calls");
+    svm_node *nodes = svm_alloc(ctx, CL_MEM_READ_WRITE, 4 * sizeof *nodes, 0);
+    cl_ulong *out = svm_alloc(ctx, CL_MEM_READ_WRITE, 2 * sizeof *out, 0);
+    CHECK(nodes && out, "clSVMAlloc failed");
+    CL_OK(map(queue, CL_TRUE, CL_MAP_WRITE, nodes, 4 * sizeof *nodes, 0, NULL, NULL));
+    for (int i = 0; i < 4; i++) {
+        nodes[i].value = 10 * (i + 1);
+        nodes[i].next = i < 3 ? &nodes[i + 1] : NULL;
+    }
+    CL_OK(unmap(queue, nodes, 0, NULL, NULL));
+    cl_program p = clCreateProgramWithSource(ctx, 1, &src, NULL, &err);
+    CHECK(p, "no program");
+    CL_OK(clBuildProgram(p, 1, &dev, "-cl-std=CL3.0", NULL, NULL));
+    cl_kernel k = clCreateKernel(p, "walk", &err);
+    clReleaseProgram(p);
+    CHECK(k, "no kernel: %d", err);
+    CL_OK(set_arg(k, 0, nodes));
+    CL_OK(set_arg(k, 1, out));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(map(queue, CL_TRUE, CL_MAP_READ, out, 2 * sizeof *out, 0, NULL, NULL));
+    CL_OK(map(queue, CL_TRUE, CL_MAP_READ, nodes, 4 * sizeof *nodes, 0, NULL, NULL));
+    CHECK(out[0] == 100, "sum %llu", (unsigned long long)out[0]);
+    CHECK(out[1] == (cl_ulong)(uintptr_t)&nodes[1], "kernel saw %llx, host %p",
+          (unsigned long long)out[1], (void *)&nodes[1]);
+    CHECK(nodes[3].next == &nodes[0], "kernel stored %p, want %p", (void *)nodes[3].next,
+          (void *)&nodes[0]);
+    CL_OK(unmap(queue, out, 0, NULL, NULL));
+    CL_OK(unmap(queue, nodes, 0, NULL, NULL));
+    CL_OK(clFinish(queue));
+    clReleaseKernel(k);
+    svm_free(ctx, nodes);
+    svm_free(ctx, out);
+}
+
+/* a read_write image a kernel reads and writes in place, and a depth image
+   read as one float, on devices with those features */
+static void read_write_and_depth_images(void)
+{
+    const char *src =
+        "kernel void rw(read_write image2d_t img) {\n"
+        "  int2 p = (int2)(get_global_id(0), get_global_id(1));\n"
+        "  write_imagef(img, p, read_imagef(img, p) + 0.5f);\n"
+        "}\n";
+    const char *depth_src =
+        "kernel void depth(read_only image2d_depth_t d, write_only image2d_depth_t out) {\n"
+        "  int2 p = (int2)(get_global_id(0), get_global_id(1));\n"
+        "  write_imagef(out, p, read_imagef(d, p) * 2.0f);\n"
+        "}\n";
+    enum { W = 8, H = 4 };
+    float px[W * H], back[W * H];
+    size_t g[2] = { W, H }, origin[3] = { 0 }, region[3] = { W, H, 1 };
+    char ext[4096] = "";
+    cl_int err;
+
+    if (!has_feature("__opencl_c_read_write_images"))
+        return;
+    CL_OK(clGetDeviceInfo(dev, CL_DEVICE_EXTENSIONS, sizeof ext, ext, NULL));
+    for (int i = 0; i < W * H; i++)
+        px[i] = 0.25f * i;
+    cl_program p = clCreateProgramWithSource(ctx, 1, &src, NULL, &err);
+    CHECK(p, "no program");
+    CL_OK(clBuildProgram(p, 1, &dev, "-cl-std=CL3.0", NULL, NULL));
+    cl_image_format f = { CL_R, CL_FLOAT };
+    cl_image_desc desc = { CL_MEM_OBJECT_IMAGE2D, W, H };
+    cl_mem img = clCreateImage(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, &f, &desc, px, &err);
+    CHECK(img, "no image: %d", err);
+    cl_kernel k = clCreateKernel(p, "rw", &err);
+    CHECK(k, "no kernel: %d", err);
+    CL_OK(clSetKernelArg(k, 0, sizeof img, &img));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 2, NULL, g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadImage(queue, img, CL_TRUE, origin, region, 0, 0, back, 0, NULL, NULL));
+    for (int i = 0; i < W * H; i++)
+        CHECK(back[i] == px[i] + 0.5f, "read_write %d: %g", i, back[i]);
+    clReleaseKernel(k);
+    clReleaseMemObject(img);
+
+    if (strstr(ext, "cl_khr_depth_images")) {
+        cl_image_format df = { CL_DEPTH, CL_FLOAT };
+        cl_mem d = clCreateImage(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &df, &desc, px, &err);
+        cl_mem out = clCreateImage(ctx, CL_MEM_WRITE_ONLY, &df, &desc, NULL, &err);
+        CHECK(d && out, "no depth images: %d", err);
+        clReleaseProgram(p);
+        p = clCreateProgramWithSource(ctx, 1, &depth_src, NULL, &err);
+        CHECK(p, "no program");
+        CL_OK(clBuildProgram(p, 1, &dev, "-cl-std=CL3.0", NULL, NULL));
+        k = clCreateKernel(p, "depth", &err);
+        CHECK(k, "no kernel: %d", err);
+        CL_OK(clSetKernelArg(k, 0, sizeof d, &d));
+        CL_OK(clSetKernelArg(k, 1, sizeof out, &out));
+        CL_OK(clEnqueueNDRangeKernel(queue, k, 2, NULL, g, NULL, 0, NULL, NULL));
+        CL_OK(clEnqueueReadImage(queue, out, CL_TRUE, origin, region, 0, 0, back, 0, NULL, NULL));
+        for (int i = 0; i < W * H; i++)
+            CHECK(back[i] == px[i] * 2.0f, "depth %d: %g", i, back[i]);
+        clReleaseKernel(k);
+        clReleaseMemObject(d);
+        clReleaseMemObject(out);
+    }
+    clReleaseProgram(p);
+}
+
+/* cl_khr_extended_bit_ops and cl_khr_integer_dot_product, which OpenCL 3.1
+   requires */
+static void bit_ops_and_dot_products(void)
+{
+    const char *src =
+        "kernel void k(global uint *o, uint x) {\n"
+        "  o[0] = bitfield_insert(0xffffffffu, x, 4u, 8u);\n"
+        "  o[1] = bitfield_extract_unsigned(0xabcdu, 4u, 8u);\n"
+        "  o[2] = (uint)bitfield_extract_signed(0xf0u, 4u, 4u);\n"
+        "  o[3] = bit_reverse(x);\n"
+        "  o[4] = dot((uchar4)(1, 2, 3, 4), (uchar4)(5, 6, 7, 8));\n"
+        "  o[5] = dot_4x8packed_uu_uint(0x01020304u, 0x05060708u);\n"
+        "}\n";
+    char ext[4096] = "";
+    cl_uint o[6], x = 5;
+    size_t g = 1;
+    cl_int err;
+
+    CL_OK(clGetDeviceInfo(dev, CL_DEVICE_EXTENSIONS, sizeof ext, ext, NULL));
+    if (!strstr(ext, "cl_khr_extended_bit_ops") || !strstr(ext, "cl_khr_integer_dot_product"))
+        return;
+    cl_program p = clCreateProgramWithSource(ctx, 1, &src, NULL, &err);
+    CHECK(p, "no program");
+    CL_OK(clBuildProgram(p, 1, &dev, "-cl-std=CL3.0", NULL, NULL));
+    cl_kernel k = clCreateKernel(p, "k", &err);
+    clReleaseProgram(p);
+    CHECK(k, "no kernel: %d", err);
+    cl_mem b = buffer(sizeof o, NULL);
+    CL_OK(clSetKernelArg(k, 0, sizeof b, &b));
+    CL_OK(clSetKernelArg(k, 1, sizeof x, &x));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, NULL, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, b, CL_TRUE, 0, sizeof o, o, 0, NULL, NULL));
+    CHECK(o[0] == 0xfffff05f && o[1] == 0xbc && o[2] == 0xffffffff && o[3] == 0xa0000000 &&
+          o[4] == 70 && o[5] == 70,
+          "got %x %x %x %x %u %u", o[0], o[1], o[2], o[3], o[4], o[5]);
+    clReleaseMemObject(b);
+    clReleaseKernel(k);
+}
+
+/* SPIR-V made by clang and llvm-spirv, as offline compilers ship it.
+   Looked up at run time, since Apple's OpenCL has no such call. */
+static void program_from_spirv(void)
+{
+    cl_program (*create_with_il)(cl_context, const void *, size_t, cl_int *)
+        = (cl_program (*)(cl_context, const void *, size_t, cl_int *))
+              dlsym(RTLD_DEFAULT, "clCreateProgramWithIL");
+    int a[64], b[64];
+    size_t g = 64, l = 16;
+    cl_int err;
+
+    CHECK(create_with_il, "no clCreateProgramWithIL");
+    cl_program p = create_with_il(ctx, il_kernels_spv, il_kernels_spv_len, &err);
+    CHECK(p, "SPIR-V rejected: %d", err);
+    err = clBuildProgram(p, 1, &dev, NULL, NULL, NULL);
+    if (err != CL_SUCCESS) {
+        char log[4096] = "";
+        clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, sizeof log, log, NULL);
+        CHECK(0, "build failed %d: %s", err, log);
+    }
+    cl_kernel k = clCreateKernel(p, "add_ints", &err);
+    clReleaseProgram(p);
+    CHECK(k, "no kernel: %d", err);
+    for (int i = 0; i < 64; i++) {
+        a[i] = i;
+        b[i] = 100 * i;
+    }
+    cl_mem ba = buffer(sizeof a, a), bb = buffer(sizeof b, b);
+    CL_OK(clSetKernelArg(k, 0, sizeof ba, &ba));
+    CL_OK(clSetKernelArg(k, 1, sizeof bb, &bb));
+    CL_OK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &g, &l, 0, NULL, NULL));
+    CL_OK(clEnqueueReadBuffer(queue, ba, CL_TRUE, 0, sizeof a, a, 0, NULL, NULL));
+    for (int i = 0; i < 64; i++)
+        CHECK(a[i] == 101 * i + 16, "a[%d] = %d", i, a[i]);
+    clReleaseMemObject(ba);
+    clReleaseMemObject(bb);
+    clReleaseKernel(k);
+}
+
 /* the binary clGetProgramInfo returns builds again, as darktable's kernel
    cache does; a binary from somewhere else fails cleanly */
 static void program_binaries_round_trip(void)
@@ -1188,6 +1683,16 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
     T(image_and_buffer_kernels_in_one_program),
     T(pointer_array_indexed_at_run_time),
     T(pointers_picked_in_a_loop),
+    T(opencl_3_builds),
+    T(program_from_spirv),
+    T(non_uniform_work_groups),
+    T(sub_groups),
+    T(program_scope_variables),
+    T(work_group_functions),
+    T(half_precision),
+    T(svm_linked_list),
+    T(read_write_and_depth_images),
+    T(bit_ops_and_dot_products),
     T(program_binaries_round_trip),
     T(separate_compile_and_link),
     T(every_kernel_of_a_program_runs),
