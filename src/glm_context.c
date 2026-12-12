@@ -475,7 +475,13 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
     {
         mglCompatInit(ctx);
         if (ctx->compat)
+        {
             STATE_VAR(context_profile_mask) = GL_CONTEXT_COMPATIBILITY_PROFILE_BIT;
+            // forward compatible means the deprecated functions are gone, and a
+            // loader that reads the bit (LWJGL does) leaves them all out
+            ctx->context_flags &= ~GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
+            STATE_VAR(context_flags) &= ~GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
+        }
     }
 #endif
 
@@ -544,6 +550,12 @@ void MGLsetContextFlags(GLMContext ctx, GLuint flags)
 
     if (ctx == NULL)
         return;
+
+#ifdef MGL_COMPAT_CONTEXTS
+    // a compatibility context keeps the deprecated functions it has
+    if (ctx->compat)
+        flags &= ~GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
+#endif
 
     ctx->context_flags = flags;
     ctx->state.var.context_flags = flags;

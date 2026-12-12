@@ -36,11 +36,33 @@
 
 void mglClear(GLMContext ctx, GLbitfield mask)
 {
-    if (mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT))
+    if (mglFrameTraceOn())
+        mglFrameTrace("clear fbo=%u mask=%x colour=%.2f %.2f %.2f %.2f scissor=%d",
+                      ctx->state.framebuffer ? ctx->state.framebuffer->name : 0, mask,
+                      ctx->state.color_clear_value[0], ctx->state.color_clear_value[1],
+                      ctx->state.color_clear_value[2], ctx->state.color_clear_value[3],
+                      ctx->state.caps.scissor_test);
+
+    GLbitfield valid = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
+
+#ifdef MGL_COMPAT_CONTEXTS
+    // a compatibility context takes the accumulation buffer's bit; it has no
+    // accumulation buffer, so the bit clears nothing. ES never had the bit.
+#ifdef MGL_OGL_ES
+    if (ctx->compat && ctx->es == NULL)
+#else
+    if (ctx->compat)
+#endif
+        valid |= GL_ACCUM_BUFFER_BIT;
+#endif
+
+    if (mask & ~valid)
     {
         MGL_ERR("MGL Error: mglClear: invalid mask 0x%x\n", mask);
         ERROR_RETURN(GL_INVALID_VALUE);
     }
+
+    mask &= GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
 
     if (!mglDrawFramebufferComplete(ctx) || mglConditionalRenderSkips(ctx) || ctx->state.caps.rasterizer_discard)
         return;

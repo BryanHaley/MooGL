@@ -76,6 +76,10 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type);
 // immediate mode's own
 GLboolean mglCompatClientArraysAllowed(struct GLMContextRec_t *ctx);
 
+// for MGL_DEBUG_FRAMES: the fixed-function texture targets turned on, unit 0
+// in the low byte and unit 1 above it
+unsigned mglCompatTexturesOn(struct GLMContextRec_t *ctx);
+
 #endif /* MGL_COMPAT_CONTEXTS */
 
 #endif /* mgl_compat_h */

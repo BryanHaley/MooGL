@@ -1743,6 +1743,12 @@ static bool blitFormatsAgree(GLMContext ctx, GLbitfield mask, GLenum filter)
 
 void mglBlitFramebuffer(GLMContext ctx, GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter)
 {
+    if (mglFrameTraceOn())
+        mglFrameTrace("blit fbo %u -> %u, %d,%d-%d,%d -> %d,%d-%d,%d mask=%x",
+                      ctx->state.readbuffer ? ctx->state.readbuffer->name : 0,
+                      ctx->state.framebuffer ? ctx->state.framebuffer->name : 0,
+                      srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask);
+
     ERROR_CHECK_RETURN((mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) == 0,
                       GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(filter == GL_NEAREST || filter == GL_LINEAR, GL_INVALID_ENUM);

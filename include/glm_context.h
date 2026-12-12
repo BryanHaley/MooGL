@@ -1746,7 +1746,7 @@ typedef struct {
     Framebuffer *readbuffer;
 
     GLuint      active_texture; // GL_ACTIVE_TEXTURE
-    unsigned    active_texture_mask[4];
+    unsigned    active_texture_mask[TEXTURE_UNITS / 32];
     Texture     *active_textures[TEXTURE_UNITS];
     TextureUnit texture_units[TEXTURE_UNITS];
     Sampler     *texture_samplers[TEXTURE_UNITS];
@@ -1811,7 +1811,7 @@ typedef struct {
     GLboolean draw_rotated;
 } GLMState;
 
-static_assert(TEXTURE_UNITS == 128, "active_texture_mask relies on this");
+static_assert(TEXTURE_UNITS % 32 == 0, "active_texture_mask holds 32 units a word");
 
 typedef struct GLMContextRec_t *GLMContext;
 

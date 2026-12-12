@@ -150,3 +150,31 @@ TEST(shaders, array_of_arrays_element_numbering)
     CHECK_EQ_INT(mglArrayOfArraysElement("[0][3]", dims, 2), -1);
     CHECK_EQ_INT(mglArrayOfArraysElement("[0].x", dims, 2), -1);
 }
+
+/*
+ * Shaders saved by Windows editors often start with a UTF-8 byte order mark.
+ * The drivers games are written against skip it; glslang takes it for a token
+ * ahead of #version. glGetShaderSource still gives back what was given.
+ */
+GPU_TEST(shader_compile, a_leading_byte_order_mark_is_skipped)
+{
+    static const char *vs =
+        "\xEF\xBB\xBF#version 330\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    char log[512] = "", back[256] = "";
+    GLint ok = GL_FALSE;
+    GLuint shader = glCreateShader(GL_VERTEX_SHADER);
+
+    glShaderSource(shader, 1, &vs, NULL);
+    glCompileShader(shader);
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    glGetShaderInfoLog(shader, sizeof log, NULL, log);
+    CHECK_MSG(ok == GL_TRUE, "compile: %s", log);
+
+    glGetShaderSource(shader, sizeof back, NULL, back);
+    CHECK_STR_EQ(back, vs);
+    CHECK_EQ_INT(glGetError(), GL_NO_ERROR);
+
+    glDeleteShader(shader);
+}

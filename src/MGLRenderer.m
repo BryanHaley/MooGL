@@ -6281,8 +6281,8 @@ static MTLTextureType viewTextureType(GLenum target)
 - (bool)bindActiveTexturesToMTL
 {
     // search through active_texture_mask for enabled bits
-    // 128 bits long.. do it on 4 parts
-    for(int i=0; i<4; i++)
+    // a bit per unit, 32 to a word
+    for(int i=0; i<TEXTURE_UNITS / 32; i++)
     {
         unsigned mask = STATE(active_texture_mask[i]);
 
@@ -11731,9 +11731,12 @@ static MTLWinding mtlWindingFor(const Program *p)
     {
         if (pipelineStateDescriptor.colorAttachments[i].pixelFormat != MTLPixelFormatInvalid)
         {
+            // an integer colour buffer is not blended, GL 4.6 17.3.6, and
+            // Metal aborts on a pipeline that asks for it
             pipelineStateDescriptor.colorAttachments[i].blendingEnabled =
-                ctx->state.caps.use_blend_i ? ctx->state.caps.blend_i[i]
-                                            : ctx->state.caps.blend;
+                !blitIntegerKind(pipelineStateDescriptor.colorAttachments[i].pixelFormat) &&
+                (ctx->state.caps.use_blend_i ? ctx->state.caps.blend_i[i]
+                                             : ctx->state.caps.blend);
 
             pipelineStateDescriptor.colorAttachments[i].sourceRGBBlendFactor = _src_blend_rgb_factor[i];
             pipelineStateDescriptor.colorAttachments[i].destinationRGBBlendFactor = _dst_blend_rgb_factor[i];
@@ -12745,10 +12748,66 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
     return v;
 }
 
+// MGL_DEBUG_FRAMES: what a draw is made with
+- (void) traceDraw
+{
+    char tex[512] = "";
+    size_t n = 0;
+    Program *p = ctx->state.program;
+    VertexArray *vao = ctx->state.vao;
+    const GLfloat *col = STATE(attrib_constant[MGL_ATTR_COLOR]).v.f;
+
+    if (p)
+    {
+        SpirvResourceList *samplers = &p->spirv_resources_list[_FRAGMENT_SHADER][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE];
+
+        for (GLuint i = 0; i < samplers->count && n + 64 < sizeof tex; i++)
+        {
+            SpirvResource *res = &samplers->list[i];
+            GLint unit = mglResourceUnit(res, 0);
+
+            if (unit < 0 || unit >= TEXTURE_UNITS)
+                unit = 0;
+
+            GLenum target = targetForSampler(res->gl_type);
+            Texture *t = target ? STATE(texture_units[unit].textures[textureIndexFromTarget(ctx, target)])
+                                : STATE(active_textures[unit]);
+
+            Sampler *so = STATE(texture_samplers[unit]);
+            bool usable = t && mglTextureSamplingComplete(t, so ? &so->params : NULL);
+
+            // name/format/size, the sampler object on the unit, and "!" for a texture that samples as black
+            n += snprintf(tex + n, sizeof tex - n, " %s@%d=%u/%x/%ux%u/s%u%s", res->name ? res->name : "?", unit,
+                          t ? t->name : 0, t ? t->internalformat : 0, t ? t->width : 0, t ? t->height : 0,
+                          so ? so->name : 0, usable ? "" : "!");
+        }
+    }
+
+    mglFrameTrace("draw fbo=%u vp=%.0f,%.0f %.0fx%.0f prog=%u(bound %u) blend=%d %x/%x scissor=%d depth=%d "
+                  "vao=%u arrays=%x colour=%.2f %.2f %.2f %.2f alpha-test=%d ff-tex=%x mask=%d%d%d%d |%s",
+                  ctx->state.framebuffer ? ctx->state.framebuffer->name : 0,
+                  STATE(viewport[0]).x, STATE(viewport[0]).y, STATE(viewport[0]).w, STATE(viewport[0]).h,
+                  p ? p->name : 0, STATE(var.current_program),
+                  ctx->state.caps.blend, STATE(var.blend_src_rgb[0]), STATE(var.blend_dst_rgb[0]),
+                  ctx->state.caps.scissor_test, ctx->state.caps.depth_test,
+                  vao ? vao->name : 0, vao ? vao->enabled_attribs : 0, col[0], col[1], col[2], col[3],
+                  ctx->state.caps.alpha_test,
+#ifdef MGL_COMPAT_CONTEXTS
+                  mglCompatTexturesOn(ctx),
+#else
+                  0u,
+#endif
+                  STATE(var.color_writemask[0][0]), STATE(var.color_writemask[0][1]),
+                  STATE(var.color_writemask[0][2]), STATE(var.color_writemask[0][3]), tex);
+}
+
 - (bool) processGLState: (bool) draw_command
 {
     if (draw_command)
     {
+        if (mglFrameTraceOn())
+            [self traceDraw];
+
         ctx->gpu_epoch++;
         [self prepareImageShadows];
     }
@@ -13014,8 +13073,11 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
             ctx->state.dirty_bits &= ~(DIRTY_TEX | DIRTY_TEX_BINDING | DIRTY_SAMPLER | DIRTY_IMAGE_UNIT_STATE);
         }
 
-        // a dirty vao needs to update the render encoder and buffer list
-        if (ctx->state.dirty_bits & DIRTY_VAO)
+        // a dirty vao needs to update the render encoder and buffer list.
+        // So does another program in the same pass: its uniforms are in
+        // buffers of its own, and the slots still held the last program's
+        // unless something had written to the new one's since they were bound.
+        if (ctx->state.dirty_bits & (DIRTY_VAO | DIRTY_PROGRAM))
         {
             // A new VAO only changes which vertex buffers are bound, and Metal
             // lets us rebind those on the encoder we already have. Tearing the
@@ -14893,6 +14955,8 @@ static const char *presentMSL =
 
 void mtlSwapBuffers (GLMContext glm_ctx)
 {
+    mglFrameTraceEnd();
+
     @autoreleasepool {
         // CRITICAL FIX: Validate context and Metal object pointer before dereferencing
         // This prevents pointer authentication failures from corrupted pointers

@@ -713,6 +713,97 @@ GPU_TEST(tex_sampler_params, border_survives_nested_helper_calls)
     glDeleteProgram(prog);
 }
 
+// Draws with two textures in a sampler array, each with its own border
+// colour, and checks that sampling outside element 1 reads element 1's border
+static void arrayBorderCase(const char *fs)
+{
+    static const char *VS =
+        "#version 410\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const GLfloat border[2][4] = { { 0.25f, 0.5f, 0.75f, 1.0f }, { 0.75f, 0.25f, 0.5f, 1.0f } };
+    static const GLint units[2] = { 0, 1 };
+    GLubyte white[4] = { 255, 255, 255, 255 };
+    MGLTestTarget target;
+    GLuint prog, tex[2], vbo, vao;
+    unsigned char *px, c[4];
+    char log[2048] = "";
+
+    prog = mgl_build_program(VS, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog || !mgl_target_create(&target, 4, 4, GL_RGBA8, 0)) return;
+
+    glGenTextures(2, tex);
+    for (int i = 0; i < 2; i++)
+    {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, tex[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+        glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border[i]);
+    }
+    glActiveTexture(GL_TEXTURE0);
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glUniform1iv(glGetUniformLocation(prog, "a"), 2, units);
+    glUniform1i(glGetUniformLocation(prog, "which"), 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&target);
+    mgl_pixel_at(px, &target, 2, 2, c);
+    free(px);
+
+    CHECK_MSG(abs(c[0] - 191) <= 2 && abs(c[1] - 64) <= 2 && abs(c[2] - 128) <= 2,
+              "read %d %d %d, want element 1's border 191 64 128", c[0], c[1], c[2]);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteTextures(2, tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&target);
+}
+
+GPU_TEST(tex_sampler_params, each_element_of_a_sampler_array_has_its_own_border)
+{
+    arrayBorderCase(
+        "#version 410\n"
+        "uniform sampler2D a[2];\n"
+        "uniform int which;\n"
+        "out vec4 o;\n"
+        "void main() { if (which == 0) o = texture(a[0], vec2(-1.0)); else o = texture(a[1], vec2(-1.0)); }\n");
+}
+
+// A helper that reads the array itself hands one element on to another helper
+GPU_TEST(tex_sampler_params, a_helper_passes_on_one_element_of_a_sampler_array)
+{
+    arrayBorderCase(
+        "#version 410\n"
+        "uniform sampler2D a[2];\n"
+        "uniform int which;\n"
+        "out vec4 o;\n"
+        "vec4 inner(sampler2D s, vec2 p) { if (which > 5) return vec4(0.0); return texture(s, p); }\n"
+        "vec4 pick(int i, vec2 p) { if (i == 0) return inner(a[0], p); return inner(a[1], p); }\n"
+        "void main() { o = pick(which, vec2(-1.0)); }\n");
+}
+
+GPU_TEST(tex_sampler_params, a_helper_takes_a_whole_sampler_array)
+{
+    arrayBorderCase(
+        "#version 410\n"
+        "uniform sampler2D a[2];\n"
+        "uniform int which;\n"
+        "out vec4 o;\n"
+        "vec4 inner(sampler2D s, vec2 p) { if (which > 5) return vec4(0.0); return texture(s, p); }\n"
+        "vec4 pick(sampler2D s[2], int i, vec2 p) { if (i == 0) return inner(s[0], p); return inner(s[1], p); }\n"
+        "void main() { o = pick(a, which, vec2(-1.0)); }\n");
+}
+
 // Each texel a gather reads past a clamp-to-border edge is the border colour
 GPU_TEST(tex_sampler_params, gather_texels_outside_take_the_border)
 {
@@ -1107,6 +1198,70 @@ GPU_TEST(tex_sampler_params, a_shader_samples_twenty_textures)
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     glDeleteTextures(N, tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&target);
+}
+
+// Desktop drivers give 192 units, 32 for each of six stages, and programs
+// written for them park textures on the high ones
+GPU_TEST(tex_sampler_params, a_shader_samples_a_texture_on_unit_159)
+{
+    enum { UNIT = 159 };
+    static const char *VS =
+        "#version 410\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *FS =
+        "#version 410\n"
+        "uniform sampler2D t;\n"
+        "out vec4 o;\n"
+        "void main() { o = texture(t, vec2(0.5)); }\n";
+    static const GLubyte texel[4] = { 40, 80, 120, 255 };
+    MGLTestTarget target;
+    GLuint prog, tex, smp, vbo, vao;
+    GLint units = 0, bound = -1;
+    unsigned char *px, c[4];
+    char log[1024];
+
+    glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &units);
+    CHECK_MSG(units >= 192, "GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS is %d", units);
+
+    prog = mgl_build_program(VS, FS, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog || !mgl_target_create(&target, 2, 2, GL_RGBA8, 0)) return;
+
+    glCreateTextures(GL_TEXTURE_2D, 1, &tex);
+    glTextureStorage2D(tex, 1, GL_RGBA8, 1, 1);
+    glTextureSubImage2D(tex, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    glBindTextureUnit(UNIT, tex);
+    glGenSamplers(1, &smp);
+    glSamplerParameteri(smp, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glSamplerParameteri(smp, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindSampler(UNIT, smp);
+    glActiveTexture(GL_TEXTURE0 + UNIT);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    glActiveTexture(GL_TEXTURE0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_EQ_INT(bound, (GLint)tex);
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "t"), UNIT);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&target);
+    mgl_pixel_at(px, &target, 1, 1, c);
+    free(px);
+    CHECK_MSG(c[0] == 40 && c[1] == 80 && c[2] == 120, "read %d %d %d, want 40 80 120", c[0], c[1], c[2]);
+
+    glBindSampler(UNIT, 0);
+    glBindTextureUnit(UNIT, 0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteSamplers(1, &smp);
+    glDeleteTextures(1, &tex);
     glDeleteProgram(prog);
     mgl_target_destroy(&target);
 }
