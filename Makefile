@@ -451,7 +451,10 @@ ifneq ($(SDK_ROOT),)
 TEST_CFLAGS += -isysroot $(SDK_ROOT)
 endif
 
-$(test_build_dir)/%.o: $(test_dir)/%.c
+# Order-only on the generated files: test, bench and probe sources include
+# glm_context.h, which includes the generated glm_dispatch.h. Without it a
+# parallel build from a clean tree compiled them before generation ran.
+$(test_build_dir)/%.o: $(test_dir)/%.c | $(generated)
 	@mkdir -p $(dir $@)
 	$(CC) -MMD $(TEST_CFLAGS) -c $< -o $@
 
@@ -465,6 +468,40 @@ $(test_exe): $(test_objs) $(mgl_lib) $(fsr2_lib) $(test_dir)/Info.plist
 	$(CC) -arch $(shell uname -m) -o $@ $(test_objs) -Wl,-sectcreate,__TEXT,__info_plist,$(test_dir)/Info.plist \
 	  -L$(build_dir) -lmoogl -lffx_fsr2_api -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/$(build_dir) \
 	  -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore
+
+# --- headless frame benchmark (tests/bench) ---
+# A separate binary: the scenarios time game-shaped frames; see tests/bench/mgl_bench.c.
+# Built -O2 so the harness costs little next to the driver it measures.
+bench_srcs := $(wildcard $(test_dir)/bench/*.c)
+bench_objs := $(patsubst $(test_dir)/%.c,$(test_build_dir)/%.o,$(bench_srcs))
+bench_exe  := $(build_dir)/mgl_bench
+deps += $(bench_objs:.o=.d)
+$(bench_objs): $(flags_stamp)
+$(bench_objs): TEST_CFLAGS += -O2 -I$(test_dir)/gpu -I$(glfw_dir)/include
+
+# present_vsync draws into a window through MooGL's GLFW
+$(bench_exe): $(bench_objs) $(test_build_dir)/harness.o $(mgl_lib) $(build_dir)/libglfw.dylib $(test_dir)/bench/Info.plist
+	@mkdir -p $(dir $@)
+	$(CC) -arch $(shell uname -m) -o $@ $(bench_objs) $(test_build_dir)/harness.o \
+	  -Wl,-sectcreate,__TEXT,__info_plist,$(test_dir)/bench/Info.plist \
+	  -L$(build_dir) -lmoogl -lglfw -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/$(build_dir) \
+	  -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore
+
+bench: $(bench_exe)
+
+# A smoke run of the benchmark's own output (needs a GPU): a few frames of two
+# scenarios, which must pass; instr_k for the first scenario a process runs and
+# not for the second; under --isolate, instr_k for both.
+bench-check: $(bench_exe)
+	@out=$$($(bench_exe) --filter draws_same_state,redundant_state --frames 3 --warmup 1 2>/dev/null) || { echo "bench-check: a scenario failed"; exit 1; }; \
+	echo "$$out" | grep -q '^BENCH draws_same_state instr_k ' || { echo "bench-check: no instr_k for the first scenario"; exit 1; }; \
+	! echo "$$out" | grep -q '^BENCH redundant_state instr_k ' || { echo "bench-check: instr_k for a scenario after the first"; exit 1; }; \
+	out=$$($(bench_exe) --isolate --filter draws_same_state,redundant_state --frames 3 --warmup 1 2>/dev/null) || { echo "bench-check: --isolate failed"; exit 1; }; \
+	for s in draws_same_state redundant_state; do \
+	  echo "$$out" | grep -q "^BENCH $$s instr_k " || { echo "bench-check: --isolate gave no instr_k for $$s"; exit 1; }; \
+	  echo "$$out" | grep -q "^BENCH $$s ok 1" || { echo "bench-check: --isolate: $$s did not pass"; exit 1; }; \
+	done; \
+	echo "bench-check: ok"
 
 # --- gears demos: two ports of the classic gears, both runnable as tests ---
 gears_build_dir := $(build_dir)/gears
@@ -481,7 +518,7 @@ glfw_static := $(glfw_dir)/build/src/libglfw3.a
 GEARS_LIBS := $(glfw_static) -L$(build_dir) -lmoogl -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/$(build_dir) \
   -framework Cocoa -framework Foundation -framework Metal -framework QuartzCore -framework IOKit
 
-$(gears_build_dir)/%.o: $(gears_dir)/%.c
+$(gears_build_dir)/%.o: $(gears_dir)/%.c | $(generated)
 	@mkdir -p $(dir $@)
 	$(CC) -MMD $(GEARS_CFLAGS) -c $< -o $@
 
@@ -497,7 +534,7 @@ gears: $(gears_compat_exe) $(gears_gl46_exe)
 window_libs := -L$(build_dir) -lmoogl -Wl,-rpath,$(CURDIR)/$(build_dir)
 
 $(build_dir)/test_window: tests/window/test_window.c $(mgl_lib) $(build_dir)/libglfw.dylib
-	$(CC) -o $@ $< $(es_flags) -Iinclude -I$(glfw_dir)/include -L$(build_dir) -lglfw $(window_libs)
+	$(CC) -o $@ $< $(es_flags) -Iinclude -I$(glfw_dir)/include -L$(build_dir) -lglfw -lobjc $(window_libs)
 
 $(build_dir)/triangle: examples/triangle/main.c $(mgl_lib) $(build_dir)/libglfw.dylib
 	$(CC) -o $@ $< -Iinclude -I$(glfw_dir)/include -L$(build_dir) -lglfw $(window_libs)
@@ -605,7 +642,7 @@ gears-test: gears
 probe_srcs := $(wildcard $(test_dir)/probes/*.c)
 probe_exes := $(patsubst $(test_dir)/probes/%.c,$(build_dir)/%,$(probe_srcs))
 
-$(build_dir)/%: $(test_dir)/probes/%.c $(mgl_lib)
+$(build_dir)/%: $(test_dir)/probes/%.c $(mgl_lib) | $(generated)
 	$(CC) $(CFLAGS) -o $@ $< -L$(build_dir) -lmoogl -Wl,-rpath,$(abspath $(build_dir))
 
 # Roadmap finish criteria you can run. A phase is done when its gates are clear.
@@ -632,13 +669,21 @@ cts_bin := submodules/VK-GL-CTS/build/external/openglcts/modules/glcts
 CTS_CASE ?= KHR-GL46.*
 CTS_W ?= 64
 CTS_H ?= 64
+# The framebuffer the suite draws into. Khronos's must-pass list runs an FBO
+# surface only with this config; with none, the suite's FBO gets a
+# DEPTH32F_STENCIL8 buffer, which its own framebuffer_blit cases (written for
+# DEPTH24_STENCIL8) may not blit depth or stencil to or from (GL 4.6 18.3.1).
+CTS_CONFIG ?= rgba8888d24s8
 
+# glcts reads its data files (shaders, reference images, SPIR-V) relative to
+# the directory it runs in, so it is run from its own.
 cts: $(mgl_lib)
 	@mkdir -p $(cts_dir)
-	MGL_LIBRARY_PATH=$(abspath $(mgl_lib)) caffeinate -dimsu $(cts_bin) \
+	cd $(dir $(cts_bin)) && MGL_LIBRARY_PATH=$(abspath $(mgl_lib)) caffeinate -dimsu ./$(notdir $(cts_bin)) \
 	  --deqp-case='$(CTS_CASE)' \
 	  --deqp-log-filename=$(abspath $(cts_dir))/TestResults.qpa \
 	  --deqp-surface-type=fbo \
+	  $(if $(CTS_CONFIG),--deqp-gl-config-name=$(CTS_CONFIG)) \
 	  --deqp-surface-width=$(CTS_W) --deqp-surface-height=$(CTS_H) \
 	  --deqp-watchdog=disable
 
@@ -681,6 +726,6 @@ clean:
 	rm -f libmoogl.dylib
 	rm -f libglfw.dylib
 
-.PHONY: default test tests cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
+.PHONY: default test tests bench bench-check cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
 
 -include $(deps)

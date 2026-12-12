@@ -1,7 +1,7 @@
 [submodule "submodules/SPIRV-Cross"]
 	path = submodules/SPIRV-Cross
-	url = https://github.com/BryanHaley/SPIRV-Cross.git
-	branch = mgl
+	url = https://github.com/awkay/SPIRV-Cross.git
+	branch = main
 [submodule "submodules/IDKEngine"]
 	path = submodules/IDKEngine
 	url = https://github.com/BryanHaley/IDKEngine.git
@@ -27,12 +27,12 @@
 	url = https://github.com/KhronosGroup/SPIRV-Tools.git
 [submodule "submodules/glslang"]
 	path = submodules/glslang
-	url = https://github.com/BryanHaley/glslang.git
-	branch = mgl
+	url = https://github.com/awkay/glslang.git
+	branch = main
 [submodule "submodules/glfw"]
 	path = submodules/glfw
-	url = https://github.com/BryanHaley/glfw.git
-	branch = mgl
+	url = https://github.com/awkay/glfw.git
+	branch = main
 [submodule "submodules/SDL2"]
 	path = submodules/SDL2
 	url = https://github.com/BryanHaley/SDL.git

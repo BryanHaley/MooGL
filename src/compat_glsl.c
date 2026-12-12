@@ -25,6 +25,7 @@
 
 #include <ctype.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -176,7 +177,11 @@ static const Rename renames[] = {
 static const struct { const char *name; const char *defs; bool fs_bias; } lookups[] = {
     { "texture1D", "vec4 mgl_texture1D(sampler1D s, float c) { return texture(s, c); }\n",
       true },
-    { "texture2D", "vec4 mgl_texture2D(sampler2D s, vec2 c) { return texture(s, c); }\n", true },
+    // texture2D reads the integer samplers too, as NVIDIA's compiler lets it
+    { "texture2D",
+      "vec4 mgl_texture2D(sampler2D s, vec2 c) { return texture(s, c); }\n"
+      "ivec4 mgl_texture2D(isampler2D s, vec2 c) { return texture(s, c); }\n"
+      "uvec4 mgl_texture2D(usampler2D s, vec2 c) { return texture(s, c); }\n", true },
     { "texture3D", "vec4 mgl_texture3D(sampler3D s, vec3 c) { return texture(s, c); }\n", true },
     { "textureCube", "vec4 mgl_textureCube(samplerCube s, vec3 c) { return texture(s, c); }\n", true },
     { "texture2DRect", "vec4 mgl_texture2DRect(sampler2DRect s, vec2 c) { return texture(s, c); }\n", false },
@@ -253,12 +258,18 @@ static bool identChar(char c)
 }
 
 // Whether a shader with this #version line is old enough, or asks for the
-// compatibility profile. es shaders are left alone.
-static bool wantsRewrite(const char *src, int *version)
+// compatibility profile. es shaders are left alone. Below GLSL 4.20 a desktop
+// shader may still use the deprecated lookups and outputs, texture2D and
+// gl_FragColor, whatever profile it names, as Mesa takes them and the shaders
+// games ship with rely on; from 4.20 one that names no profile may too, as
+// NVIDIA's compiler takes it. One of those that does is rewritten too
+// (*if_used), and one that does not reaches glslang as written.
+static bool wantsRewrite(const char *src, int *version, bool *if_used)
 {
     const char *v = strstr(src, "#version");
 
     *version = 110;
+    *if_used = false;
 
     if (v == NULL)
         return true;
@@ -272,22 +283,235 @@ static bool wantsRewrite(const char *src, int *version)
     if (memmem(v, n, " es", 3))
         return false;
 
-    if (memmem(v, n, "compatibility", 13))
+    if (memmem(v, n, "compatibility", 13) || *version < 140)
         return true;
 
-    return *version < 140;
+    *if_used = true;
+    return *version < 420 || !memmem(v, n, "core", 4);
+}
+
+// The names a shader #defines itself. Its macro, say texture2D for texture,
+// already says what the name means, so the name is left as it is.
+#define MAX_DEFINES 64
+
+typedef struct {
+    int count;
+    char name[MAX_DEFINES][64];
+} Defines;
+
+static void findDefines(const char *src, Defines *d)
+{
+    d->count = 0;
+
+    for (const char *line = src; *line && d->count < MAX_DEFINES;)
+    {
+        const char *s = line, *eol = strchr(line, '\n');
+
+        while (*s == ' ' || *s == '\t')
+            s++;
+
+        if (*s == '#')
+        {
+            s++;
+            while (*s == ' ' || *s == '\t')
+                s++;
+
+            if (!strncmp(s, "define", 6) && (s[6] == ' ' || s[6] == '\t'))
+            {
+                const char *e;
+
+                s += 6;
+                while (*s == ' ' || *s == '\t')
+                    s++;
+
+                for (e = s; identChar(*e); e++)
+                    ;
+
+                if (e > s && (size_t)(e - s) < sizeof d->name[0])
+                {
+                    memcpy(d->name[d->count], s, (size_t)(e - s));
+                    d->name[d->count][e - s] = 0;
+                    d->count++;
+                }
+            }
+        }
+
+        if (!eol)
+            break;
+
+        line = eol + 1;
+    }
+}
+
+static bool defined(const Defines *d, const char *word)
+{
+    for (int i = 0; i < d->count; i++)
+        if (!strcmp(d->name[i], word))
+            return true;
+
+    return false;
+}
+
+static void addOwn(Defines *d, const char *s, size_t n)
+{
+    if (d->count < MAX_DEFINES && n < sizeof d->name[0])
+    {
+        memcpy(d->name[d->count], s, n);
+        d->name[d->count][n] = 0;
+        d->count++;
+    }
+}
+
+// Names that are words of the language from GLSL 4.00, and anyone's to use
+// before it. The rewrite hands glslang a 4.10 shader, so an older shader's
+// use of one is given another name.
+static const char *const later_words[] = { "sample", "patch", "subroutine", "precise" };
+#define LATER_WORDS (int)(sizeof(later_words) / sizeof(later_words[0]))
+
+// One walk over the shader for what it declares itself:
+//
+// - a lookup it writes its own function for, vec4 texture2D(sampler2D s, ...),
+//   which GLSL allows; the name is then the shader's (own), as a #define is
+// - a later word used where the application or another stage may ask for it
+//   by name: a global, a struct or block member. Such a word is left as it
+//   is (global_word), and one used only inside functions may be renamed.
+static void findDeclared(const char *src, Defines *own, bool global_word[LATER_WORDS])
+{
+    int braces = 0, parens = 0, body_at = 0;   // body_at: the brace depth a function body opened at, 0 outside one
+    char prev[64] = "", last = 0;
+    bool line_start = true;
+
+    for (int i = 0; i < LATER_WORDS; i++)
+        global_word[i] = false;
+
+    for (const char *p = src; *p;)
+    {
+        if (*p == '\n')
+        {
+            line_start = true;
+            p++;
+            continue;
+        }
+
+        if (*p == ' ' || *p == '\t' || *p == '\r')
+        {
+            p++;
+            continue;
+        }
+
+        if ((p[0] == '/' && p[1] == '/') || (line_start && *p == '#'))
+        {
+            const char *e = strchr(p, '\n');
+            p = e ? e : p + strlen(p);
+            continue;
+        }
+
+        if (p[0] == '/' && p[1] == '*')
+        {
+            const char *e = strstr(p + 2, "*/");
+            p = e ? e + 2 : p + strlen(p);
+            continue;
+        }
+
+        line_start = false;
+
+        if (identStart(*p))
+        {
+            const char *e = p;
+
+            while (identChar(*e))
+                e++;
+
+            size_t n = (size_t)(e - p);
+            const char *after = e;
+
+            while (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n')
+                after++;
+
+            // a type, then the name, then its parameters
+            if (*after == '(' && prev[0] && strcmp(prev, "return") && strcmp(prev, "else") && !body_at)
+                for (int i = 0; i < LOOKUPS; i++)
+                    if (strlen(lookups[i].name) == n && !strncmp(lookups[i].name, p, n))
+                        addOwn(own, p, n);
+
+            if (!body_at && !parens)
+                for (int i = 0; i < LATER_WORDS; i++)
+                    if (strlen(later_words[i]) == n && !strncmp(later_words[i], p, n))
+                        global_word[i] = true;
+
+            if (n < sizeof prev)
+            {
+                memcpy(prev, p, n);
+                prev[n] = 0;
+            }
+            else
+                prev[0] = 0;
+
+            last = 'a';
+            p = e;
+            continue;
+        }
+
+        if (*p == '(')
+            parens++;
+        else if (*p == ')' && parens)
+            parens--;
+        else if (*p == '{')
+        {
+            braces++;
+
+            // a brace after a parameter list opens a function
+            if (!body_at && last == ')')
+                body_at = braces;
+        }
+        else if (*p == '}' && braces)
+        {
+            if (body_at == braces)
+                body_at = 0;
+
+            braces--;
+        }
+
+        prev[0] = 0;
+        last = *p;
+        p++;
+    }
+}
+
+// A name for the replacement functions one unit defines. A stage may be made
+// of several units, and two that each defined mgl_texture2D would not link;
+// the same source gets the same name, so the disk cache still finds it.
+static uint32_t unitHash(const char *src, GLenum type)
+{
+    uint32_t h = 2166136261u ^ (uint32_t)type;
+
+    for (const unsigned char *c = (const unsigned char *)src; *c; c++)
+        h = (h ^ *c) * 16777619u;
+
+    return h;
 }
 
 char *mglCompatRewriteGLSL(const char *src, GLenum type)
 {
     int version, stage = type == GL_VERTEX_SHADER ? ST_VS : type == GL_FRAGMENT_SHADER ? ST_FS : ST_ANY;
     bool used[RENAMES] = { false }, used_lookup[LOOKUPS] = { false }, ftransform = false;
-    const char *p = src, *insert;
+    bool if_used, changed = false;
+    Defines defines;
+    bool global_word[LATER_WORDS];
+    const char *p, *insert;
     int insert_line = 1;
     Out body = { 0 }, out = { 0 };
 
-    if (!wantsRewrite(src, &version))
+    if (!wantsRewrite(src, &version, &if_used))
         return NULL;
+
+    // a UTF-8 byte order mark ahead of #version would hide the line below
+    if (!strncmp(src, "\xEF\xBB\xBF", 3))
+        src += 3;
+
+    p = src;
+    findDefines(src, &defines);
+    findDeclared(src, &defines, global_word);
 
     // the leading #version and #extension lines stay ahead of everything added
     insert = src;
@@ -357,40 +581,57 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
                 memcpy(word, p, n);
                 word[n] = 0;
 
-                if (!strcmp(word, "attribute") && stage == ST_VS)
+                bool own = defined(&defines, word);
+
+                if (own)
+                {
+                    // a name the shader #defines keeps the meaning it gave it
+                }
+                else if (!strcmp(word, "attribute") && stage == ST_VS)
                 {
                     puts_(&body, "in");
-                    done = true;
+                    done = changed = true;
                 }
                 else if (!strcmp(word, "varying") && stage != ST_ANY)
                 {
                     puts_(&body, stage == ST_VS ? "out" : "in");
-                    done = true;
+                    done = changed = true;
                 }
                 else if (!strcmp(word, "ftransform"))
                 {
                     puts_(&body, "mgl_ftransform");
                     ftransform = true;
-                    done = true;
+                    done = changed = true;
                 }
 
-                for (int i = 0; !done && i < LOOKUPS; i++)
+                // not a change by itself: a shader with nothing else to
+                // rewrite keeps its own version, where the word is a name
+                for (int i = 0; !done && !own && version < 400 && i < LATER_WORDS; i++)
+                {
+                    if (!global_word[i] && !strcmp(word, later_words[i]))
+                    {
+                        printf_(&body, "mgl_%s", word);
+                        done = true;
+                    }
+                }
+
+                for (int i = 0; !done && !own && i < LOOKUPS; i++)
                 {
                     if (!strcmp(word, lookups[i].name))
                     {
                         printf_(&body, "mgl_%s", word);
                         used_lookup[i] = true;
-                        done = true;
+                        done = changed = true;
                     }
                 }
 
-                for (int i = 0; !done && i < RENAMES; i++)
+                for (int i = 0; !done && !own && i < RENAMES; i++)
                 {
                     if ((renames[i].stage == ST_ANY || renames[i].stage == stage) && !strcmp(word, renames[i].name))
                     {
                         puts_(&body, renames[i].to);
                         used[i] = true;
-                        done = true;
+                        done = changed = true;
                     }
                 }
             }
@@ -406,6 +647,13 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
         p++;
     }
 
+    // a newer shader that kept to the core names goes to glslang as it is
+    if (if_used && !changed)
+    {
+        free(body.s);
+        return NULL;
+    }
+
     if (ftransform)
     {
         for (int i = 0; i < RENAMES; i++)
@@ -416,7 +664,8 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
 
     // the new version line, the leading lines that came after the old one,
     // the declarations, and the body back on its own line numbers
-    puts_(&out, "#version 410 core\n");
+    // 4.10 at least, for the layouts and in and out the rewrite writes
+    printf_(&out, "#version %d core\n", version > 410 ? version : 410);
 
     for (const char *line = src; line < insert;)
     {
@@ -457,14 +706,21 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
             printf_(&out, "%s\n", renames[i].decl);
     }
 
+    // the functions below are this unit's own, under names no other unit has
+    uint32_t unit = unitHash(src, type);
+
     if (ftransform)
+    {
+        printf_(&out, "#define mgl_ftransform mgl_ftransform_%08x\n", unit);
         puts_(&out, "vec4 mgl_ftransform() { return mgl_ModelViewProjectionMatrix * mgl_Vertex; }\n");
+    }
 
     for (int i = 0; i < LOOKUPS; i++)
     {
         if (!used_lookup[i])
             continue;
 
+        printf_(&out, "#define mgl_%s mgl_%s_%08x\n", lookups[i].name, lookups[i].name, unit);
         puts_(&out, lookups[i].defs);
 
         if (stage == ST_FS && lookups[i].fs_bias)

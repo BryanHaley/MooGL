@@ -31,6 +31,13 @@ int mglLogLevel(void);
 #define MGL_INFO(...)   do { if (MGL_LOG_ENABLED(MGL_LOG_INFO))  fprintf(stderr, __VA_ARGS__); } while(0)
 #define MGL_DEBUG(...)  do { if (MGL_LOG_ENABLED(MGL_LOG_DEBUG)) fprintf(stderr, __VA_ARGS__); } while(0)
 
+// With MGL_DEBUG_FRAMES=n, what one frame did (its clears, draws and blits)
+// is printed every n seconds. A line that repeats is counted, not repeated.
+#include <stdbool.h>
+bool mglFrameTraceOn(void);
+void mglFrameTrace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void mglFrameTraceEnd(void);
+
 // With MGL_BUILD_TIMES set, the time spent on each step of building shaders
 // and pipelines is printed when the process exits.
 enum {

@@ -94,6 +94,19 @@ static uint32_t centrePixel(NSWindow *w)
     return pixel;
 }
 
+// the layer MooGL shows a view's frames with: CGL puts it over the view's own
+static CALayer *mooglLayer(NSView *view)
+{
+    Class metal = NSClassFromString(@"CAMetalLayer");
+
+    if ([view.layer isKindOfClass: metal])
+        return view.layer;
+    for (CALayer *l in view.layer.sublayers)
+        if ([l isKindOfClass: metal])
+            return l;
+    return nil;
+}
+
 static void check(NSWindow *w1, NSWindow *w2, NSWindow *w3)
 {
     uint32_t p1 = centrePixel(w1), p2 = centrePixel(w2), p3 = centrePixel(w3);
@@ -148,10 +161,25 @@ int main(void)
             glClear(GL_COLOR_BUFFER_BIT);
             [ctx flushBuffer];
 
+            // a GL surface is opaque unless the application says otherwise
+            // (kCGLCPSurfaceOpacity, NSOpenGLContextParameterSurfaceOpacity)
+            CALayer *layer = mooglLayer(plain);
+            GLint opacity = 0;
+            CHECK(layer && layer.opaque, "the setView: view's layer is %s", layer ? "not opaque" : "missing");
+            [ctx setValues: &opacity forParameter: NSOpenGLContextParameterSurfaceOpacity];
+            CHECK(layer && !layer.opaque, "surface opacity 0 left the layer opaque");
+            opacity = 1;
+            [ctx setValues: &opacity forParameter: NSOpenGLContextParameterSurfaceOpacity];
+            CHECK(layer && layer.opaque, "surface opacity 1 left the layer not opaque");
+
             [ctx3 setView: single];
             [ctx3 makeCurrentContext];
             glClearColor(0, 0, 1, 1);
             glClear(GL_COLOR_BUFFER_BIT);
+            // a pass that writes no colour leaves the one buffer the one shown
+            glDrawBuffer(GL_NONE);
+            glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+            glDrawBuffer(GL_FRONT);
             glFlush();
 
             // a first run may spend seconds building shaders, so this counts from the last frame

@@ -585,6 +585,14 @@ static void noteParams(GLMContext ctx, Texture *tex, const TextureParameter *bef
 
     tex->dirty_bits |= DIRTY_TEXTURE_PARAM;
     ctx->state.dirty_bits |= DIRTY_TEX;
+
+    // the stencil half is sampled through a stencil-only view, which Metal
+    // allows only on a texture made for format views; made so here, outside
+    // any draw, rather than when the draw binds it
+    if (tex->params.depth_stencil_mode == GL_STENCIL_INDEX && before->depth_stencil_mode != GL_STENCIL_INDEX &&
+        !tex->format_view && mglFormatDesc(tex->internalformat)->kind == MGL_FMT_DEPTH_STENCIL &&
+        ctx->mtl_funcs.mtlAllowFormatViews)
+        ctx->mtl_funcs.mtlAllowFormatViews(ctx, tex);
 }
 
 // The tail every setter shares: store the value or complain about the pname.
@@ -593,6 +601,9 @@ static void noteParams(GLMContext ctx, Texture *tex, const TextureParameter *bef
 static void setTexParamiv(GLMContext ctx, Texture *tex, GLenum pname, const GLint *params)
 {
     GLenum err;
+
+    // ARB_bindless_texture: a texture a handle names keeps its parameters
+    ERROR_CHECK_RETURN(!tex->has_handle, GL_INVALID_OPERATION);
 
     if (mglSparseTexParam(tex, pname, *params, &err))
     {
@@ -625,6 +636,9 @@ static void setTexParamiv(GLMContext ctx, Texture *tex, GLenum pname, const GLin
 static void setTexParamfv(GLMContext ctx, Texture *tex, GLenum pname, const GLfloat *params)
 {
     GLenum err;
+
+    // ARB_bindless_texture: a texture a handle names keeps its parameters
+    ERROR_CHECK_RETURN(!tex->has_handle, GL_INVALID_OPERATION);
 
     if (mglSparseTexParam(tex, pname, (GLint)*params, &err))
     {
@@ -842,6 +856,8 @@ void mglTexParameterIiv(GLMContext ctx, GLenum target, GLenum pname, const GLint
     if (!tex)
         return;
 
+    ERROR_CHECK_RETURN(!tex->has_handle, GL_INVALID_OPERATION);
+
     TextureParameter before = tex->params;
 
     if (setTexParamsIiv(ctx, &tex->params, pname, params))
@@ -869,6 +885,8 @@ void mglTexParameterIuiv(GLMContext ctx, GLenum target, GLenum pname, const GLui
 
     if (!tex)
         return;
+
+    ERROR_CHECK_RETURN(!tex->has_handle, GL_INVALID_OPERATION);
 
     TextureParameter before = tex->params;
 
@@ -970,6 +988,8 @@ void mglTextureParameterIiv(GLMContext ctx, GLuint texture, GLenum pname, const 
         ERROR_CHECK_RETURN(e == GL_NO_ERROR, e);
     }
 
+    ERROR_CHECK_RETURN(!tex->has_handle, GL_INVALID_OPERATION);
+
     TextureParameter before = tex->params;
 
     if (setTexParamsIiv(ctx, &tex->params, pname, params))
@@ -997,6 +1017,8 @@ void mglTextureParameterIuiv(GLMContext ctx, GLuint texture, GLenum pname, const
         GLenum e = dsaParamError(tex, pname, (GLint)params[0]);
         ERROR_CHECK_RETURN(e == GL_NO_ERROR, e);
     }
+
+    ERROR_CHECK_RETURN(!tex->has_handle, GL_INVALID_OPERATION);
 
     TextureParameter before = tex->params;
 

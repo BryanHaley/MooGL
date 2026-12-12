@@ -28,8 +28,9 @@
  * core profile removed (glBegin, the matrix stacks, fixed-function lighting
  * and texturing, display lists, selection, the raster position) answers only
  * in a compatibility profile context, so a core context keeps the errors the
- * conformance suite expects. Build with -DMGL_NO_COMPAT_PROFILE for a driver
- * with none of it.
+ * conformance suite expects. docs/ai/core-profile-leniency.md lists what a
+ * core context still accepts, these two included, and why. Build with
+ * -DMGL_NO_COMPAT_PROFILE for a driver with none of it.
  */
 
 #if !defined(MGL_NO_COMPAT_PROFILE) && !defined(MGL_COMPAT_PROFILE)
@@ -68,6 +69,10 @@ void mglCompatFree(struct GLMContextRec_t *ctx);
 
 void mglCompatFreeListTable(void *table);
 
+// a compatibility context's TEXTURE_FILTER_CONTROL bias for a texture unit
+// (glTexEnv; GL 4.6 compatibility 8.14.1, biastexunit); 0 in a core context
+float mglCompatUnitLodBias(struct GLMContextRec_t *ctx, unsigned unit);
+
 // GLSL 1.10 to 1.30, or a compatibility profile shader, as GLSL 4.10 reading
 // the driver's own uniforms; NULL when the source needs no change
 char *mglCompatRewriteGLSL(const char *src, GLenum type);
@@ -75,6 +80,10 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type);
 // a vertex array that may point into client memory: the default one, or
 // immediate mode's own
 GLboolean mglCompatClientArraysAllowed(struct GLMContextRec_t *ctx);
+
+// for MGL_DEBUG_FRAMES: the fixed-function texture targets turned on, unit 0
+// in the low byte and unit 1 above it
+unsigned mglCompatTexturesOn(struct GLMContextRec_t *ctx);
 
 #endif /* MGL_COMPAT_CONTEXTS */
 
