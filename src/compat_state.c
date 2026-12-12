@@ -732,6 +732,11 @@ static void cShadeModel(GLMContext ctx, GLenum mode)
 
 // --- texture environment and coordinate generation ---------------------------
 
+float mglCompatUnitLodBias(GLMContext ctx, unsigned unit)
+{
+    return C && unit < MGL_COMPAT_UNITS ? C->tex[unit].lod_bias : 0.0f;
+}
+
 static MGLTexEnv *activeEnv(GLMContext ctx)
 {
     return STATE(active_texture) < MGL_COMPAT_UNITS ? &C->tex[STATE(active_texture)] : NULL;
@@ -784,6 +789,9 @@ static void texEnvv(GLMContext ctx, GLenum target, GLenum pname, const GLfloat *
     {
         ERROR_CHECK_RETURN(pname == GL_TEXTURE_LOD_BIAS, GL_INVALID_ENUM);
         e->lod_bias = p[0];
+        // the unit's bias is added to every lookup's, through the texture
+        // parameters the shaders read (texParamFor), so they are sent again
+        ctx->state.dirty_bits |= DIRTY_TEX;
         return;
     }
 
@@ -1453,7 +1461,8 @@ static int depthOf(MGLMatrixStack *s)
     return s->depth + 1;
 }
 
-static GLint framebufferBits(GLMContext ctx, GLenum pname);
+// get.c: what the bound draw framebuffer has, for the legacy *_BITS queries
+GLint mglFramebufferBits(GLMContext ctx, GLenum pname);
 
 // Fills out with a legacy query's values. Returns how many, or 0 when the
 // name is not a legacy one.
@@ -1512,6 +1521,8 @@ static int legacyGet(GLMContext ctx, GLenum pname, GLdouble *out)
         case GL_LIST_INDEX: out[0] = C->compiling ? C->compiling_name : 0; return 1;
         case GL_LIST_MODE: out[0] = C->compiling ? C->list_mode : 0; return 1;
         case GL_SHADE_MODEL: out[0] = C->shade_model; return 1;
+        // quads keep the last-vertex rule (compatibility 13.6)
+        case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: out[0] = GL_FALSE; return 1;
         case GL_COLOR_MATERIAL_FACE: out[0] = C->color_material_face; return 1;
         case GL_COLOR_MATERIAL_PARAMETER: out[0] = C->color_material_mode; return 1;
         case GL_LIGHT_MODEL_AMBIENT:
@@ -1581,7 +1592,7 @@ static int legacyGet(GLMContext ctx, GLenum pname, GLdouble *out)
             out[0] = 1.0; out[1] = 64.0; return 2;
         case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: case GL_ALPHA_BITS:
         case GL_DEPTH_BITS: case GL_STENCIL_BITS:
-            out[0] = framebufferBits(ctx, pname); return 1;
+            out[0] = mglFramebufferBits(ctx, pname); return 1;
         case GL_ACCUM_RED_BITS: case GL_ACCUM_GREEN_BITS: case GL_ACCUM_BLUE_BITS: case GL_ACCUM_ALPHA_BITS:
         case GL_INDEX_BITS: case GL_AUX_BUFFERS:
             out[0] = 0; return 1;
@@ -1615,38 +1626,6 @@ static int legacyGet(GLMContext ctx, GLenum pname, GLdouble *out)
     }
 
     return mglCompatArrayQuery(ctx, pname, out);
-}
-
-void mglGetFramebufferAttachmentParameteriv(GLMContext ctx, GLenum target, GLenum attachment, GLenum pname, GLint *params);
-
-static GLint framebufferBits(GLMContext ctx, GLenum pname)
-{
-    GLint v = 0;
-    GLenum attachment, what;
-    GLenum err = STATE(error);
-
-    switch (pname)
-    {
-        case GL_RED_BITS: what = GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE; break;
-        case GL_GREEN_BITS: what = GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE; break;
-        case GL_BLUE_BITS: what = GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE; break;
-        case GL_ALPHA_BITS: what = GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE; break;
-        case GL_DEPTH_BITS: what = GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE; break;
-        default: what = GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE; break;
-    }
-
-    if (STATE(framebuffer))
-        attachment = pname == GL_DEPTH_BITS ? GL_DEPTH_ATTACHMENT :
-                     pname == GL_STENCIL_BITS ? GL_STENCIL_ATTACHMENT : GL_COLOR_ATTACHMENT0;
-    else
-        attachment = pname == GL_DEPTH_BITS ? GL_DEPTH : pname == GL_STENCIL_BITS ? GL_STENCIL : GL_BACK_LEFT;
-
-    ctx->error_suppress++;
-    mglGetFramebufferAttachmentParameteriv(ctx, GL_DRAW_FRAMEBUFFER, attachment, what, &v);
-    ctx->error_suppress--;
-    STATE(error) = err;
-
-    return v;
 }
 
 static void cGetDoublev(GLMContext ctx, GLenum pname, GLdouble *data)
@@ -2018,7 +1997,10 @@ void mglCompatInit(GLMContext ctx)
     if (ctx->compat == NULL)
         return;
 
+    static GLuint next_id;
+
     C->next = ctx->dispatch;
+    C->id = __atomic_add_fetch(&next_id, 1, __ATOMIC_RELAXED);
 
     setDefaults(ctx);
     installState(ctx);
@@ -2049,6 +2031,14 @@ void mglCompatFree(GLMContext ctx)
     free(C->extension_string);
     free(ctx->compat);
     ctx->compat = NULL;
+}
+
+unsigned mglCompatTexturesOn(GLMContext ctx)
+{
+    if (ctx->compat == NULL)
+        return 0;
+
+    return (ctx->compat->tex[0].enabled & 0xff) | ((ctx->compat->tex[1].enabled & 0xff) << 8);
 }
 
 #endif /* MGL_COMPAT_CONTEXTS */

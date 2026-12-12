@@ -25,6 +25,10 @@
 #include "mgl_log.h"
 #include "mgl_format_table.h"
 
+void mglNoteCopiedWritable(GLMContext ctx, Buffer *ptr);
+void mglUncountCopied(GLMContext ctx, Buffer *ptr);
+bool mglBufferTextureSource(GLMContext ctx, const Texture *tex, Buffer **buf, GLintptr *offset, GLsizeiptr *size);
+
 /* functions from buffers.c and textures.c that we call directly */
 extern Buffer *findBuffer(GLMContext ctx, GLuint buffer);
 extern Texture *findTexture(GLMContext ctx, GLuint texture);
@@ -74,7 +78,10 @@ static bool is_valid_texbuffer_format(GLenum internalformat)
 #define MAX_BUFFER_TEXTURE_BINDINGS 128
 
 typedef struct BufferTextureBinding_t {
+    const void *group;          /* the share group the texture name is of */
     GLuint      texture;        /* texture object name */
+    Buffer     *counted;        /* the buffer whose copy_views this RGB32 view
+                                   adds to; NULL once that buffer is freed */
     GLuint      buffer;         /* buffer object name (0 = detached) */
     GLenum      internalformat;
     GLintptr    offset;         /* byte offset into the buffer */
@@ -84,18 +91,23 @@ typedef struct BufferTextureBinding_t {
 
 static BufferTextureBinding s_buf_tex_bindings[MAX_BUFFER_TEXTURE_BINDINGS];
 
-static BufferTextureBinding *find_buf_tex_binding(GLuint texture)
+// texture names are per share group: two groups' textures of one name are
+// different textures
+static BufferTextureBinding *find_buf_tex_binding(GLMContext ctx, GLuint texture)
 {
+    const void *group = ctx->state.share;
+
     for (int i = 0; i < MAX_BUFFER_TEXTURE_BINDINGS; i++)
-        if (s_buf_tex_bindings[i].in_use && s_buf_tex_bindings[i].texture == texture)
+        if (s_buf_tex_bindings[i].in_use && s_buf_tex_bindings[i].texture == texture &&
+            s_buf_tex_bindings[i].group == group)
             return &s_buf_tex_bindings[i];
 
     return NULL;
 }
 
-static BufferTextureBinding *alloc_buf_tex_binding(GLuint texture)
+static BufferTextureBinding *alloc_buf_tex_binding(GLMContext ctx, GLuint texture)
 {
-    BufferTextureBinding *bt = find_buf_tex_binding(texture);
+    BufferTextureBinding *bt = find_buf_tex_binding(ctx, texture);
     if (bt)
         return bt;
 
@@ -104,6 +116,8 @@ static BufferTextureBinding *alloc_buf_tex_binding(GLuint texture)
         if (!s_buf_tex_bindings[i].in_use)
         {
             s_buf_tex_bindings[i].in_use = true;
+            s_buf_tex_bindings[i].group = ctx->state.share;
+            s_buf_tex_bindings[i].counted = NULL;
             s_buf_tex_bindings[i].texture = texture;
             s_buf_tex_bindings[i].buffer = 0;
             s_buf_tex_bindings[i].internalformat = 0;
@@ -117,28 +131,132 @@ static BufferTextureBinding *alloc_buf_tex_binding(GLuint texture)
     return NULL;
 }
 
-// a deleted texture's entry goes, or a later texture given the same name
-// inherits it, and the fixed table fills after 128 buffer textures
-void mglForgetBufferTexture(GLuint texture)
+static bool isRGB32(GLenum f)
 {
-    BufferTextureBinding *bt = find_buf_tex_binding(texture);
+    return f == GL_RGB32F || f == GL_RGB32I || f == GL_RGB32UI;
+}
+
+// A binding that ends: an RGB32 one was a view its buffer's copies serve.
+// The buffer is the object it was made on, not whatever now has its name.
+static void endBinding(GLMContext ctx, BufferTextureBinding *bt)
+{
+    Buffer *b = bt ? bt->counted : NULL;
 
     if (bt)
+        bt->counted = NULL;
+    if (b && b->data.copy_views && --b->data.copy_views == 0)
+        mglUncountCopied(ctx, b);
+}
+
+// A buffer object is being freed: it stops counting, and no view's end
+// reaches it, or a later buffer given its memory or name
+void mglForgetBufferViews(GLMContext ctx, Buffer *ptr)
+{
+    mglUncountCopied(ctx, ptr);
+    if (ptr->data.copy_views == 0)
+        return;
+    for (int i = 0; i < MAX_BUFFER_TEXTURE_BINDINGS; i++)
+        if (s_buf_tex_bindings[i].in_use && s_buf_tex_bindings[i].counted == ptr)
+            s_buf_tex_bindings[i].counted = NULL;
+    ptr->data.copy_views = 0;
+}
+
+// The share group is going: its texture names go with it
+void mglForgetGroupBufferTextures(const void *group)
+{
+    for (int i = 0; i < MAX_BUFFER_TEXTURE_BINDINGS; i++)
+        if (s_buf_tex_bindings[i].in_use && s_buf_tex_bindings[i].group == group)
+            memset(&s_buf_tex_bindings[i], 0, sizeof(s_buf_tex_bindings[i]));
+}
+
+// Whether some context of the group has buf where a shader or feedback
+// writes it now: a storage, atomic counter or feedback binding, or an image
+// unit with write access through a buffer texture viewing it
+static bool bufferWritableNow(GLMContext ctx, Buffer *buf)
+{
+    MGLShareGroup *g = ctx->state.share;
+    GLuint n = g ? g->context_count : 1;
+    static const int kinds[3] = { _SHADER_STORAGE_BUFFER, _ATOMIC_COUNTER_BUFFER, _TRANSFORM_FEEDBACK_BUFFER };
+    bool found = false;
+
+    if (g)
+        pthread_mutex_lock(&g->lock);
+    for (GLuint c = 0; c < n && !found; c++)
+    {
+        GLMContext x = g ? g->contexts[c] : ctx;
+
+        for (int k = 0; k < 3 && !found; k++)
+            for (int i = 0; i < MAX_BUFFER_BASE_BINDINGS && !found; i++)
+                found = x->state.buffer_base[kinds[k]].buffers[i].buf == buf;
+
+        for (int i = 0; x->state.transform_feedback && i < MAX_TF_BUFFERS && !found; i++)
+            found = x->state.transform_feedback->buffers[i].buf == buf;
+
+        for (int u = 0; u < TEXTURE_UNITS && !found; u++)
+        {
+            ImageUnit *iu = &x->state.image_units[u];
+            Buffer *src = NULL;
+            GLintptr off;
+            GLsizeiptr size;
+
+            found = iu->tex && iu->tex->target == GL_TEXTURE_BUFFER && iu->access != GL_READ_ONLY &&
+                    mglBufferTextureSource(ctx, iu->tex, &src, &off, &size) && src == buf;
+        }
+
+        // and a resident bindless image handle a shader stores through
+        for (GLuint i = 0; i < x->bindless.count && !found; i++)
+        {
+            MglHandle *h = &x->bindless.handles[i];
+            Buffer *src = NULL;
+            GLintptr off;
+            GLsizeiptr size;
+
+            found = h->image && h->resident && h->access != GL_READ_ONLY && h->tex &&
+                    h->tex->target == GL_TEXTURE_BUFFER &&
+                    mglBufferTextureSource(ctx, h->tex, &src, &off, &size) && src == buf;
+        }
+    }
+    if (g)
+        pthread_mutex_unlock(&g->lock);
+
+    return found;
+}
+
+// a deleted texture's entry goes, or a later texture given the same name
+// inherits it, and the fixed table fills after 128 buffer textures
+void mglForgetBufferTexture(GLMContext ctx, GLuint texture)
+{
+    BufferTextureBinding *bt = find_buf_tex_binding(ctx, texture);
+
+    if (bt)
+    {
+        endBinding(ctx, bt);
         memset(bt, 0, sizeof(*bt));
+    }
 }
 
 /* ---- internal helper shared by all four entry points ---- */
+
+bool mglBindlessTextureHasHandle(GLMContext ctx, Texture *tex);
 
 static void tex_buffer_impl(GLMContext ctx, Texture *tex, GLenum internalformat,
                             GLuint buffer, GLintptr offset, GLsizeiptr size,
                             bool is_range)
 {
+    /* a texture with a handle keeps its storage: the handle reads it, and the
+       buffer it reads is marked for that when the handle is made resident */
+    if (mglBindlessTextureHasHandle(ctx, tex))
+    {
+        ERROR_RETURN(GL_INVALID_OPERATION);
+    }
+
     /* detach path: buffer 0 unbinds the storage */
     if (buffer == 0)
     {
-        BufferTextureBinding *bt = find_buf_tex_binding(tex->name);
+        BufferTextureBinding *bt = find_buf_tex_binding(ctx, tex->name);
         if (bt)
         {
+            endBinding(ctx, bt);
             bt->buffer = 0;
             bt->internalformat = 0;
             bt->offset = 0;
@@ -181,10 +299,9 @@ static void tex_buffer_impl(GLMContext ctx, Texture *tex, GLenum internalformat,
     }
 
     // an image unit may write it, and the texture holds its storage
-    buf->data.gpu_written = GL_TRUE;
+    buf->data.gpu_written = buf->data.shader_bound = GL_TRUE;
+    __atomic_store_n(&ctx->cpu_lag_epoch, UINT64_MAX, __ATOMIC_RELAXED);
     buf->data.texture_view = GL_TRUE;
-    if (internalformat == GL_RGB32F || internalformat == GL_RGB32I || internalformat == GL_RGB32UI)
-        buf->data.texture_copied = GL_TRUE;
 
     /* glTexBufferRange names its size; glTexBuffer takes the whole buffer */
     if (is_range && size <= 0)
@@ -220,10 +337,29 @@ static void tex_buffer_impl(GLMContext ctx, Texture *tex, GLenum internalformat,
     }
 
     /* store the binding in the side table */
-    BufferTextureBinding *bt = alloc_buf_tex_binding(tex->name);
+    BufferTextureBinding *bt = alloc_buf_tex_binding(ctx, tex->name);
     if (!bt)
     {
         ERROR_RETURN(GL_OUT_OF_MEMORY);
+    }
+
+    // the view it had ends, and an RGB32 one starts: the buffer counts for
+    // texel-fetch barriers while it has such views and the GPU may write it,
+    // which for its first view is worked out from the bindings there are now
+    endBinding(ctx, bt);
+    if (isRGB32(internalformat))
+    {
+        buf->data.texture_copied = GL_TRUE;
+        ctx->rgb32_copy_live = true;
+        if (buf->data.copy_views++ == 0)
+            buf->data.writable_bound = bufferWritableNow(ctx, buf);
+        bt->counted = buf;
+
+        // the texture may already sit on an image unit a shader writes through
+        for (GLuint u = 0; u < TEXTURE_UNITS; u++)
+            if (ctx->state.image_units[u].tex == tex && ctx->state.image_units[u].access != GL_READ_ONLY)
+                buf->data.writable_bound = GL_TRUE;
+        mglNoteCopiedWritable(ctx, buf);
     }
 
     bt->buffer = buffer;
@@ -256,10 +392,24 @@ static void tex_buffer_impl(GLMContext ctx, Texture *tex, GLenum internalformat,
 
 // What the renderer needs to build the Metal texture: which buffer, and the
 // byte range of it the texture sees. A size of -1 means the whole buffer.
+// a buffer texture bound to an image unit a shader may write through
+void mglNoteBufferTextureWritable(GLMContext ctx, const Texture *tex)
+{
+    Buffer *buf = NULL;
+    GLintptr offset;
+    GLsizeiptr size;
+
+    if (mglBufferTextureSource(ctx, tex, &buf, &offset, &size) && buf)
+    {
+        buf->data.writable_bound = GL_TRUE;
+        mglNoteCopiedWritable(ctx, buf);
+    }
+}
+
 bool mglBufferTextureSource(GLMContext ctx, const Texture *tex, Buffer **buf,
                             GLintptr *offset, GLsizeiptr *size)
 {
-    BufferTextureBinding *bt = find_buf_tex_binding(tex->name);
+    BufferTextureBinding *bt = find_buf_tex_binding(ctx, tex->name);
 
     if (bt == NULL || bt->buffer == 0)
         return false;
@@ -279,7 +429,7 @@ bool mglBufferTextureSource(GLMContext ctx, const Texture *tex, Buffer **buf,
 // buffer range it views
 bool mglBufferTextureLevelParam(GLMContext ctx, const Texture *tex, GLenum pname, GLint *out)
 {
-    BufferTextureBinding *bt = find_buf_tex_binding(tex->name);
+    BufferTextureBinding *bt = find_buf_tex_binding(ctx, tex->name);
     GLenum format = bt ? bt->internalformat : GL_RGBA8;
     Buffer *buf = NULL;
     GLintptr offset = 0;

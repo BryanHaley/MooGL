@@ -19,6 +19,7 @@
  */
 
 #include <os/lock.h>
+#include <dlfcn.h>
 #include <stdatomic.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -27,6 +28,9 @@
 #import <simd/simd.h>
 #import <MetalKit/MetalKit.h>
 #import <QuartzCore/CATransaction.h>
+// MetalFX is not linked: it is loaded only for MGL_RENDER_SCALE (spatialScalerClass)
+#import <MetalFX/MetalFX.h>
+#include <dlfcn.h>
 
 #include <mach/mach_vm.h>
 #include <mach/mach_init.h>
@@ -49,6 +53,7 @@
 #include "spirv.h"
 #import "mgl_format_table.h"
 #import "pixel_convert.h"
+#import "buffers.h"
 
 // pixel_utils.h redefines Metal enums, so only this is taken from it
 GLuint sizeForInternalFormat(GLenum internalformat, GLenum format, GLenum type);
@@ -178,8 +183,6 @@ typedef struct MGLDrawable_t {
     GLuint width;
     GLuint height;
     id<MTLTexture> drawbuffer;
-    id<MTLTexture> depthbuffer;
-    id<MTLTexture> stencilbuffer;
 } MGLDrawable;
 
 enum {
@@ -191,27 +194,6 @@ enum {
     _BACK_RIGHT,
     _MAX_DRAW_BUFFERS
 };
-
-// CRITICAL SECURITY: Safe Metal object validation helper
-static inline id<NSObject> SafeMetalBridge(void *ptr, Class expectedClass, const char *objectName) {
-    if (!ptr) {
-        MGL_NSERR(@"MGL SECURITY ERROR: NULL pointer for %s", objectName);
-        return nil;
-    }
-
-    id<NSObject> obj = (__bridge id<NSObject>)(ptr);
-    if (!obj) {
-        MGL_NSERR(@"MGL SECURITY ERROR: Metal bridge cast returned nil for %s", objectName);
-        return nil;
-    }
-
-    if (expectedClass && [obj isKindOfClass:expectedClass] == NO) {
-        MGL_NSERR(@"MGL SECURITY ERROR: Metal object is not valid %s (got %@)", objectName, NSStringFromClass([obj class]));
-        return nil;
-    }
-
-    return obj;
-}
 
 // Main class performing the rendering
 // GL keeps a plain uniform packed tight, but Metal puts each three-component
@@ -226,16 +208,31 @@ static bool inlineable(const BufferMap *map, const Buffer *buf)
            buf->size < 4096 && map->offset < buf->size;
 }
 
-static size_t metalUniformLayout(const BufferMap *map, const Buffer *buf, GLubyte *out, size_t room)
+// Clears bits a binder has acted on. Clearing them moves the bind serial, so
+// any other stage, encoder or context that copied the old bytes sees the
+// change even though the bits are gone.
+static inline void consumeBufferBits(Buffer *ptr, GLuint bits)
+{
+    if (ptr->data.dirty_bits & bits)
+    {
+        ptr->data.dirty_bits &= ~bits;
+        ptr->data.bind_serial = mglNextBindSerial();
+    }
+}
+
+// The size of the Metal layout metalUniformLayout writes, or 0 when the stored
+// bytes already fit; copies nothing
+static size_t metalUniformLayoutLength(const BufferMap *map, const Buffer *buf, size_t room)
 {
     size_t vectors, have;
     GLint columns;
 
     switch (map->uniform_type)
     {
-        // a lone vec3 already reads right
+        // a vec3 is 16 bytes in Metal, a lone one too: the shader reads only
+        // 12, but Metal's validation wants the buffer as long as the type
         case GL_FLOAT_VEC3: case GL_INT_VEC3: case GL_UNSIGNED_INT_VEC3:
-            columns = map->uniform_count > 1 ? 1 : 0;
+            columns = 1;
             break;
 
         case GL_FLOAT_MAT2x3: columns = 2; break;
@@ -254,6 +251,17 @@ static size_t metalUniformLayout(const BufferMap *map, const Buffer *buf, GLubyt
     if (vectors * 16 > room || have > vectors * 12)
         return 0;
 
+    return vectors * 16;
+}
+
+static size_t metalUniformLayout(const BufferMap *map, const Buffer *buf, GLubyte *out, size_t room)
+{
+    size_t vectors = metalUniformLayoutLength(map, buf, room) / 16;
+    size_t have = (size_t)buf->size;
+
+    if (vectors == 0)
+        return 0;
+
     memset(out, 0, vectors * 16);
 
     for (size_t v = 0; v * 12 < have; v++)
@@ -268,6 +276,154 @@ typedef struct {
     struct { uint64_t offset; uint32_t format, buffer; } attr[31];
     struct { uint64_t stride; uint32_t rate; uint16_t step, used; } layout[31];
 } MGLVertexLayout;
+
+// Everything a plain program's render pipeline is made from, as plain data:
+// equal inputs make an equal pipeline, so the last one is reused
+typedef struct {
+    Program            *program;
+    GLuint              link_serial;
+    uint32_t            flags;            // MGL_PIN_* bits
+    void               *fn[6];            // VS, FS, vs_raster, vs_noraster, fs_sample_rate, fs_both functions
+    uint32_t            fn_macros;        // pipelineMacroWord: the macro set of each stage's function
+    float               min_sample_shading;
+    uint32_t            clip_depth;
+    uint32_t            topology;
+    int32_t             fb_samples;       // mglDrawFramebufferSamples
+    // the pass's attachments: a pipeline has the formats of the pass it draws in
+    uint32_t            color_formats[MAX_COLOR_ATTACHMENTS];
+    uint32_t            depth_format, stencil_format;
+    uint32_t            pass_samples;
+    uint32_t            blend_i;          // a bit per attachment
+    uint32_t            hides_alpha;      // a bit per attachment
+    // the blend factors, operations and write masks updateBlendStateCache
+    // fills, which bumps this each time
+    uint64_t            blend_serial;
+    // and the vertex layout, which is _builtLayout while _builtPipeline is
+    // _pipelineState
+} MGLPipelineInputs;
+
+// (Function variants: the contract is at functionFor:macros:)
+// The macro set a draw or dispatch asks of a stage's function: selected, the
+// selected macros (kFnSelectors) the stage takes now, and the clip-depth one
+// for the last stage before the rasteriser (last_raster)
+static inline uint32_t fnMacros(GLMContext ctx, bool last_raster, uint32_t selected)
+{
+    uint32_t m = selected;
+
+    if (last_raster && ctx->state.var.clip_depth == GL_ZERO_TO_ONE)
+        m |= MGL_FN_CLIP_ZERO_TO_ONE;
+    return m;
+}
+
+// how many macros are selected per stage from GL state (kFnSelectors), and
+// all of them, which the mesh and task stages always take
+#define MGL_FN_SELECTORS   2
+#define MGL_FN_SELECTED    (MGL_FN_PAGE_CHECKS | MGL_FN_TEX_WRAP)
+
+enum {
+    MGL_PIN_RASTER_DISCARD   = 1u << 0,
+    MGL_PIN_SAMPLE_SHADING   = 1u << 1,
+    MGL_PIN_ALPHA_TO_COVER   = 1u << 2,
+    MGL_PIN_ALPHA_TO_ONE     = 1u << 3,
+    MGL_PIN_FRAMEBUFFER_SRGB = 1u << 4,
+    MGL_PIN_BLEND            = 1u << 5,
+    MGL_PIN_USE_BLEND_I      = 1u << 6,
+    MGL_PIN_DEPTH_TEST       = 1u << 7,
+    MGL_PIN_STENCIL_TEST     = 1u << 8,
+    MGL_PIN_DEFAULT_FB       = 1u << 9,
+};
+
+// the last pipeline lookup's inputs and the open pass's attachments
+typedef struct {
+    MGLPipelineInputs   last;
+    bool                last_valid;
+    uint32_t            color_formats[MAX_COLOR_ATTACHMENTS];
+    uint32_t            depth_format, stencil_format;
+    uint32_t            samples;
+} MGLPipelineMemo;
+
+// What one buffer slot of the vertex (0) or fragment (1) stage holds on the
+// current render encoder. UNKNOWN means "send whatever is wanted".
+enum { MGL_SLOT_UNKNOWN = 0, MGL_SLOT_BUFFER, MGL_SLOT_BYTES, MGL_SLOT_ZERO, MGL_SLOT_WORD,
+       MGL_SLOT_SIZES, MGL_SLOT_CONSTANTS, MGL_SLOT_TABLE };
+#define MGL_SHADOW_SLOTS 31
+
+typedef struct {
+    uint8_t       kind;
+    uint8_t       laid;        // BYTES: made by metalUniformLayout
+    uint32_t      length;      // BYTES
+    void         *object;      // BUFFER: the id<MTLBuffer>; not retained, see invariant 2
+    NSUInteger    value;       // BUFFER: the offset; WORD: the 32-bit value
+    const Buffer *src;         // BYTES: the GL buffer the bytes came from
+    GLintptr      src_offset;  // BYTES
+    uint64_t      serial;      // BYTES: src->data.bind_serial after the send
+} MGLSlotShadow;
+
+// One entry of a stage's plain-uniform table as last sent: where the copy is
+// and what it was copied from
+typedef struct {
+    const Buffer *src;
+    uint64_t      serial;
+    GLintptr      offset;
+    uint32_t      length;
+    uint8_t       laid;
+    uint64_t      addr;        // GPU address of the copy
+} MGLTableShadow;
+
+#define MGL_TABLE_SHADOW_MAX 256
+
+// What each texture and sampler slot of the vertex (0) and fragment (1) stage
+// holds on the current render encoder, and the texture params bytes it was
+// last sent. Nothing here is retained: every object recorded is held by its
+// Texture, a Sampler, the sampler cache or the renderer's stand-ins while the
+// entry is valid, and texShadowForget runs whenever one of those lets go.
+#define MGL_TEX_SHADOW_SLOTS 128
+
+typedef struct {
+    uint64_t  tex_valid[2][2];     // a bit per slot
+    uint64_t  smp_valid[2][2];
+    uint32_t  params_len[2];
+    bool      params_valid[2];
+    // below here is only read under a valid bit
+    void     *tex[2][MGL_TEX_SHADOW_SLOTS];
+    void     *smp[2][MGL_TEX_SHADOW_SLOTS];
+    uint8_t   params[2][4096];
+} MGLTexShadow;
+
+static inline void texShadowForget(MGLTexShadow *t)
+{
+    if (t)
+        memset(t, 0, offsetof(MGLTexShadow, tex));
+}
+
+// The render state last sent on the current render encoder by
+// updateCurrentRenderEncoder. Invalid after the encoder is made, ended or
+// dropped, and after anything else sets one of these on it.
+typedef struct {
+    bool            valid;            // every field below up to ref is what the encoder has
+    bool            ref_valid;        // stencil_ref was sent on this encoder
+    bool            scissor_valid;    // sc_count and rects were sent on this encoder
+    uint32_t        depth_key[16];
+    uint32_t        stencil_ref[2];
+    uint32_t        cull, winding, clip, fill;
+    float           bias[3];          // depth bias, slope scale, clamp
+    float           blend[4];
+    uint32_t        vp_count, sc_count;
+    MTLViewport     vps[MAX_VIEWPORTS];
+    MTLScissorRect  rects[MAX_VIEWPORTS];
+} MGLRenderStateShadow;
+
+static inline void renderStateForget(MGLRenderStateShadow *r)
+{
+    if (r)
+        r->valid = r->ref_valid = r->scissor_valid = false;
+}
+#define MGL_UNIFORM_CHUNK ((NSUInteger)256 << 10)
+
+static bool bufferShadowable(Program *p)
+{
+    return p && !mglProgramIsMesh(p) && !p->tess.active && !mglProgramHasGeometry(p);
+}
 
 // one geometry draw whose capture is done and whose kernel and draw wait
 @interface MGLGsBatchItem : NSObject
@@ -296,6 +452,116 @@ typedef struct {
 @implementation MGLGsBatchItem
 @end
 
+// The indices a geometry draw built from an element buffer's range, kept for
+// later draws of the same range while the CPU leaves the buffer alone. The
+// kernel and the capture only read them.
+@interface MGLGsIndexList : NSObject
+{
+@public
+    // what they were built from
+    uint64_t uid;
+    uint32_t version;
+    size_t offset;
+    GLsizei count;
+    GLenum type, mode;
+    bool restarts, provoking_first;
+    uint32_t restart;
+    // what was built
+    id<MTLBuffer> indices, named;
+    NSUInteger named_count, bytes;
+    GLuint low_index, top_index, prims;
+    GLint stride;
+}
+@end
+
+@implementation MGLGsIndexList
+@end
+
+// An attachment of a GL pass, for an invalidation waiting on it: colour slot i
+// is bit i, then depth and stencil
+#define MGL_PASS_DEPTH   (1u << 8)
+#define MGL_PASS_STENCIL (1u << 9)
+
+// the most index lists kept, and the most bytes they hold between them
+#define MGL_GS_INDEX_LISTS_KEPT 32
+#define MGL_GS_INDEX_BYTES_KEPT ((NSUInteger)64 << 20)
+
+// A signal in a command buffer that failed never comes, and whatever waits for
+// it would wait for good: glClientWaitSync on the CPU, or a later command
+// buffer on the GPU (glWaitSync, the next frame's wait for the last one to be
+// shown, the present queue's wait for the frame), which the system kills after
+// 5 s as one more GPU error. So the value is raised from the CPU. The events
+// are only ever raised (values go up), so a signal that did come is kept.
+static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
+{
+    if (e.signaledValue < v)
+        e.signaledValue = v;
+}
+
+// the buffer slot senders run for every slot a binder looks at, so they are
+// called directly rather than through objc_msgSend
+@interface MGLRenderer ()
+- (void) sendBuffer: (id<MTLBuffer>) b offset: (NSUInteger) o stage: (int) s index: (NSUInteger) i __attribute__((objc_direct));
+- (bool) slot: (int) s index: (NSUInteger) i holds: (const Buffer *) src offset: (GLintptr) off
+       length: (size_t) len laid: (bool) laid __attribute__((objc_direct));
+- (void) sendBytes: (const void *) p length: (size_t) len stage: (int) s index: (NSUInteger) i
+              from: (Buffer *) src offset: (GLintptr) off laid: (bool) laid __attribute__((objc_direct));
+- (void) sendWord: (uint32_t) v stage: (int) s index: (NSUInteger) i __attribute__((objc_direct));
+- (void) sendSizes: (const uint32_t *) sizes stage: (int) s __attribute__((objc_direct));
+- (bool) tableNeedsRebind: (int) s list: (BufferMapList *) list __attribute__((objc_direct));
+- (bool) stage: (int) s needsRebind: (BufferMapList *) list __attribute__((objc_direct));
+// called for every sub-draw of a multi-draw
+- (void) bindDrawID: (uint32_t) draw_id __attribute__((objc_direct));
+// the vertex (0) and fragment (1) texture slot senders
+- (void) sendTexture: (id<MTLTexture>) t stage: (int) s index: (NSUInteger) i __attribute__((objc_direct));
+- (void) sendSampler: (id<MTLSamplerState>) smp stage: (int) s index: (NSUInteger) i __attribute__((objc_direct));
+- (void) sendTexParams: (const void *) p length: (NSUInteger) n stage: (int) s __attribute__((objc_direct));
+@end
+
+// How many of a kind a context keeps for reuse; past that a binding gets one
+// of its own that its command buffer alone keeps (imageBufferStandIn:)
+#define MGL_IMAGE_BUFFER_STAND_INS_KEPT 16
+
+// One stand-in for an empty imageBuffer unit (imageBufferStandIn:): in use
+// until the command buffer it was last bound in has completed (or is gone)
+@interface MGLImageBufferStandIn : NSObject
+{
+@public
+    id<MTLTexture> tex;
+    __weak id<MTLCommandBuffer> cb;
+}
+@end
+
+@implementation MGLImageBufferStandIn
+@end
+
+// One context's variants of one plain function, by macro set; NSNull for a
+// set whose compile failed. Released with the plain function.
+@interface MGLFnVariants : NSObject
+{
+@public
+    NSMutableDictionary *bySet;
+}
+@end
+
+@implementation MGLFnVariants
+- (instancetype) init
+{
+    if ((self = [super init]))
+        bySet = [NSMutableDictionary dictionary];
+    return self;
+}
+
+- (void) dealloc
+{
+    uint32_t n = 0;
+
+    for (id v in [bySet objectEnumerator])
+        n += v != [NSNull null];
+    __atomic_sub_fetch(&mgl_fn_variants_live, n, __ATOMIC_RELAXED);
+}
+@end
+
 @implementation MGLRenderer
 {
     NSView *_view;
@@ -317,7 +583,17 @@ typedef struct {
     id<MTLSharedEvent> _presentEvent;
     uint64_t _presentValue;
 
-    GLMContext  ctx;    // context macros need this exact name
+    GLMContext  ctx;    // context macros need this exact name; NULL once the context is gone
+    // command buffer completion handlers that may still touch ctx
+    int _handlersInFlight;
+
+    // GPU time of the command buffers this renderer committed
+    // (MGL_STAT_GPU_UNION_NS): written by completed handlers on Metal's
+    // thread under _gpuTimeLock; see addGPUTimeOf: and gpuTime
+    os_unfair_lock _gpuTimeLock;
+    uint64_t _gpuUnionNs;           // length of the union of those intervals
+    CFTimeInterval _gpuUnionEnd;    // latest end in the union so far
+    int _gpuTimesOwed;              // committed buffers whose time is not added yet
 
     id<MTLDevice> _device;
 
@@ -331,8 +607,23 @@ typedef struct {
 
     // AGX GPU Error Tracking - Prevent command queue from entering error state
     NSUInteger _consecutiveGPUErrors;
-    NSTimeInterval _lastGPUErrorTime;
-    BOOL _gpuErrorRecoveryMode;
+    // command buffers that came back failed since the last one that did not
+    uint32_t _lostCommandBuffers;
+    // Set by a completion handler when Metal reports a command buffer ignored
+    // (MTLCommandBufferErrorAccessRevoked): the queue that buffer was on. The
+    // GL thread replaces the queue before its next command buffer (workQueue),
+    // if it is still the current one; a handler of a queue already replaced
+    // changes nothing.
+    void *_ignoredQueue;
+    // Held by the present thread from making its command buffer to committing
+    // it, and by replaceCommandQueue for the swap (see there)
+    os_unfair_lock _queueLock;
+    NSUInteger _queueDepth;
+    // The event values the live command buffer is to signal, as (event,
+    // value) pairs (signal:value:). If the buffer fails they are raised from
+    // the CPU, since a signal in a lost buffer never comes; if it is dropped
+    // uncommitted they are sent again on a buffer of their own.
+    NSMutableArray<NSArray *> *_promises;
 
     // PROACTIVE TEXTURE STORAGE - Essential textures created during initialization
     NSMutableArray *_proactiveTextures;
@@ -358,14 +649,20 @@ typedef struct {
     NSMutableDictionary<NSData *, id<MTLBuffer>> *_clearSources;
     NSMutableDictionary<NSData *, id<MTLDepthStencilState>> *_depthStencilStates;
     // attachments glInvalidateFramebuffer said need not be loaded, for the
-    // next pass on that framebuffer if nothing writes textures first
+    // next pass on that framebuffer if nothing writes textures first; the
+    // window is NULL, so _invalidPending says whether there is one. See
+    // invalidateAttachments and docs/ai/design/g1-store-actions.md.
     Framebuffer *_invalidFbo;
+    bool _invalidPending;
+    // mglBindClockNow() when it was made: binds after it spare what they bound
+    GLuint64 _invalidSince;
     // a remade texture keeps its GPU contents; only at GL-call time, never
     // while a draw is being set up
     bool _keepContents;
     GLuint _invalidMask;
     // buffers a whole-buffer write retired, back for reuse once the GPU is done
-    NSMutableDictionary<NSString *, NSMutableArray<id<MTLBuffer>> *> *_bufferPool;
+    NSMutableDictionary<NSNumber *, NSMutableArray<id<MTLBuffer>> *> *_bufferPool;
+    NSUInteger _bufferPoolBytes;
     os_unfair_lock _bufferPoolLock;
 
     // render pass descriptor containts the binding information for VAO's and such
@@ -377,12 +674,35 @@ typedef struct {
 
     id<MTLRenderCommandEncoder> _currentRenderEncoder;
     Framebuffer *_encoderFramebuffer;   // which framebuffer _currentRenderEncoder writes to
-    // FRONT and BACK are one surface here, so a read has to come from
-    // whichever texture the last default-framebuffer pass drew into
+    uint32_t _passDraws;                // draws prepared on _currentRenderEncoder, for its label
+    GLuint _passFboName;                // its framebuffer's name, 0 for the window's, taken when it
+                                        // began: the framebuffer may be deleted before it ends
+    long _swapsSeen;                    // this context's swaps, for the MGL_DEBUG_PASSES markers
+    // the window colour buffer the last default-framebuffer pass or blit drew
+    // into: the size a GL_NONE pass or a depth read takes, and what a
+    // single-buffered window shows when it has no FRONT yet
     id<MTLTexture> _lastDefaultTarget;
+    bool _backOwes;                       // BACK has yet to take the frame shown at the last swap
+    bool _backInvalid;                    // glInvalidateFramebuffer named BACK; nothing has written it since
+    bool _surfaceTransparent;             // kCGLCPSurfaceOpacity 0: the layer is not opaque
+    id<MTLTexture> _windowDepth, _windowStencil;   // the window's one depth and stencil buffer
+    bool _cbUsed;                         // something was recorded on, or tied to, _currentCommandBuffer
+    id<MTLCommandBuffer> _lastCommitted;  // the last of MGL's main command buffers committed, for glFinish
+    bool _frontDrawn;                     // FRONT of a double-buffered window was written since it was last shown
+    bool _frontQueued;                    // FRONT's image went to the present queue, which hands it back
+    id<MTLSharedEvent> _shownEvent;       // signalled once a vsync swap has copied its frame to the drawable
+    uint64_t _shownValue;
+    // the default framebuffer's draw buffer the last window pass was made for
+    GLenum _passDefaultDrawBuffer;
     // Metal samplers by the GL parameters they were made from
     NSMutableDictionary<NSData *, id<MTLSamplerState>> *_samplerCache;
     bool          _blitFlipY;
+    // MGL_RENDER_SCALE: the spatial scaler for the window's current sizes, and
+    // the texture it upscales each frame shown into
+    id<MTLFXSpatialScaler> _upscaler;
+    id<MTLTexture> _upscaled;
+    NSUInteger _upscaleFailed[6];         // the sizes and formats a scaler could not be made for; all 0 when none
+    bool _upscaleFailLogged;
 
     // Metal allows one encoder at a time on a command buffer, so this and
     // _currentRenderEncoder are never both live. Keeping it open lets a run of
@@ -401,6 +721,9 @@ typedef struct {
     // the same for lines wider than a pixel, drawn as triangles; nil unless the output is lines
     id<MTLRenderPipelineState>  _gsDrawWidePipeline;
     NSString *_gsPipelineKey;
+    // geometry draws' index lists, most recently used first
+    NSMutableArray<MGLGsIndexList *> *_gsIndexLists;
+    NSUInteger _gsIndexBytes;
     // the geometry draws of one multi-draw run their kernels in one compute
     // pass and draw in one render pass, instead of a pass break each
     bool _gsBatching;
@@ -412,17 +735,22 @@ typedef struct {
 
     // what a sampler reads when GL says its texture is incomplete
     id<MTLTexture> _incompleteTexture;
+    // zero-filled buffers bound where a program's block binding holds
+    // nothing: one only uniform blocks read, one storage and counter blocks
+    // may write
+    Buffer *_standInBuffers[2];
+    // stand-ins of short storage blocks bound to the open encoder, to copy
+    // back when it ends (shortBlock, copyBackShortStorage)
+    NSMutableArray *_shortStorageBacks;
+    // this draw's or dispatch's stand-ins, filled on the GPU before it
+    // (prepareShortStorage), and the kernels that fill and put them back
+    NSMutableArray *_shortStandIns;
+    id<MTLComputePipelineState> _shortFill, _shortBack;
     // every sparse texture takes its pages from here
     id<MTLHeap> _sparseHeap;
     id<MTLSamplerState> _incompleteSampler;
     id<MTLSamplerState> _incompleteTableSampler;
     NSMapTable *_tableSamplers;
-
-    // cull distance: record the distances, then pick the primitives that live
-    id<MTLRenderPipelineState>  _cullCapturePipeline;
-    id<MTLComputePipelineState> _cullKernelPipeline;
-    void *_cullPipelineCaptureFn;
-    void *_cullPipelineKernelFn;
 
     id<MTLComputePipelineState> _tessVertexPipeline;
     id<MTLComputePipelineState> _tessVertexIndexedPipeline;
@@ -436,6 +764,9 @@ typedef struct {
     size_t        _tessIndexOffset;
     id<MTLBuffer> _tessCounting;
     uint32_t      _multiDrawIndex;
+    uint32_t      _boundDrawID;      // the draw ID bindDrawID last sent
+    bool          _coherentCopyBound; // an RGB32 buffer texture's copy was made from a live coherent map
+    uint64_t      _copiedEpochSeen;   // the share group's copied_epoch this context's textures follow
     MTLIndexType  _tessIndexType;
     bool          _tessIndexed;
     // the default framebuffer's size has been set from the layer once
@@ -451,6 +782,10 @@ typedef struct {
     NSUInteger    _readPlane;
     // a pass that only clears, with nothing drawn: skip binding draw state
     bool          _clearOnly;
+    bool          _clearIsDraw;   // the clear being opened now is drawn, decided when it was issued
+    // the open encoder has been sent every buffer and texture slot from the
+    // maps; false from its creation until that is done
+    bool          _encoderBound;
     // the depth format the open pass was made with, and whether it is only
     // there because a shader writes gl_FragDepth into a target without one
     MTLPixelFormat _encoderDepthFormat;
@@ -486,6 +821,7 @@ typedef struct {
     // the sampler states behind them, and the encoder last told what to keep
     // resident
     id<MTLBuffer> _bindlessTex, _bindlessSmp;
+    bool _bindlessTexBound;     // _bindlessTex was set on an encoder since its last copy
     NSMutableDictionary<NSData *, NSNumber *> *_bindlessSamplerSlots;
     NSMutableArray<id<MTLSamplerState>> *_bindlessSamplers;
     bool _makingBindlessSampler;
@@ -510,9 +846,21 @@ typedef struct {
     int           _renderWaited;
     int           _computeWaited;
 
+    // Image atomics are missed by what comes after them unless an event orders
+    // it (orderAfterAtomics): a blit out of the texture, and after a draw's
+    // atomics even a shader read. A buffer that recorded atomics signals
+    // _atomicEvent; what must follow them waits for the last value signalled.
+    id<MTLSharedEvent> _atomicEvent;
+    uint64_t      _atomicValue;          // the last value encoded as a signal
+    bool          _atomicsUnsignalled;   // atomics recorded on the live buffer since its last signal
+    uint64_t      _atomicsEpoch;         // gpu_epoch at the last draw or dispatch doing image atomics
+    uint64_t      _atomicsOrderedEpoch;  // gpu_epoch at the last orderAfterAtomics
+
     GLuint _blitOperationComplete;
 
     id<MTLSharedEvent> _currentEvent;
+    uint64_t _pendingSignalValue;   // highest fence value to signal when the current command buffer is committed
+    uint64_t _sealCount;            // how many current command buffers have been sealed (committed)
     GLsizei _currentSyncName;
 
     // scissored glClear is done with a draw, since a load action ignores scissor
@@ -543,7 +891,12 @@ typedef struct {
 
     id<MTLSamplerState>        _defaultSampler;
     id<MTLSamplerState>        _linearBlitSampler;
-    id<MTLTexture>             _dummyTextures[8];
+    // stand-in textures by type, data kind and sampled/image
+    id<MTLTexture>             _dummyTextures[8][4][2];
+    // imageBuffer stand-ins by kind (float, int, unsigned), oldest binding
+    // first, reused once the command buffer that bound each is done
+    // (imageBufferStandIn:)
+    NSMutableArray<MGLImageBufferStandIn *> *_imageBufferStandIns[3];
 
     // the shader blit, for copies Metal's own cannot make
     id<MTLLibrary>             _blitLibrary;
@@ -553,7 +906,24 @@ typedef struct {
     // while a texture's levels go up together, the command buffer they share
     bool                       _batchingUploads;
     id<MTLCommandBuffer>       _uploadBatch;
-    NSMapTable                *_clipVariants;
+    // names this renderer's variants on a plain function (functionFor:macros:):
+    // the key of the associated object, unique in the process
+    uintptr_t                  _fnVariantKey;
+    // the selection of each selected macro (kFnSelectors, by index), the
+    // stages that take it, a bit per GL stage: for the draw being processed,
+    // for the pipeline the draw block last built or reused, for a dispatch
+    uint32_t                   _fnDraw[MGL_FN_SELECTORS], _fnPipeline[MGL_FN_SELECTORS];
+    uint32_t                   _fnCompute[MGL_FN_SELECTORS];
+    // a bit per selector: a dispatch, or a draw, took the dirty bits that
+    // would have had the other's selection worked out again
+    uint32_t                   _fnDrawStale, _fnComputeStale;
+    // functionFor:macros: could not make a variant asked of it since this was
+    // last cleared: what is being built would take the wrong form
+    bool                       _fnFailed;
+    // the draw or dispatch being processed is left out for a variant that
+    // could not be made, which was told once where it failed: the draw call's
+    // own failure line is not printed for it (stateFailedIn:line:)
+    bool                       _leftOut;
 
     // what the last draw used, on which encoder
     id<MTLRenderCommandEncoder> _seenEncoder;
@@ -563,9 +933,76 @@ typedef struct {
 
     // what _pipelineState was built from
     id<MTLRenderPipelineState> _builtPipeline;
+    // the pipeline set on _currentRenderEncoder by processGLState, nil when
+    // anything else may have set one since
+    id<MTLRenderPipelineState> _encoderPipeline;
     Program                   *_builtProgram;
     id                         _builtVS, _builtFS;
     MGLVertexLayout            _builtLayout;
+
+    // The shadows live in one block of their own (_shadowStore), so the
+    // renderer's other state keeps its layout.
+    // what each vertex/fragment buffer slot holds on _currentRenderEncoder
+    MGLSlotShadow            (*_slotShadow)[MGL_SHADOW_SLOTS];
+    uint32_t                 (*_sizesShadow)[31];
+    // what each stage's plain-uniform table on _currentRenderEncoder points at
+    MGLTableShadow           (*_tableShadow)[MGL_TABLE_SHADOW_MAX];
+    void                      *_shadowStore;
+    // what each texture and sampler slot holds on _currentRenderEncoder
+    MGLTexShadow              *_texShadow;
+    // every sampler _texShadow recorded on _currentRenderEncoder, kept alive
+    // until the next encoder forgets the shadow: a sampler is not an
+    // MTLResource, so nothing documented has the command buffer retain it,
+    // and a released one's address could come back as another sampler
+    // (a set: a pass that swaps samplers on every draw sends the same few
+    // again and again)
+    NSMutableSet<id<MTLSamplerState>> *_encoderSamplers;
+    // the render state updateCurrentRenderEncoder last sent on it
+    MGLRenderStateShadow      *_rs;
+    // the last pipeline lookup's inputs, and the functions it named (held so
+    // their addresses can't be reused while recorded)
+    MGLPipelineMemo           *_pipeMemo;
+    // counts updateBlendStateCache calls
+    uint64_t                   _blendSerial;
+    id                         _lastFns[5];
+    // the program and link the texture shadow was last checked against
+    Program                   *_texShadowProgram;
+    GLuint                     _texShadowLink;
+    // a stage whose slots something else wrote since its binder last ran
+    uint8_t                    _bufferBindPending;
+    // bufferShadowable(ctx->state.program), as of the binder or draw running
+    bool                       _shadowOn;
+    // something recorded a slot since the last whole-shadow forget
+    bool                       _shadowWritten;
+    // per stage: the bind serial as of the last time no inline slot was found
+    // older than its buffer; while mglBindSerialNow() still equals it, no slot
+    // can be, and a draw skips the scan
+    uint64_t                   _serialSeen[2];
+
+    // plain uniform copies for the current command buffer, bump allocated
+    id<MTLBuffer>              _arenaChunk;
+    NSUInteger                 _arenaUsed;
+    id<MTLCommandBuffer>       _arenaCommandBuffer;   // strong: identity must not be reused
+
+    GLuint                     _tableShadowEntries[2];
+
+    // one per texture bind pass: a texture made real in this pass, and
+    // untouched since, is not made real again by the next slot that samples it
+    uint32_t                   _texBindPass;
+
+    // the vertex map's uniform part is current for this program (and link)
+    Program                   *_vertexMapProgram;
+    // the link the stage buffer maps were last built from (link serials are
+    // unique across programs); another context's relink moves it
+    GLuint                     _mapsLink;
+    // and the program's maps_serial then: a link or a block-binding change,
+    // in any context, moves it
+    GLuint                     _mapsSerial;
+    GLuint                     _vertexMapLink;
+    GLuint                     _vertexMapUniforms;
+    // set by mapGLBuffersToMTLBufferMap for the vertex stage: where its
+    // attribute part starts
+    GLuint                     _vertexMapAttribStart;
     NSMutableDictionary        *_blitPipelines;
 
     // one slice of a 3D texture bound as a 2D image, copied out for each
@@ -793,7 +1230,7 @@ static bool glTypeSigned(GLenum type)
     return type == GL_BYTE || type == GL_SHORT || type == GL_INT;
 }
 
-static bool attribNeedsConversion(GLMContext ctx, int a)
+bool mglAttribNeedsConversion(GLMContext ctx, int a)
 {
     if (VAO_ATTRIB_STATE(a).type == GL_DOUBLE)
         return !VAO_ATTRIB_STATE(a).is_long;
@@ -1029,6 +1466,438 @@ static inline int mglDebugCompute(void)
     return on;
 }
 
+// Encoder labels and the per-pass log, for Instruments, GPU captures and the
+// Metal HUD's toplabeledencoders (docs/ai/design/g1-pass-labels.md).
+//   MGL_LABEL_ENCODERS=1  label every encoder; off by default, because it
+//                         cost about 2 us a pass (game_frame +5%)
+//   MGL_DEBUG_PASSES=1    one line per GL render pass to stderr as it ends,
+//                         and "MGL frame N presented ctx P" after each swap; any
+//                         other value is a file to append the lines to
+static inline int mglLabelEncoders(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+    {
+        const char *v = getenv("MGL_LABEL_ENCODERS");
+
+        on = v && v[0] && strcmp(v, "0");
+    }
+    return on;
+}
+
+// Unbounded: about 240 lines a frame for a game like Project Zomboid, and a
+// flush per line; meant for a short run. MGL's own passes (resolves, the
+// present copy, uploads) are not logged.
+static FILE *mglPassLog(void)
+{
+    static dispatch_once_t once;
+    static FILE *log;
+
+    dispatch_once(&once, ^{
+        const char *v = getenv("MGL_DEBUG_PASSES");
+
+        if (v && v[0] && strcmp(v, "0"))
+        {
+            log = strcmp(v, "1") ? fopen(v, "a") : stderr;
+            if (log == NULL)
+                fprintf(stderr, "MGL: MGL_DEBUG_PASSES: cannot open %s\n", v);
+        }
+    });
+    return log;
+}
+
+// MGL_DEBUG_PASSES: a line after each swap, numbered per context and naming
+// it, so one frame's passes are the lines between two of these (with several
+// contexts, each one's passes are interleaved with the others')
+static void mglPassLogFrame(const void *glm_ctx, long frame)
+{
+    FILE *log = mglPassLog();
+
+    if (log)
+    {
+        fprintf(log, "MGL frame %ld presented ctx %p\n", frame, glm_ctx);
+        if (log != stderr)
+            fflush(log);
+    }
+}
+
+static char mglLoadLetter(MTLLoadAction a)
+{
+    switch (a)
+    {
+        case MTLLoadActionLoad: return 'L';
+        case MTLLoadActionClear: return 'C';
+        default: return 'D';
+    }
+}
+
+static char mglStoreLetter(MTLStoreAction a)
+{
+    switch (a)
+    {
+        case MTLStoreActionStore: return 'S';
+        case MTLStoreActionMultisampleResolve: return 'R';
+        case MTLStoreActionStoreAndMultisampleResolve: return 'B';
+        case MTLStoreActionUnknown: return 'U';
+        case MTLStoreActionCustomSampleDepthStore: return 'S';
+        default: return 'D';
+    }
+}
+
+static const char *mglFormatName(MTLPixelFormat f)
+{
+    switch (f)
+    {
+        case MTLPixelFormatR8Unorm: return "R8";
+        case MTLPixelFormatRG8Unorm: return "RG8";
+        case MTLPixelFormatRGBA8Unorm: return "RGBA8";
+        case MTLPixelFormatRGBA8Unorm_sRGB: return "SRGBA8";
+        case MTLPixelFormatBGRA8Unorm: return "BGRA8";
+        case MTLPixelFormatBGRA8Unorm_sRGB: return "SBGRA8";
+        case MTLPixelFormatRGB10A2Unorm: return "RGB10A2";
+        case MTLPixelFormatRG11B10Float: return "R11G11B10F";
+        case MTLPixelFormatR16Float: return "R16F";
+        case MTLPixelFormatRG16Float: return "RG16F";
+        case MTLPixelFormatRGBA16Float: return "RGBA16F";
+        case MTLPixelFormatR16Unorm: return "R16";
+        case MTLPixelFormatRG16Unorm: return "RG16";
+        case MTLPixelFormatRGBA16Unorm: return "RGBA16";
+        case MTLPixelFormatR32Float: return "R32F";
+        case MTLPixelFormatRG32Float: return "RG32F";
+        case MTLPixelFormatRGBA32Float: return "RGBA32F";
+        case MTLPixelFormatR32Uint: return "R32UI";
+        case MTLPixelFormatRGBA8Uint: return "RGBA8UI";
+        case MTLPixelFormatDepth16Unorm: return "D16";
+        case MTLPixelFormatDepth32Float: return "D32F";
+        case MTLPixelFormatDepth32Float_Stencil8: return "D32FS8";
+        case MTLPixelFormatStencil8: return "S8";
+        default: return NULL;
+    }
+}
+
+static inline void mglLabel(id<MTLCommandEncoder> enc, NSString *label)
+{
+    if (enc && mglLabelEncoders())
+        enc.label = label;
+}
+
+// What a blit or compute encoder of MGL's own is for: the name of the method
+// that asked for it, found once per call site through the symbol table
+// (MGLRenderer's methods are local symbols, which dladdr reports) and kept.
+// Callers are the few dozen sites that make such encoders, all on the GL
+// thread of one context or another, so the table is small and locked.
+static NSString *mglEncoderLabel(const void *caller, const char *kind)
+{
+    enum { N = 128 };
+    static const void *where[N];
+    static NSString *names[N];
+    static int count;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    NSString *name = nil;
+    Dl_info info;
+
+    os_unfair_lock_lock(&lock);
+    for (int i = 0; i < count; i++)
+        if (where[i] == caller)
+        {
+            name = names[i];
+            break;
+        }
+    os_unfair_lock_unlock(&lock);
+    if (name)
+        return name;
+
+    if (dladdr(caller, &info) && info.dli_sname)
+        name = [NSString stringWithFormat: @"MGL %s %s", kind, info.dli_sname];
+    else
+        name = [NSString stringWithFormat: @"MGL %s %p", kind, caller];
+
+    os_unfair_lock_lock(&lock);
+    if (count < N)
+    {
+        where[count] = caller;
+        names[count] = name;
+        count++;
+    }
+    os_unfair_lock_unlock(&lock);
+    return name;
+}
+
+// MGL_GPU_TIME_REPORT=<file>: one line appended to <file> when the process
+// exits (atexit, so a normal exit or a return from main; not _exit or a fatal
+// signal), with 64-bit totals for the whole process, for harnesses that run a
+// program unchanged and cannot read the 32-bit MGL_STAT_GPU_UNION_NS without
+// draining the GPU before it wraps.
+//
+// Everything is over one window: from the first counted present (the first
+// present, or the reset below) to the last present, all contexts together.
+//   presents         presents after the one that opened the window
+//   contexts         contexts that presented in it
+//   window_ns        the window's length
+//   gpu_union_ns     the union of the command buffers' GPU intervals, cut to
+//                    the window, so it can never exceed window_ns
+//   gpu_after_window_ns  GPU time after the last present (work drawn after
+//                    it, or still running when it came), left out of the union
+//   command_buffers  buffers whose GPU interval ends after the window opened
+// With one context the line also has frames (= presents), wall_ns (= the
+// window), gpu_ms_per_frame and fps; with several, per-frame figures would mix
+// the contexts' frames, so they are left out.
+// MGL_GPU_TIME_REPORT_AFTER=<seconds> opens the window again at the first
+// present at least that long after the first one, to leave out start-up
+// (shader compiles, loading). Off unless set; nothing is added per draw.
+//
+// The union: intervals arrive in completion order, mostly but not always in
+// start order (several contexts, the present copy), and the last present is
+// not known until the end, so recent intervals are kept as a sorted set of
+// disjoint spans. A span that ended before the latest present, more than
+// half a second before the latest end seen, is folded into settled_ns. When
+// the set is full (1,024 spans since the latest present: a loading phase, or
+// a lot of work after the last present) the oldest is folded early: its part
+// before the latest present into settled_ns, the rest into pending_ns. A
+// folded buffer has completed, so any later present comes after all of it
+// and moves pending_ns into the window; with none, it is after the window.
+// (Only a present whose clock was read before such a buffer ended but which
+// took the lock after the fold splits pending_ns by an estimate.)
+enum { MGL_GPU_REPORT_SPANS = 1024, MGL_GPU_REPORT_CONTEXTS = 16 };
+static struct
+{
+    int on;                     // -1 not read yet, 0 off, 1 on
+    char path[1024];
+    double after;               // MGL_GPU_TIME_REPORT_AFTER, seconds; 0 for none
+    os_unfair_lock lock;
+    int owed;                   // committed buffers whose time is not added yet
+    int reset;                  // the AFTER reset has happened
+    uint64_t presents, buffers;
+    uint64_t first_ns, last_ns; // CLOCK_UPTIME_RAW of the window's first and last presents
+    // GPUStartTime and GPUEndTime are host time in seconds: CLOCK_UPTIME_RAW's clock
+    CFTimeInterval from, upto;  // the window, in that clock
+    CFTimeInterval latest_end;
+    uint64_t settled_ns;        // union of the spans folded so far, all inside the window
+    CFTimeInterval settled_end; // nothing before this is added again
+    uint64_t pending_ns;        // folded early, after the latest present
+    CFTimeInterval pending_end; // the latest end in pending_ns
+    int nspans;
+    CFTimeInterval span_s[MGL_GPU_REPORT_SPANS], span_e[MGL_GPU_REPORT_SPANS];
+    int ncontexts;
+    const void *contexts[MGL_GPU_REPORT_CONTEXTS];
+} gGPUReport = { .on = -1, .lock = OS_UNFAIR_LOCK_INIT };
+
+// the first span, folded: its part before the latest present into the
+// settled union, the part after into pending_ns
+static void mglGPUReportFoldFirst(void)
+{
+    CFTimeInterval s = gGPUReport.span_s[0], e = gGPUReport.span_e[0], u = gGPUReport.upto;
+
+    if (s < u)
+        gGPUReport.settled_ns += (uint64_t) llround(((e < u ? e : u) - s) * 1e9);
+    if (e > u)
+    {
+        gGPUReport.pending_ns += (uint64_t) llround((e - (s > u ? s : u)) * 1e9);
+        if (e > gGPUReport.pending_end)
+            gGPUReport.pending_end = e;
+    }
+    if (e > gGPUReport.settled_end)
+        gGPUReport.settled_end = e;
+    gGPUReport.nspans--;
+    memmove(gGPUReport.span_s, gGPUReport.span_s + 1, gGPUReport.nspans * sizeof gGPUReport.span_s[0]);
+    memmove(gGPUReport.span_e, gGPUReport.span_e + 1, gGPUReport.nspans * sizeof gGPUReport.span_e[0]);
+}
+
+static void mglGPUReportWrite(void)
+{
+    uint64_t give_up = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 2000000000ull;
+    uint64_t presents, buffers, uni, after = 0, window;
+    int contexts;
+    FILE *f;
+
+    // the buffers committed last may not have run their handlers yet
+    while (__atomic_load_n(&gGPUReport.owed, __ATOMIC_ACQUIRE) > 0 &&
+           clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < give_up)
+        usleep(100);
+
+    os_unfair_lock_lock(&gGPUReport.lock);
+    presents = gGPUReport.presents;
+    buffers = gGPUReport.buffers;
+    contexts = gGPUReport.ncontexts;
+    window = gGPUReport.last_ns - gGPUReport.first_ns;
+    uni = gGPUReport.settled_ns;
+    after = gGPUReport.pending_ns;
+    for (int i = 0; i < gGPUReport.nspans; i++)
+    {
+        CFTimeInterval s = gGPUReport.span_s[i], e = gGPUReport.span_e[i], cut = gGPUReport.upto;
+
+        if (s < cut)
+            uni += (uint64_t) llround(((e < cut ? e : cut) - s) * 1e9);
+        if (e > cut)
+            after += (uint64_t) llround((e - (s > cut ? s : cut)) * 1e9);
+    }
+    os_unfair_lock_unlock(&gGPUReport.lock);
+    // the union is inside the window by construction, up to the rounding of
+    // its parts to whole ns; anything more is a fault, and written as it is
+    if (uni > window && uni - window <= 1000)
+        uni = window;
+
+    f = fopen(gGPUReport.path, "a");
+    if (f == NULL)
+    {
+        fprintf(stderr, "MGL: MGL_GPU_TIME_REPORT: cannot open %s\n", gGPUReport.path);
+        return;
+    }
+    fprintf(f, "moogl-gpu-time program=%s pid=%d presents=%llu contexts=%d window_ns=%llu gpu_union_ns=%llu "
+               "gpu_after_window_ns=%llu command_buffers=%llu after_s=%g owed=%d",
+            getprogname(), (int) getpid(), (unsigned long long) presents, contexts,
+            (unsigned long long) window, (unsigned long long) uni, (unsigned long long) after,
+            (unsigned long long) buffers, gGPUReport.after, __atomic_load_n(&gGPUReport.owed, __ATOMIC_ACQUIRE));
+    if (contexts == 1)
+        fprintf(f, " frames=%llu wall_ns=%llu gpu_ms_per_frame=%.4f fps=%.2f gpu_busy=%.3f",
+                (unsigned long long) presents, (unsigned long long) window,
+                presents ? uni * 1e-6 / presents : 0.0, window ? presents * 1e9 / window : 0.0,
+                window ? (double) uni / window : 0.0);
+    fprintf(f, "\n");
+    fclose(f);
+}
+
+static inline bool mglGPUReportOn(void)
+{
+    if (__builtin_expect(gGPUReport.on < 0, 0))
+    {
+        const char *v = getenv("MGL_GPU_TIME_REPORT");
+        const char *a = getenv("MGL_GPU_TIME_REPORT_AFTER");
+
+        os_unfair_lock_lock(&gGPUReport.lock);
+        if (gGPUReport.on < 0)
+        {
+            if (v && *v)
+            {
+                snprintf(gGPUReport.path, sizeof gGPUReport.path, "%s", v);
+                gGPUReport.after = a && *a ? atof(a) : 0.0;
+                atexit(mglGPUReportWrite);
+            }
+            __atomic_store_n(&gGPUReport.on, v && *v ? 1 : 0, __ATOMIC_RELEASE);
+        }
+        os_unfair_lock_unlock(&gGPUReport.lock);
+    }
+    return gGPUReport.on > 0;
+}
+
+// a buffer is about to be committed (n 1), or one counted will never complete (n -1)
+static inline void mglGPUReportOwe(int n)
+{
+    if (mglGPUReportOn())
+        __atomic_add_fetch(&gGPUReport.owed, n, __ATOMIC_RELEASE);
+}
+
+// from a completed handler, with the buffer's GPU interval (zeros if none)
+static void mglGPUReportAdd(CFTimeInterval start, CFTimeInterval end, bool owed)
+{
+    if (!mglGPUReportOn())
+        return;
+    if (start > 0 && end > start)
+    {
+        os_unfair_lock_lock(&gGPUReport.lock);
+        if (gGPUReport.first_ns && end > gGPUReport.from)
+        {
+            CFTimeInterval s = start;
+            int i, j, n = gGPUReport.nspans;
+
+            gGPUReport.buffers++;
+            if (end > gGPUReport.latest_end)
+                gGPUReport.latest_end = end;
+            if (s < gGPUReport.from)
+                s = gGPUReport.from;
+            if (s < gGPUReport.settled_end)
+                s = gGPUReport.settled_end;
+            if (end > s)
+            {
+                // the spans overlapping or touching [s, end] are i..j-1; mostly
+                // the new one comes last, so search from the end
+                for (i = n; i > 0 && gGPUReport.span_e[i - 1] >= s; i--)
+                    ;
+                for (j = i; j < n && gGPUReport.span_s[j] <= end; j++)
+                    ;
+                if (j > i)
+                {
+                    if (gGPUReport.span_s[i] < s)
+                        s = gGPUReport.span_s[i];
+                    if (gGPUReport.span_e[j - 1] > end)
+                        end = gGPUReport.span_e[j - 1];
+                }
+                else if (n == MGL_GPU_REPORT_SPANS)
+                {
+                    // full: settle the oldest (cut to the window as it is now)
+                    mglGPUReportFoldFirst();
+                    i--, n--;
+                    if (i < 0)
+                        i = 0;
+                    j = i;
+                }
+                memmove(gGPUReport.span_s + i + 1, gGPUReport.span_s + j, (n - j) * sizeof gGPUReport.span_s[0]);
+                memmove(gGPUReport.span_e + i + 1, gGPUReport.span_e + j, (n - j) * sizeof gGPUReport.span_e[0]);
+                gGPUReport.span_s[i] = s;
+                gGPUReport.span_e[i] = end;
+                gGPUReport.nspans = n - (j - i) + 1;
+            }
+            // spans wholly before the latest present and well behind the
+            // newest work will not be joined by anything else
+            while (gGPUReport.nspans > 0 && gGPUReport.span_e[0] <= gGPUReport.upto &&
+                   gGPUReport.span_e[0] < gGPUReport.latest_end - 0.5)
+                mglGPUReportFoldFirst();
+        }
+        os_unfair_lock_unlock(&gGPUReport.lock);
+    }
+    if (owed)
+        __atomic_sub_fetch(&gGPUReport.owed, 1, __ATOMIC_RELEASE);
+}
+
+// after each swap of any context
+static void mglGPUReportPresent(const void *ctx)
+{
+    uint64_t now;
+    int seen = 0;
+
+    if (!mglGPUReportOn())
+        return;
+    now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&gGPUReport.lock);
+    if (gGPUReport.first_ns == 0 ||
+        (gGPUReport.after > 0 && !gGPUReport.reset && now - gGPUReport.first_ns >= gGPUReport.after * 1e9))
+    {
+        if (gGPUReport.first_ns)
+            gGPUReport.reset = 1;
+        gGPUReport.from = gGPUReport.upto = gGPUReport.settled_end = gGPUReport.latest_end = now * 1e-9;
+        gGPUReport.first_ns = gGPUReport.last_ns = now;
+        gGPUReport.presents = gGPUReport.buffers = gGPUReport.settled_ns = gGPUReport.pending_ns = 0;
+        gGPUReport.pending_end = 0;
+        gGPUReport.nspans = 0;
+        gGPUReport.ncontexts = 0;
+    }
+    else
+    {
+        CFTimeInterval was = gGPUReport.upto;
+
+        gGPUReport.presents++;
+        gGPUReport.last_ns = now;
+        gGPUReport.upto = now * 1e-9;
+        if (gGPUReport.pending_ns)
+        {
+            // all of it, unless this present's clock was read before the
+            // last of it ended: then at most the time since the last present
+            uint64_t part = gGPUReport.pending_ns;
+
+            if (gGPUReport.upto < gGPUReport.pending_end && part > (uint64_t) llround((gGPUReport.upto - was) * 1e9))
+                part = (uint64_t) llround((gGPUReport.upto - was) * 1e9);
+            gGPUReport.settled_ns += part;
+            gGPUReport.pending_ns -= part;
+        }
+    }
+    for (int i = 0; i < gGPUReport.ncontexts; i++)
+        seen |= gGPUReport.contexts[i] == ctx;
+    if (!seen && gGPUReport.ncontexts < MGL_GPU_REPORT_CONTEXTS)
+        gGPUReport.contexts[gGPUReport.ncontexts++] = ctx;
+    os_unfair_lock_unlock(&gGPUReport.lock);
+}
+
 // assert() aborts the process. A driver that aborts cannot be run against a
 // conformance suite, and an application that passes a bad enum has earned an
 // error, not a crash. These raise the GL error and return instead.
@@ -1072,7 +1941,10 @@ static inline int mglDebugCompute(void)
                                                     assert(err == 0);
                                                 }];
 
+        if (buffer)
+            ctx->stats.buffers_made++;
         ptr->data.mtl_data = (void *)CFBridgingRetain(buffer);
+        ptr->data.mtl_length = buffer ? buffer.length : 0;
     }
     else
     {
@@ -1089,6 +1961,7 @@ static inline int mglDebugCompute(void)
                                           length:ptr->data.buffer_size
                                          options:options];
             MTL_CHECK_RETURN(buffer, GL_OUT_OF_MEMORY);
+            ctx->stats.buffers_made++;
 
             kern_return_t err;
             err = vm_deallocate((vm_map_t) mach_task_self(),
@@ -1109,12 +1982,429 @@ static inline int mglDebugCompute(void)
                 ctx->error_func(ctx, __FUNCTION__, GL_OUT_OF_MEMORY);
                 return;
             }
+            ctx->stats.buffers_made++;
 
             ptr->data.buffer_data = (vm_address_t)NULL;
         }
 
         ptr->data.mtl_data = (void *)CFBridgingRetain(buffer);
+        ptr->data.mtl_length = buffer.length;
     }
+}
+
+// GL 4.6 §7.6.3, §7.7, §7.8: a block whose binding point holds no buffer
+// gives undefined values (§6.4), not an error, and the draw still runs. It
+// reads this instead: zeros, at least need bytes of them. Storage and counter
+// blocks get their own, since a shader may write it.
+- (Buffer *) standInBuffer: (bool) writable length: (size_t) need
+{
+    Buffer **slot = &_standInBuffers[writable ? 1 : 0];
+
+    if (*slot == NULL)
+    {
+        *slot = calloc(1, sizeof(Buffer));
+        if (*slot == NULL)
+            return NULL;
+    }
+
+    Buffer *b = *slot;
+
+    if (b->data.mtl_data == NULL || (size_t)b->size < need)
+    {
+        NSUInteger len = round_page(MAX(need, (size_t)64 * 1024));
+        id<MTLBuffer> m = [_device newBufferWithLength: len options: MTLResourceStorageModeShared];
+
+        if (m == nil)
+            return NULL;
+        memset(m.contents, 0, len);
+        ctx->stats.buffers_made++;
+
+        // a pass that already holds the old one keeps it alive itself
+        if (b->data.mtl_data)
+            CFBridgingRelease(b->data.mtl_data);
+        b->data.mtl_data = (void *)CFBridgingRetain(m);
+        b->data.mtl_length = m ? m.length : 0;
+        b->size = (GLsizeiptr)len;
+        b->data.dirty_bits = 0;
+        b->data.bind_serial = mglNextBindSerial();
+    }
+
+    return b;
+}
+
+// glDeleteBuffers unbinds a buffer from every binding point (§5.1.2) and
+// clears it out of the stage maps, which are not remapped until a binding or
+// the program changes. Until then its slots read the stand-in. Run at the top
+// of a binder, which only runs when something changed.
+- (void) standInForDeleted: (BufferMapList *) list
+{
+    for (GLuint i = 0; i < list->count; i++)
+    {
+        BufferMap *map = &list->buffers[i];
+
+        if (map->buf || map->in_table)
+            continue;
+
+        map->buf = [self standInBuffer: map->gl_buffer_type == _SHADER_STORAGE_BUFFER ||
+                                        map->gl_buffer_type == _ATOMIC_COUNTER_BUFFER
+                                length: map->need];
+        map->stand_in = 1;
+        map->offset = 0;
+        map->size = 0;
+    }
+}
+
+- (void) releaseStandInBuffers
+{
+    for (int i = 0; i < 2; i++)
+    {
+        if (_standInBuffers[i] && _standInBuffers[i]->data.mtl_data)
+            CFBridgingRelease(_standInBuffers[i]->data.mtl_data);
+        free(_standInBuffers[i]);
+        _standInBuffers[i] = NULL;
+    }
+}
+
+// A uniform or storage block bound to fewer bytes than its data size would be
+// read past the end of its storage, which Metal does not guard and its
+// validation refuses. GL leaves the missing values undefined and discards
+// writes past the end (§6.4, §7.6.3), so the block gets what the buffer holds
+// from the bound offset, then zeros: map->need bytes in pad when they fit in
+// 4096, else in the command buffer's arena (*arena, *at). A storage block
+// reads a stand-in prepareShortStorage filled on the GPU just before this
+// draw or dispatch, and what the shader changes in the bytes the buffer has
+// goes back when its encoder ends (copyBackShortStorage), which is before
+// anything after it runs. A uniform block whose bytes GPU work before it may
+// still be writing reads a stand-in filled the same way. Returns NULL when
+// the block fits, or is neither kind of block.
+- (const void *) shortBlock: (const BufferMap *) map buffer: (Buffer *) ptr pad: (GLubyte *) pad
+                      arena: (id<MTLBuffer> __strong *) arena at: (NSUInteger *) at
+{
+    if (map->need == 0 || map->stand_in ||
+        (map->gl_buffer_type != _UNIFORM_BUFFER && map->gl_buffer_type != _SHADER_STORAGE_BUFFER))
+        return NULL;
+
+    size_t have = ptr->data.mtl_data ? ptr->data.mtl_length : (size_t)MAX(ptr->size, 0);
+    size_t off = (size_t)MAX(map->offset, 0);
+    size_t avail = off < have ? have - off : 0;
+
+    if (avail >= map->need)
+        return NULL;
+
+    bool storage = map->gl_buffer_type == _SHADER_STORAGE_BUFFER;
+
+    if (_shortStandIns)
+    {
+        NSMutableDictionary *e = [self shortStandInFor: ptr offset: off need: map->need];
+
+        if (e)
+        {
+            *arena = e[@"chunk"];
+            *at = [e[@"at"] unsignedIntegerValue];
+            if (storage && !map->read_only && e[@"snap"] && ![_shortStorageBacks containsObject: e])
+            {
+                if (_shortStorageBacks == nil)
+                    _shortStorageBacks = [NSMutableArray array];
+                [_shortStorageBacks addObject: e];
+            }
+            return (const GLubyte *)(*arena).contents + *at;
+        }
+    }
+
+    // a uniform block no GPU work before it writes, or a storage block
+    // prepareShortStorage did not see: filled from what the CPU has now
+    id<MTLBuffer> mtl = (__bridge id<MTLBuffer>)ptr->data.mtl_data;
+    // the bytes that are the buffer's to GL
+    size_t gl_size = (size_t)MAX(ptr->size, 0);
+
+    if (storage && avail > (off < gl_size ? gl_size - off : 0))
+        avail = off < gl_size ? gl_size - off : 0;
+
+    // what the shader writes is copied back into the buffer's Metal object,
+    // which a small buffer only gets when something needs one
+    if (storage && !map->read_only && avail && mtl == nil && [self processBuffer: ptr])
+        mtl = (__bridge id<MTLBuffer>)ptr->data.mtl_data;
+
+    const GLubyte *src = ptr->data.buffer_data ? (const GLubyte *)ptr->data.buffer_data
+                       : (mtl && mtl.storageMode != MTLStorageModePrivate ? (const GLubyte *)mtl.contents : NULL);
+    GLubyte *out = pad;
+
+    *arena = nil;
+    if (map->need > 4096 || storage)
+    {
+        id<MTLBuffer> chunk = nil;
+
+        out = [self arenaTake: map->need buffer: &chunk offset: at];
+        if (out == NULL)
+            return NULL;
+        *arena = chunk;
+    }
+
+    memset(out, 0, map->need);
+    if (src && avail)
+        memcpy(out, src + off, avail);
+
+    if (storage && !map->read_only && avail && mtl)
+    {
+        id<MTLBuffer> snap = nil;
+        NSUInteger snap_at = 0;
+        GLubyte *start = [self arenaTake: avail buffer: &snap offset: &snap_at];
+
+        if (start)
+        {
+            memcpy(start, out, avail);
+            if (_shortStorageBacks == nil)
+                _shortStorageBacks = [NSMutableArray array];
+            [_shortStorageBacks addObject: [@{ @"chunk": *arena, @"at": @(*at), @"snap": snap, @"snap_at": @(snap_at),
+                                               @"dst": mtl, @"off": @(off), @"avail": @(avail) } mutableCopy]];
+        }
+    }
+
+    return out;
+}
+
+static const char *mgl_short_storage_msl =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void mglShortFill(device const uchar *src [[buffer(0)]], device uchar *stand_in [[buffer(1)]],\n"
+    "                         device uchar *snap [[buffer(2)]], constant uint &n [[buffer(3)]],\n"
+    "                         uint i [[thread_position_in_grid]]) {\n"
+    "    if (i < n) { uchar v = src[i]; stand_in[i] = v; snap[i] = v; }\n"
+    "}\n"
+    "kernel void mglShortBack(device const uchar *stand_in [[buffer(0)]], device const uchar *snap [[buffer(1)]],\n"
+    "                         device uchar *dst [[buffer(2)]], constant uint &n [[buffer(3)]],\n"
+    "                         uint i [[thread_position_in_grid]]) {\n"
+    "    if (i < n && stand_in[i] != snap[i]) dst[i] = stand_in[i];\n"
+    "}\n";
+
+- (bool) shortStoragePipelines
+{
+    if (_shortFill && _shortBack)
+        return true;
+
+    NSError *err = nil;
+    id<MTLLibrary> lib = [_device newLibraryWithSource: @(mgl_short_storage_msl) options: nil error: &err];
+    id<MTLFunction> fill = [lib newFunctionWithName: @"mglShortFill"], back = [lib newFunctionWithName: @"mglShortBack"];
+
+    if (fill && back)
+    {
+        _shortFill = [_device newComputePipelineStateWithFunction: fill error: &err];
+        _shortBack = [_device newComputePipelineStateWithFunction: back error: &err];
+    }
+    if (_shortFill == nil || _shortBack == nil)
+    {
+        MGL_NSERR(@"MGL ERROR: the short storage block kernels did not build: %@", err);
+        _shortFill = _shortBack = nil;
+        return false;
+    }
+
+    return true;
+}
+
+static void runBytes(id<MTLComputeCommandEncoder> enc, NSUInteger n)
+{
+    NSUInteger w = 64;
+
+    [enc dispatchThreadgroups: MTLSizeMake((n + w - 1) / w, 1, 1) threadsPerThreadgroup: MTLSizeMake(w, 1, 1)];
+}
+
+// this draw's or dispatch's stand-in for need bytes of buf from off
+- (NSMutableDictionary *) shortStandInFor: (Buffer *) buf offset: (size_t) off need: (size_t) need
+{
+    for (NSMutableDictionary *e in _shortStandIns)
+        if ([e[@"buf"] pointerValue] == buf && [e[@"off"] unsignedLongValue] == off &&
+            [e[@"need"] unsignedLongValue] >= need)
+            return e;
+
+    return nil;
+}
+
+// A storage block bound to fewer bytes than it declares reads and writes a
+// stand-in, and the bytes the buffer has are the buffer's, in command order
+// (GL 4.6 7.13.2; 6.4 leaves only those past the end undefined). So before
+// the next draw or dispatch the open encoder ends, which puts back what the
+// last one changed; and each stand-in this one binds is filled on the GPU,
+// after everything before it and before it. A short uniform block gets the
+// same fill when work before it may still write its bytes, which the CPU
+// copy does not have yet (7.13.2 again); otherwise the CPU copy is current
+// and the pass goes on. A program with no blocks pays one comparison.
+- (void) prepareShortStorage: (bool) compute
+{
+    if (_shortStorageBacks.count)
+        [self idleCommandBuffer];
+    _shortStandIns = nil;
+
+    Program *p = ctx->state.program;
+
+    if (p == NULL || (p->resources.count[MGL_RES_STORAGE_BLOCK] == 0 && p->resources.count[MGL_RES_UNIFORM_BLOCK] == 0))
+        return;
+
+    NSMutableArray *found = nil;
+
+    for (int pass = 0; pass < 2; pass++)
+    for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++)
+    {
+        bool uniform = pass == 1;
+        BufferBaseTarget *bound = ctx->state.buffer_base[uniform ? _UNIFORM_BUFFER : _SHADER_STORAGE_BUFFER].buffers;
+        int type = uniform ? SPVC_RESOURCE_TYPE_UNIFORM_BUFFER : SPVC_RESOURCE_TYPE_STORAGE_BUFFER;
+        SpirvResourceList *list;
+
+        if ((stage == _COMPUTE_SHADER) != compute)
+            continue;
+        list = &p->spirv_resources_list[stage][type];
+
+        for (GLuint i = 0; i < list->count; i++)
+        {
+            SpirvResource *res = &list->list[i];
+            size_t need = !uniform && res->fixed_size > 0 ? (size_t)res->fixed_size
+                        : res->block_size > 0 ? (size_t)res->block_size : 0;
+            bool per_element = res->array_size >= 1 && res->element_binding;
+            GLint instances = per_element ? res->array_size : 1;
+
+            if (res->msl_guess || need == 0)
+                continue;
+
+            GLuint binding = (GLuint)[self getProgramBinding: stage type: type index: (int)i];
+
+            for (GLint e = 0; e < instances; e++)
+            {
+                GLuint b = per_element ? res->element_binding[e] : binding;
+                Buffer *buf = b < MAX_BUFFER_BASE_BINDINGS ? bound[b].buf : NULL;
+                size_t off, have, gl_size, avail;
+
+                if (buf == NULL)
+                    continue;
+                off = (size_t)MAX(bound[b].offset, 0);
+                gl_size = (size_t)MAX(buf->size, 0);
+                have = buf->data.mtl_data ? buf->data.mtl_length : gl_size;
+                if (off < have && have - off >= need)
+                    continue;
+
+                // a uniform block is read only: the CPU copy serves unless
+                // GPU work recorded before may still write what it reads
+                if (uniform && !(off < gl_size && mglBufferGPUWritePending(ctx, buf, off, gl_size)))
+                    continue;
+
+                // the stand-in is filled from the Metal buffer, which a small
+                // buffer only gets when something needs one: and with it the
+                // block may fit after all
+                if (buf->data.mtl_data == NULL)
+                {
+                    if (![self processBuffer: buf])
+                        continue;
+                    have = buf->data.mtl_length;
+                    if (off < have && have - off >= need)
+                        continue;
+                }
+                avail = off < gl_size ? gl_size - off : 0;
+
+                NSMutableDictionary *hit = nil;
+
+                for (NSMutableDictionary *f in found)
+                    if ([f[@"buf"] pointerValue] == buf && [f[@"off"] unsignedLongValue] == off)
+                        hit = f;
+                if (hit == nil)
+                {
+                    if (found == nil)
+                        found = [NSMutableArray array];
+                    hit = [@{ @"buf": [NSValue valueWithPointer: buf], @"off": @(off), @"need": @(need),
+                              @"avail": @(avail), @"writes": @(!uniform && !res->read_only) } mutableCopy];
+                    [found addObject: hit];
+                }
+                if (need > [hit[@"need"] unsignedLongValue])
+                    hit[@"need"] = @(need);
+                if (!uniform && !res->read_only)
+                    hit[@"writes"] = @YES;
+            }
+        }
+    }
+
+    if (found == nil || ![self shortStoragePipelines])
+        return;
+
+    id<MTLComputeCommandEncoder> enc = nil;
+
+    for (NSMutableDictionary *e in found)
+    {
+        Buffer *buf = (Buffer *)[e[@"buf"] pointerValue];
+        size_t need = [e[@"need"] unsignedLongValue], avail = [e[@"avail"] unsignedLongValue];
+        id<MTLBuffer> chunk = nil, snap = nil, dst = (__bridge id<MTLBuffer>)buf->data.mtl_data;
+        NSUInteger at = 0, snap_at = 0;
+        GLubyte *out = [self arenaTake: need buffer: &chunk offset: &at];
+
+        if (out == NULL || dst == nil)
+            continue;
+        if (avail > need)
+            avail = need;
+        // past the end of the buffer reads zeros
+        memset(out + avail, 0, need - avail);
+        e[@"chunk"] = chunk;
+        e[@"at"] = @(at);
+        e[@"dst"] = dst;
+        e[@"avail"] = @(avail);
+
+        if (avail)
+        {
+            // what the stand-in started as, to put back only what the shader
+            // changed: a write through another binding of the buffer stays
+            if ([e[@"writes"] boolValue] && [self arenaTake: avail buffer: &snap offset: &snap_at] != NULL)
+            {
+                e[@"snap"] = snap;
+                e[@"snap_at"] = @(snap_at);
+            }
+
+            // the open encoder ends here, so this runs after the work before
+            if (enc == nil)
+            {
+                enc = [self newComputeEncoderLeavingClears];
+                [enc setComputePipelineState: _shortFill];
+            }
+            uint32_t n = (uint32_t)avail;
+
+            [enc setBuffer: dst offset: [e[@"off"] unsignedLongValue] atIndex: 0];
+            [enc setBuffer: chunk offset: at atIndex: 1];
+            [enc setBuffer: snap ? snap : chunk offset: snap ? snap_at : at atIndex: 2];
+            [enc setBytes: &n length: sizeof n atIndex: 3];
+            runBytes(enc, avail);
+        }
+
+        if (_shortStandIns == nil)
+            _shortStandIns = [NSMutableArray array];
+        [_shortStandIns addObject: e];
+    }
+
+    [enc endEncoding];
+}
+
+// What shaders changed in the stand-ins of short storage blocks, put back into
+// the bytes their buffers have, once the encoder that ran them ends: before
+// anything recorded after it. Bytes the stand-in still holds as it started
+// are left alone, so a write through another binding of the buffer stays.
+- (void) copyBackShortStorage
+{
+    if (_shortStorageBacks.count == 0)
+        return;
+
+    NSArray *backs = _shortStorageBacks;
+    id<MTLComputeCommandEncoder> enc;
+
+    _shortStorageBacks = nil;
+    if (![self shortStoragePipelines])
+        return;
+
+    enc = [self newComputeEncoderLeavingClears];
+    [enc setComputePipelineState: _shortBack];
+    for (NSDictionary *b in backs)
+    {
+        uint32_t n = (uint32_t)[b[@"avail"] unsignedLongValue];
+
+        [enc setBuffer: b[@"chunk"] offset: [b[@"at"] unsignedIntegerValue] atIndex: 0];
+        [enc setBuffer: b[@"snap"] offset: [b[@"snap_at"] unsignedIntegerValue] atIndex: 1];
+        [enc setBuffer: b[@"dst"] offset: [b[@"off"] unsignedIntegerValue] atIndex: 2];
+        [enc setBytes: &n length: sizeof n atIndex: 3];
+        runBytes(enc, n);
+    }
+    [enc endEncoding];
 }
 
 - (bool) mapGLBuffersToMTLBufferMap:(BufferMapList *)buffer_map stage: (int) stage
@@ -1159,13 +2449,15 @@ static inline int mglDebugCompute(void)
         if (count)
         {
             BufferBaseTarget *buffers;
+            Buffer **plain = NULL;
             int buffers_to_be_mapped = count;
 
             buffers = ctx->state.buffer_base[gl_buffer_type].buffers;
 
-            // plain uniform values belong to the program
+            // plain uniform values belong to the program, a buffer a location
+            // with no offset or size
             if (gl_buffer_type == _UNIFORM_CONSTANT && ctx->state.program)
-                buffers = ctx->state.program->uniform_constants.buffers;
+                plain = ctx->state.program->uniform_constants.buf;
             
             for (int i=0; buffers_to_be_mapped; i++)
             {
@@ -1224,23 +2516,35 @@ static inline int mglDebugCompute(void)
                     for (GLint e = 0; e < instances; e++)
                     {
                         GLuint slot_binding = per_element ? res->element_binding[e] : spirv_binding;
+                        bool stand_in = false;
 
-                        buf = buffers[slot_binding].buf;
+                        // a uniform the driver writes per draw is read from
+                        // this context's storage (mglUniformStorageSlot)
+                        if (plain && spvc_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT && ctx->state.program->driver_ids &&
+                            slot_binding < MAX_UNIFORM_LOCATIONS && ctx->state.program->driver_ids[slot_binding])
+                            buf = *mglUniformStorageSlot(ctx, ctx->state.program, (GLint)slot_binding);
+                        else
+                            buf = plain ? plain[slot_binding] : buffers[slot_binding].buf;
 
                         // a uniform the app never set is not an error in GL
                         if (buf == NULL && spvc_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT)
                             buf = programUniformDefaultBuffer(ctx, ctx->state.program, slot_binding);
 
-                        // an unbound element of a block array is the app's
-                        // problem, not a reason to drop the whole draw
-                        if (buf == NULL && instances > 1)
-                            continue;
+                        // A block with nothing bound is not an error either:
+                        // its values are undefined and the draw goes ahead
+                        // (§7.6.3, §7.8). It reads zeros.
+                        if (buf == NULL && spvc_type != SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT)
+                        {
+                            buf = [self standInBuffer: spvc_type != SPVC_RESOURCE_TYPE_UNIFORM_BUFFER
+                                               length: res->block_size > 0 ? (size_t)res->block_size : 0];
+                            stand_in = true;
+                        }
 
                         if (buf == NULL)
                         {
-                            MGL_NSERR(@"MGL: stage %d reads %s at binding %u, and nothing is bound there",
-                                      stage, res->name ? res->name : "?", slot_binding);
-                            ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
+                            MGL_NSERR(@"MGL: no stand-in for %s at binding %u of stage %d",
+                                      res->name ? res->name : "?", slot_binding, stage);
+                            ctx->error_func(ctx, __FUNCTION__, GL_OUT_OF_MEMORY);
 
                             return false;
                         }
@@ -1254,8 +2558,16 @@ static inline int mglDebugCompute(void)
                         buffer_map->buffers[buffer_map->count].attribute_mask = 0; // non attribute.. no bits set
                         buffer_map->buffers[buffer_map->count].buffer_base_index = base_slot + (GLuint)e;
                         buffer_map->buffers[buffer_map->count].buf = buf;
-                        buffer_map->buffers[buffer_map->count].offset = buffers[slot_binding].offset;
-                        buffer_map->buffers[buffer_map->count].size = buffers[slot_binding].size;
+                        buffer_map->buffers[buffer_map->count].offset = stand_in || plain ? 0 : buffers[slot_binding].offset;
+                        buffer_map->buffers[buffer_map->count].size = stand_in || plain ? 0 : buffers[slot_binding].size;
+                        buffer_map->buffers[buffer_map->count].stand_in = stand_in;
+                        buffer_map->buffers[buffer_map->count].read_only = res->read_only;
+                        // a storage block's unrounded size, which is where
+                        // an unsized last array starts
+                        buffer_map->buffers[buffer_map->count].need =
+                            spvc_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT || res->block_size <= 0 ? 0
+                            : spvc_type == SPVC_RESOURCE_TYPE_STORAGE_BUFFER && res->fixed_size > 0
+                            ? (GLuint)res->fixed_size : (GLuint)res->block_size;
                         buffer_map->buffers[buffer_map->count].gl_buffer_type = (GLubyte)gl_buffer_type;
                         buffer_map->buffers[buffer_map->count].uniform_type =
                             spvc_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT ? res->gl_type : 0;
@@ -1278,9 +2590,29 @@ static inline int mglDebugCompute(void)
     // bind vao attribs to buffers (attribs can share the same buffer)
     if (stage == _VERTEX_SHADER)
     {
-        int vao_buffer_start;
+        _vertexMapAttribStart = (GLuint)buffer_map->count;
+        RETURN_FALSE_ON_FAILURE([self mapVertexAttributes: buffer_map from: (GLuint)buffer_map->count]);
+    }
+    else if (stage == _COMPUTE_SHADER)
+    {
+    }
 
-        count = [self getProgramBindingCount: stage type: SPVC_RESOURCE_TYPE_STAGE_INPUT];
+    return true;
+}
+
+// The vertex stage's attribute slots, after its first `first` entries (the
+// uniform and storage slots, which this leaves alone)
+- (bool) mapVertexAttributes: (BufferMapList *) buffer_map from: (GLuint) first
+{
+    int vao_buffer_start;
+    int count;
+
+    buffer_map->count = first;
+    for (int b = (int)first; b < MAX_MAPPED_BUFFERS; b++)
+        buffer_map->buffers[b].converted = 0;
+
+    {
+        count = [self getProgramBindingCount: _VERTEX_SHADER type: SPVC_RESOURCE_TYPE_STAGE_INPUT];
 
         // vao buffers start after the uniforms and shader buffers
         vao_buffer_start = buffer_map->count;
@@ -1337,7 +2669,7 @@ static inline int mglDebugCompute(void)
 
                 // an attribute Metal cannot read gets a converted copy, so a
                 // slot of its own
-                bool convert = attribNeedsConversion(ctx, att);
+                bool convert = mglAttribNeedsConversion(ctx, att);
 
                 // a stride of zero is not a slot anything else can share: the
                 // slot is pointed straight at the one element it reads
@@ -1386,6 +2718,8 @@ static inline int mglDebugCompute(void)
 
                     buffer_map->buffers[buffer_map->count].uniform_type = 0;
                     buffer_map->buffers[buffer_map->count].in_table = 0;
+                    buffer_map->buffers[buffer_map->count].need = 0;
+                    buffer_map->buffers[buffer_map->count].stand_in = 0;
                     buffer_map->buffers[buffer_map->count].attribute_mask = (0x1 << att);
                     buffer_map->buffers[buffer_map->count].buf = gl_buffer;
                     buffer_map->buffers[buffer_map->count].offset = base;
@@ -1410,9 +2744,6 @@ static inline int mglDebugCompute(void)
         // an attribute with no array bound feeds a constant, and a program may
         // ignore attributes that are enabled, so these two need not agree
         (void)count;
-    }
-    else if (stage == _COMPUTE_SHADER)
-    {
     }
 
     return true;
@@ -1443,13 +2774,33 @@ static inline int mglDebugCompute(void)
 
 - (bool) mapBuffersToMTL
 {
+    _vertexMapProgram = NULL;
+    _mapsLink = ctx->state.program ? ctx->state.program->link_serial : 0;
+    _mapsSerial = ctx->state.program ? ctx->state.program->maps_serial : 0;
+    ctx->stats.uniform_remaps++;
+
     if (mglProgramIsMesh(ctx->state.program))
         ctx->state.vertex_buffer_map_list.count = 0;
-    else if ([self mapGLBuffersToMTLBufferMap: &ctx->state.vertex_buffer_map_list stage:_VERTEX_SHADER] == false)
-        return false;
+    else
+    {
+        if ([self mapGLBuffersToMTLBufferMap: &ctx->state.vertex_buffer_map_list stage:_VERTEX_SHADER] == false)
+            return false;
+
+        // the uniform part stands until the program, its link or the
+        // buffer bindings change
+        if (ctx->state.program)
+        {
+            _vertexMapProgram = ctx->state.program;
+            _vertexMapLink = ctx->state.program->link_serial;
+            _vertexMapUniforms = _vertexMapAttribStart;
+        }
+    }
 
     if ([self mapGLBuffersToMTLBufferMap: &ctx->state.fragment_buffer_map_list stage:_FRAGMENT_SHADER] == false)
+    {
+        _vertexMapProgram = NULL;
         return false;
+    }
 
     if (mglProgramIsMesh(ctx->state.program))
     {
@@ -1478,58 +2829,28 @@ static inline int mglDebugCompute(void)
     return true;
 }
 
+// Called only from updateDirtyBaseBufferList, after the caller has already
+// decided from these bits whether to re-send the stage.
 - (bool) updateDirtyBuffer:(Buffer *)ptr
 {
-    // buffers less than 4k will be uploaded using setVertexBytes
-    if (ptr->size < 4096)
+    // a small buffer with no Metal buffer is sent inline; the inline binder
+    // clears DIRTY_BUFFER_DATA when it copies the bytes
+    if (ptr->data.mtl_data == NULL && ptr->size < 4096)
     {
-        ptr->data.dirty_bits &= ~DIRTY_BUFFER_ADDR;
-        
+        consumeBufferBits(ptr, DIRTY_BUFFER_ADDR);
         return true;
     }
-    
-    if (ptr->data.dirty_bits & DIRTY_BUFFER_ADDR)
+
+    if (ptr->data.mtl_data == NULL)
     {
-        if (ptr->data.mtl_data == NULL)
-        {
-            [self bindMTLBuffer: ptr];
-            RETURN_FALSE_ON_NULL(ptr->data.mtl_data);
-
-            // clear dirty bits
-            ptr->data.dirty_bits = 0;
-        }
-    }
-    else if (ptr->data.dirty_bits & DIRTY_BUFFER_DATA)
-    {
-        if (ptr->data.mtl_data == NULL)
-        {
-            [self bindMTLBuffer: ptr];
-            RETURN_FALSE_ON_NULL(ptr->data.mtl_data);
-
-            // clear dirty bits
-            ptr->data.dirty_bits = 0;
-
-            // we had to create a buffer so no need to update data
-            return true;
-        }
-
-        // CRITICAL SECURITY FIX: Safe Metal buffer validation
-        id<MTLBuffer> buffer = (id<MTLBuffer>)SafeMetalBridge(ptr->data.mtl_data, objc_getClass("MTLBuffer"), "MTLBuffer");
-        if (!buffer) {
-            MGL_NSERR(@"MGL SECURITY ERROR: Failed to validate Metal buffer (buffer %u)", ptr->name);
-            return false;
-        }
-
-        // the GPU reads this memory directly, coherent mapping or not
-        ptr->data.dirty_bits = 0;
-    }
-    else
-    {
-        // CRITICAL FIX: Handle assertion gracefully instead of crashing
-            MGL_NSERR(@"MGL ERROR: Assertion hit in MGLRenderer.m at line %d", __LINE__);
-            return NULL;
+        [self bindMTLBuffer: ptr];
+        RETURN_FALSE_ON_NULL(ptr->data.mtl_data);
     }
 
+    // The Metal buffer aliases buffer_data (bindMTLBuffer copies or wraps it, and
+    // every store that sets DIRTY_BUFFER_ADDR releases the old one first), so
+    // nothing is left to upload.
+    consumeBufferBits(ptr, ~0u);
     return true;
 }
 
@@ -1594,20 +2915,27 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
 
         GLsizeiptr len = map->size > 0 ? map->size : map->buf->size - map->offset;
 
+        // nothing bound: an unsized array there has no elements, and the
+        // length SPIRV-Cross works out is (size - where it starts) / stride
+        if (map->stand_in)
+            len = map->need;
+
         sizes[map->buffer_base_index] = len > 0 ? (uint32_t)len : 0;
     }
 
     return true;
 }
 
-// Copies a stage's plain uniforms into one scratch buffer and binds a table
-// of pointers to them, for a stage with too many to give each a slot
+// Copies a stage's plain uniforms into the command buffer's uniform arena and
+// binds a table of pointers to them, for a stage with too many to give each a
+// slot. stage 0/1 (vertex/fragment) copies and re-sends only what changed
+// since the table on this encoder was sent; -1 copies everything.
 - (void) fillPlainTable: (BufferMapList *) list
+                  stage: (int) stage
                setBytes: (void (^)(const void *bytes, NSUInteger length, NSUInteger index)) setBytes
                     use: (void (^)(id<MTLResource> resource)) use
 {
     GLuint entries = 0;
-    size_t total = 0;
 
     for (int i = 0; i < list->count; i++)
     {
@@ -1617,69 +2945,524 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
             continue;
 
         entries = MAX(entries, map->buffer_base_index + 1);
-        total += ((size_t)(map->buf->size > map->offset ? map->buf->size - map->offset : 0) + 4096 + 15) & ~(size_t)15;
     }
 
     if (entries == 0)
         return;
 
-    id<MTLBuffer> scratch = [_scratchPool bufferOfLength: MAX(total, (size_t)16) forCommandBuffer: _currentCommandBuffer];
-
-    if (scratch == nil)
-        return;
-
-    uint64_t *table = (uint64_t *)calloc(entries, sizeof(uint64_t));
-    size_t at = 0;
+    bool shadow = stage >= 0 && _shadowOn && entries <= MGL_TABLE_SHADOW_MAX &&
+                  _slotShadow[stage][MGL_PLAIN_TABLE_MSL_SLOT].kind == MGL_SLOT_TABLE &&
+                  _tableShadowEntries[stage] == entries;
+    uint64_t small[MGL_TABLE_SHADOW_MAX];
+    uint64_t *table = entries <= MGL_TABLE_SHADOW_MAX ? small : (uint64_t *)malloc(entries * sizeof(uint64_t));
+    bool changed = !shadow;
+    // the distinct chunks this call wrote into; a call rarely spans more than one
+    id<MTLBuffer> chunks[4];
+    int nchunks = 0;
 
     if (table == NULL)
         return;
+
+    memset(table, 0, entries * sizeof(uint64_t));
 
     for (int i = 0; i < list->count; i++)
     {
         BufferMap *map = &list->buffers[i];
         Buffer *ptr = map->buf;
-        GLubyte laid[4096];
-        const void *src;
-        size_t len;
+        GLuint idx = map->buffer_base_index;
+        size_t laid_len, len;
 
         if (!map->in_table || ptr == NULL || ptr->data.buffer_data == 0)
             continue;
 
-        len = metalUniformLayout(map, ptr, laid, sizeof laid);
-        src = laid;
+        laid_len = metalUniformLayoutLength(map, ptr, 4096);
+        len = laid_len ? laid_len : (ptr->size > map->offset ? (size_t)(ptr->size - map->offset) : 0);
 
-        if (len == 0)
+        if (shadow)
         {
-            src = (const GLubyte *)ptr->data.buffer_data + map->offset;
-            len = ptr->size > map->offset ? (size_t)(ptr->size - map->offset) : 0;
+            const MGLTableShadow *e = &_tableShadow[stage][idx];
+
+            if (e->src == ptr && e->offset == map->offset && e->length == len &&
+                e->laid == (laid_len != 0) && e->serial == ptr->data.bind_serial &&
+                !(ptr->data.dirty_bits & (DIRTY_BUFFER_DATA | DIRTY_BUFFER_ADDR)))
+            {
+                table[idx] = e->addr;
+                continue;
+            }
         }
 
-        memcpy((GLubyte *)scratch.contents + at, src, len);
-        table[map->buffer_base_index] = scratch.gpuAddress + at;
-        at += (len + 15) & ~(size_t)15;
-        ptr->data.dirty_bits &= ~DIRTY_BUFFER_DATA;
+        id<MTLBuffer> chunk = nil;
+        NSUInteger at = 0;
+        uint8_t *dst = [self arenaTake: len buffer: &chunk offset: &at];
+
+        // the draw goes ahead without the table
+        if (dst == NULL)
+        {
+            if (table != small)
+                free(table);
+            return;
+        }
+
+        if (laid_len)
+            metalUniformLayout(map, ptr, dst, len);
+        else
+            memcpy(dst, (const GLubyte *)ptr->data.buffer_data + map->offset, len);
+
+        table[idx] = chunk.gpuAddress + at;
+        consumeBufferBits(ptr, DIRTY_BUFFER_DATA | DIRTY_BUFFER_ADDR);
+
+        if (stage >= 0 && idx < MGL_TABLE_SHADOW_MAX)
+        {
+            MGLTableShadow *e = &_tableShadow[stage][idx];
+
+            e->src = ptr;
+            e->serial = ptr->data.bind_serial;
+            e->offset = map->offset;
+            e->length = (uint32_t)len;
+            e->laid = laid_len != 0;
+            e->addr = table[idx];
+        }
+
+        changed = true;
+
+        bool seen = false;
+
+        for (int c = 0; c < nchunks; c++)
+            seen = seen || chunks[c] == chunk;
+        if (!seen)
+        {
+            // more distinct chunks than fit: make the oldest resident now
+            if (nchunks == 4)
+            {
+                use(chunks[0]);
+                for (int c = 0; c < 3; c++)
+                    chunks[c] = chunks[c + 1];
+                chunks[3] = nil;
+                nchunks = 3;
+            }
+            chunks[nchunks++] = chunk;
+        }
     }
 
-    setBytes(table, entries * sizeof(uint64_t), MGL_PLAIN_TABLE_MSL_SLOT);
-    use(scratch);
-    free(table);
+    if (changed)
+    {
+        setBytes(table, entries * sizeof(uint64_t), MGL_PLAIN_TABLE_MSL_SLOT);
+        if (stage >= 0)
+            ctx->stats.buffer_sets++;
+
+        for (int c = 0; c < nchunks; c++)
+            use(chunks[c]);
+
+        if (stage >= 0)
+        {
+            memset(&_slotShadow[stage][MGL_PLAIN_TABLE_MSL_SLOT], 0, sizeof _slotShadow[stage][MGL_PLAIN_TABLE_MSL_SLOT]);
+            if (_shadowOn && entries <= MGL_TABLE_SHADOW_MAX)
+            {
+                _slotShadow[stage][MGL_PLAIN_TABLE_MSL_SLOT].kind = MGL_SLOT_TABLE;
+                _shadowWritten = true;
+                _tableShadowEntries[stage] = entries;
+            }
+        }
+    }
+
+    if (table != small)
+        free(table);
+}
+
+#pragma mark buffer slot shadow
+
+// len bytes, 16-aligned, valid until the current command buffer completes
+- (uint8_t *) arenaTake: (size_t) len buffer: (id<MTLBuffer> *) out offset: (NSUInteger *) at
+{
+    id<MTLCommandBuffer> cb = _currentCommandBuffer;
+
+    // a flush that did not finish leaves the committed buffer current until
+    // something asks for the live one; a chunk tied to it would go back to
+    // the pool while work recorded on the next one still reads it
+    if (cb == nil || cb.status >= MTLCommandBufferStatusCommitted)
+        cb = [self liveCommandBuffer];
+    NSUInteger n = ((NSUInteger)len + 15) & ~(NSUInteger)15;
+
+    if (n == 0)
+        n = 16;
+
+    if (_arenaChunk == nil || _arenaCommandBuffer != cb || _arenaUsed + n > _arenaChunk.length)
+    {
+        // the old chunk goes back to the pool when the command buffer it was
+        // taken for completes; nothing else to do with it here
+        _arenaChunk = [_scratchPool bufferOfLength: MAX(MGL_UNIFORM_CHUNK, n) forCommandBuffer: cb];
+        _arenaCommandBuffer = cb;
+        _arenaUsed = 0;
+
+        if (_arenaChunk == nil)
+            return NULL;
+
+        ctx->stats.uniform_chunks++;
+    }
+
+    *out = _arenaChunk;
+    *at = _arenaUsed;
+    _arenaUsed += n;
+    return (uint8_t *)_arenaChunk.contents + *at;
+}
+
+- (void) forgetBufferShadow
+{
+    // an encoder ends, a new one starts and the old bindings are dropped, all
+    // for one pass: clear the slots once
+    if (_shadowWritten)
+    {
+        memset(_slotShadow, 0, 2 * sizeof _slotShadow[0]);
+        _shadowWritten = false;
+    }
+    _tableShadowEntries[0] = _tableShadowEntries[1] = 0;
+    _serialSeen[0] = _serialSeen[1] = 0;
+
+    // only a shadowed program needs its binders run to put slots back; the
+    // others send everything whenever they bind, and forcing their binders
+    // every draw would cost them
+    if (bufferShadowable(ctx->state.program))
+        _bufferBindPending = 3;
+}
+
+// For any write to a vertex (s 0) or fragment (s 1) buffer slot that does not
+// go through the shadowed senders below
+- (void) forgetBufferSlot: (int) s index: (NSUInteger) i
+{
+    // a slot already unknown holds nothing a binder sent (or its binder is
+    // already pending), so there is nothing to put back: the texture tables
+    // write their own slots on every texture change
+    if (i < MGL_SHADOW_SLOTS)
+    {
+        if (_slotShadow[s][i].kind == MGL_SLOT_UNKNOWN)
+            return;
+        _slotShadow[s][i].kind = MGL_SLOT_UNKNOWN;
+    }
+    if (bufferShadowable(ctx->state.program))
+        _bufferBindPending |= (uint8_t)(1u << s);
+}
+
+// the tessellation outputs the evaluation stage reads, sent around the shadow
+- (void) forgetTessSlots
+{
+    [self forgetBufferSlot: 0 index: MGL_TESS_CONTROL_OUT_INDEX];
+    [self forgetBufferSlot: 0 index: MGL_TESS_PATCH_OUT_INDEX];
+    [self forgetBufferSlot: 0 index: MGL_TESS_LEVEL_INDEX];
+}
+
+// For code outside the renderer that replaces a texture's Metal objects
+- (void) forgetTextureShadow
+{
+    texShadowForget(_texShadow);
+}
+
+// A slot already holding t on this encoder is not sent again. Nothing is
+// recorded without an encoder: the next one starts from nothing.
+- (void) sendTexture: (id<MTLTexture>) t stage: (int) s index: (NSUInteger) i
+{
+    MGLTexShadow *sh = _texShadow;
+    __unsafe_unretained id<MTLRenderCommandEncoder> enc = _currentRenderEncoder;
+
+    if (i < MGL_TEX_SHADOW_SLOTS && sh && enc)
+    {
+        uint64_t bit = 1ull << (i & 63);
+
+        if ((sh->tex_valid[s][i >> 6] & bit) && sh->tex[s][i] == (__bridge void *)t)
+            return;
+        sh->tex[s][i] = (__bridge void *)t;
+        sh->tex_valid[s][i >> 6] |= bit;
+    }
+
+    ctx->stats.texture_sets++;
+    if (s == 0) [enc setVertexTexture: t atIndex: i];
+    else        [enc setFragmentTexture: t atIndex: i];
+}
+
+- (void) sendSampler: (id<MTLSamplerState>) smp stage: (int) s index: (NSUInteger) i
+{
+    MGLTexShadow *sh = _texShadow;
+    __unsafe_unretained id<MTLRenderCommandEncoder> enc = _currentRenderEncoder;
+
+    if (i < MGL_TEX_SHADOW_SLOTS && sh && enc)
+    {
+        uint64_t bit = 1ull << (i & 63);
+
+        if ((sh->smp_valid[s][i >> 6] & bit) && sh->smp[s][i] == (__bridge void *)smp)
+            return;
+        sh->smp[s][i] = (__bridge void *)smp;
+        sh->smp_valid[s][i >> 6] |= bit;
+        if (smp)
+        {
+            if (_encoderSamplers == nil)
+                _encoderSamplers = [NSMutableSet new];
+            [_encoderSamplers addObject: smp];
+        }
+    }
+
+    ctx->stats.texture_sets++;
+    if (s == 0) [enc setVertexSamplerState: smp atIndex: i];
+    else        [enc setFragmentSamplerState: smp atIndex: i];
+}
+
+// The params are bytes in a buffer slot; sending them is a write the buffer
+// shadow has to forget, and skipping them writes nothing
+- (void) sendTexParams: (const void *) p length: (NSUInteger) n stage: (int) s
+{
+    MGLTexShadow *sh = _texShadow;
+    __unsafe_unretained id<MTLRenderCommandEncoder> enc = _currentRenderEncoder;
+    NSUInteger slot = s == 0 ? MGL_VERTEX_TEX_PARAM_MSL_SLOT : MGL_TEX_PARAM_MSL_SLOT;
+
+    if (sh && sh->params_valid[s] && sh->params_len[s] == n && memcmp(p, sh->params[s], n) == 0)
+        return;
+
+    if (s == 0) [enc setVertexBytes: p length: n atIndex: slot];
+    else        [enc setFragmentBytes: p length: n atIndex: slot];
+    [self forgetBufferSlot: s index: slot];
+
+    if (sh == NULL)
+        return;
+
+    sh->params_valid[s] = enc && n <= sizeof sh->params[s];
+    if (sh->params_valid[s])
+    {
+        memcpy(sh->params[s], p, n);
+        sh->params_len[s] = (uint32_t)n;
+    }
+}
+
+- (void) sendBuffer: (id<MTLBuffer>) b offset: (NSUInteger) o stage: (int) s index: (NSUInteger) i
+{
+    MGLSlotShadow *sh = (i < MGL_SHADOW_SLOTS && _shadowOn) ? &_slotShadow[s][i] : NULL;
+
+    if (sh && sh->kind == MGL_SLOT_BUFFER && sh->object == (__bridge void *)b)
+    {
+        if (sh->value == o)
+            return;
+
+        // Apple's BufferBindings guidance: only the offset moved
+        if (s == 0) [_currentRenderEncoder setVertexBufferOffset: o atIndex: i];
+        else        [_currentRenderEncoder setFragmentBufferOffset: o atIndex: i];
+        sh->value = o;
+        ctx->stats.buffer_sets++;
+        ctx->stats.buffer_offset_sets++;
+        return;
+    }
+
+    if (s == 0) [_currentRenderEncoder setVertexBuffer: b offset: o atIndex: i];
+    else        [_currentRenderEncoder setFragmentBuffer: b offset: o atIndex: i];
+    ctx->stats.buffer_sets++;
+
+    if (sh)
+    {
+        memset(sh, 0, sizeof *sh);
+        sh->kind = MGL_SLOT_BUFFER;
+        _shadowWritten = true;
+        sh->object = (__bridge void *)b;
+        sh->value = o;
+    }
+}
+
+// whether slot i already holds len bytes of src from off, as they are now
+- (bool) slot: (int) s index: (NSUInteger) i holds: (const Buffer *) src offset: (GLintptr) off
+       length: (size_t) len laid: (bool) laid
+{
+    if (i >= MGL_SHADOW_SLOTS || !_shadowOn)
+        return false;
+
+    const MGLSlotShadow *sh = &_slotShadow[s][i];
+
+    if (src == NULL)
+        return sh->kind == MGL_SLOT_ZERO;
+
+    return sh->kind == MGL_SLOT_BYTES && sh->src == src && sh->src_offset == off &&
+           sh->length == len && sh->laid == laid && sh->serial == src->data.bind_serial &&
+           !(src->data.dirty_bits & (DIRTY_BUFFER_DATA | DIRTY_BUFFER_ADDR));
+}
+
+// sends bytes copied from src (NULL: the zero word), then consumes src's bits
+- (void) sendBytes: (const void *) p length: (size_t) len stage: (int) s index: (NSUInteger) i
+              from: (Buffer *) src offset: (GLintptr) off laid: (bool) laid
+{
+    if (s == 0) [_currentRenderEncoder setVertexBytes: p length: len atIndex: i];
+    else        [_currentRenderEncoder setFragmentBytes: p length: len atIndex: i];
+    ctx->stats.buffer_sets++;
+
+    if (src)
+        consumeBufferBits(src, DIRTY_BUFFER_DATA | DIRTY_BUFFER_ADDR);
+
+    if (i < MGL_SHADOW_SLOTS && _shadowOn)
+    {
+        MGLSlotShadow *sh = &_slotShadow[s][i];
+
+        memset(sh, 0, sizeof *sh);
+        sh->kind = src ? MGL_SLOT_BYTES : MGL_SLOT_ZERO;
+        _shadowWritten = true;
+        sh->src = src;
+        sh->src_offset = off;
+        sh->length = (uint32_t)len;
+        sh->laid = laid;
+        sh->serial = src ? src->data.bind_serial : 0;
+    }
+}
+
+// a uniform block too big for what is bound, sent zero-padded to a shadowed
+// stage (0 vertex, 1 fragment); false when the block fits
+- (bool) sendShortBlock: (BufferMap *) map buffer: (Buffer *) ptr pad: (GLubyte *) pad stage: (int) s
+{
+    id<MTLBuffer> arena = nil;
+    NSUInteger at = 0;
+    const void *p = [self shortBlock: map buffer: ptr pad: pad arena: &arena at: &at];
+
+    if (p == NULL)
+        return false;
+
+    if (arena)
+    {
+        [self sendBuffer: arena offset: at stage: s index: map->buffer_base_index];
+        consumeBufferBits(ptr, DIRTY_BUFFER_DATA | DIRTY_BUFFER_ADDR);
+    }
+    else if (![self slot: s index: map->buffer_base_index holds: ptr offset: map->offset length: map->need laid: false])
+        [self sendBytes: p length: map->need stage: s index: map->buffer_base_index from: ptr offset: map->offset laid: false];
+
+    return true;
+}
+
+- (void) sendWord: (uint32_t) v stage: (int) s index: (NSUInteger) i
+{
+    MGLSlotShadow *sh = (i < MGL_SHADOW_SLOTS && _shadowOn) ? &_slotShadow[s][i] : NULL;
+
+    if (sh && sh->kind == MGL_SLOT_WORD && sh->value == v)
+        return;
+
+    if (s == 0) [_currentRenderEncoder setVertexBytes: &v length: sizeof v atIndex: i];
+    else        [_currentRenderEncoder setFragmentBytes: &v length: sizeof v atIndex: i];
+    ctx->stats.buffer_sets++;
+
+    if (sh)
+    {
+        memset(sh, 0, sizeof *sh);
+        sh->kind = MGL_SLOT_WORD;
+        _shadowWritten = true;
+        sh->value = v;
+    }
+}
+
+// the stage's buffer-lengths table, unless the slot already holds these
+- (void) sendSizes: (const uint32_t *) sizes stage: (int) s
+{
+    bool on = _shadowOn;
+
+    if (on && _slotShadow[s][MGL_BUFFER_SIZES_MSL_SLOT].kind == MGL_SLOT_SIZES &&
+        !memcmp(_sizesShadow[s], sizes, sizeof _sizesShadow[s]))
+        return;
+
+    if (s == 0) [_currentRenderEncoder setVertexBytes: sizes length: sizeof _sizesShadow[s] atIndex: MGL_BUFFER_SIZES_MSL_SLOT];
+    else        [_currentRenderEncoder setFragmentBytes: sizes length: sizeof _sizesShadow[s] atIndex: MGL_BUFFER_SIZES_MSL_SLOT];
+    ctx->stats.buffer_sets++;
+
+    if (on)
+    {
+        memset(&_slotShadow[s][MGL_BUFFER_SIZES_MSL_SLOT], 0, sizeof _slotShadow[s][MGL_BUFFER_SIZES_MSL_SLOT]);
+        _slotShadow[s][MGL_BUFFER_SIZES_MSL_SLOT].kind = MGL_SLOT_SIZES;
+        _shadowWritten = true;
+        memcpy(_sizesShadow[s], sizes, sizeof _sizesShadow[s]);
+    }
+}
+
+// whether the table stage s last sent points at a copy older than its buffer
+// (pending bits are caught by checkForDirtyBufferData)
+- (bool) tableNeedsRebind: (int) s list: (BufferMapList *) list
+{
+    if (_slotShadow[s][MGL_PLAIN_TABLE_MSL_SLOT].kind != MGL_SLOT_TABLE)
+        return false;
+
+    for (GLuint k = 0; k < list->count; k++)
+    {
+        const BufferMap *map = &list->buffers[k];
+
+        if (!map->in_table || map->buf == NULL || map->buffer_base_index >= _tableShadowEntries[s])
+            continue;
+
+        if (_tableShadow[s][map->buffer_base_index].src == map->buf &&
+            _tableShadow[s][map->buffer_base_index].serial != map->buf->data.bind_serial)
+            return true;
+    }
+
+    return false;
+}
+
+// whether stage s (0 vertex, 1 fragment) must run its binder: a buffer bit is
+// pending, something else wrote its slots, or a slot's inline copy is older
+// than its buffer (another stage, encoder or context consumed the bits)
+// The draw-time form: with no binder pending and no serial moved since the
+// stage was last found current, only the buffers' own bits can say anything
+#define MGL_STAGE_NEEDS_REBIND(s, l) \
+    ((((_bufferBindPending >> (s)) & 1u) || _serialSeen[s] != mglBindSerialNow()) \
+        ? [self stage: (s) needsRebind: (l)] : [self checkForDirtyBufferData: (l)])
+
+- (bool) stage: (int) s needsRebind: (BufferMapList *) list
+{
+    uint64_t now = mglBindSerialNow();
+
+    if (_bufferBindPending & (1u << s))
+        return true;
+    if ([self checkForDirtyBufferData: list])
+        return true;
+    if (!_shadowOn)
+        return false;
+    if (_serialSeen[s] == now)
+        return false;
+
+    for (GLuint k = 0; k < list->count; k++)
+    {
+        const BufferMap *map = &list->buffers[k];
+        const MGLSlotShadow *sh;
+
+        if (map->buf == NULL || map->in_table || map->buffer_base_index >= MGL_SHADOW_SLOTS)
+            continue;
+
+        sh = &_slotShadow[s][map->buffer_base_index];
+        if (sh->kind == MGL_SLOT_BYTES && sh->src == map->buf && sh->serial != map->buf->data.bind_serial)
+            return true;
+    }
+
+    if ([self tableNeedsRebind: s list: list])
+        return true;
+
+    _serialSeen[s] = now;
+    return false;
 }
 
 - (void) bindAttribConstants
 {
     uint8_t constants[MGL_CONSTANT_ATTRIB_STRIDE];
+    bool on = _shadowOn;
+
+    if (on && _slotShadow[0][MGL_CONSTANT_ATTRIB_BUFFER_INDEX].kind == MGL_SLOT_CONSTANTS &&
+        ctx->state.attrib_constant_dirty == 0)
+        return;
 
     fillAttribConstants(ctx, constants);
 
     [_currentRenderEncoder setVertexBytes:constants
                                    length:MGL_CONSTANT_ATTRIB_STRIDE
                                   atIndex:MGL_CONSTANT_ATTRIB_BUFFER_INDEX];
+    ctx->stats.buffer_sets++;
+    if (on)
+    {
+        memset(&_slotShadow[0][MGL_CONSTANT_ATTRIB_BUFFER_INDEX], 0, sizeof _slotShadow[0][MGL_CONSTANT_ATTRIB_BUFFER_INDEX]);
+        _slotShadow[0][MGL_CONSTANT_ATTRIB_BUFFER_INDEX].kind = MGL_SLOT_CONSTANTS;
+        _shadowWritten = true;
+    }
     ctx->state.attrib_constant_dirty = 0;
 }
 
 - (bool) bindVertexBuffersToCurrentRenderEncoder
 {
     BufferMap *map;
+    // taken before this binder consumes anything: a serial another context
+    // moves while it runs must still be looked at
+    uint64_t serial_on_entry = mglBindSerialNow();
 
     ctx->stats.buffer_rebinds++;
     Buffer *ptr;
@@ -1687,13 +3470,20 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
     
     MTL_CHECK_RETURN_FALSE(_currentRenderEncoder, GL_INVALID_OPERATION);
 
+    // nothing is recorded while off, so the next shadowed binder starts from
+    // UNKNOWN
+    _shadowOn = bufferShadowable(ctx->state.program);
+    if (!_shadowOn)
+        [self forgetBufferShadow];
+
     [self bindAttribConstants];
+    [self standInForDeleted: &ctx->state.vertex_buffer_map_list];
 
     {
         uint32_t sizes[31];
 
         if (bufferSizesFor(ctx->state.program, _VERTEX_SHADER, &ctx->state.vertex_buffer_map_list, sizes))
-            [_currentRenderEncoder setVertexBytes: sizes length: sizeof sizes atIndex: MGL_BUFFER_SIZES_MSL_SLOT];
+            [self sendSizes: sizes stage: 0];
     }
 
     for(int i=0; i<ctx->state.vertex_buffer_map_list.count; i++)
@@ -1719,14 +3509,21 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
 
         {
             GLubyte laid[4096];
-            size_t laid_len = metalUniformLayout(map, ptr, laid, sizeof laid);
+            size_t laid_len = metalUniformLayoutLength(map, ptr, sizeof laid);
 
             if (laid_len)
             {
-                [_currentRenderEncoder setVertexBytes: laid length: laid_len atIndex: map->buffer_base_index];
-                ptr->data.dirty_bits &= ~DIRTY_BUFFER_DATA;
+                if (![self slot: 0 index: map->buffer_base_index holds: ptr offset: map->offset length: laid_len laid: true])
+                {
+                    metalUniformLayout(map, ptr, laid, sizeof laid);
+                    [self sendBytes: laid length: laid_len stage: 0 index: map->buffer_base_index
+                               from: ptr offset: map->offset laid: true];
+                }
                 continue;
             }
+
+            if ([self sendShortBlock: map buffer: ptr pad: laid stage: 0])
+                continue;
         }
 
         {
@@ -1734,7 +3531,7 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
 
             if (converted)
             {
-                [_currentRenderEncoder setVertexBuffer: converted offset: 0 atIndex: map->buffer_base_index];
+                [self sendBuffer: converted offset: 0 stage: 0 index: map->buffer_base_index];
                 continue;
             }
         }
@@ -1745,14 +3542,37 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
             // finds empty is undefined -- so bind zeroes rather than nothing.
             static const uint32_t none = 0;
 
-            [_currentRenderEncoder setVertexBytes: inline_len > 0
-                                              ? (const void *)((const GLubyte *)ptr->data.buffer_data + offset)
-                                              : (const void *)&none
-                                           length:(NSUInteger)(inline_len > 0 ? inline_len : sizeof none)
-                                          atIndex:map->buffer_base_index];
+            // Metal's validation wants an attribute's buffer to hold at least
+            // one whole stride from where it is bound, though GL's last
+            // element may end sooner, so a shorter copy is padded with zeroes
+            size_t send = (size_t)inline_len;
+
+            if (inline_len > 0 && map->attribute_mask && map->layout_stride > send && map->layout_stride <= 2048)
+                send = map->layout_stride;
+
+            if (inline_len > 0)
+            {
+                if (![self slot: 0 index: map->buffer_base_index holds: ptr offset: offset length: send laid: false])
+                {
+                    const GLubyte *from = (const GLubyte *)ptr->data.buffer_data + offset;
+                    GLubyte pad[2048];
+
+                    if (send > (size_t)inline_len)
+                    {
+                        memcpy(pad, from, (size_t)inline_len);
+                        memset(pad + inline_len, 0, send - (size_t)inline_len);
+                        from = pad;
+                    }
+                    [self sendBytes: from length: send
+                              stage: 0 index: map->buffer_base_index from: ptr offset: offset laid: false];
+                }
+            }
+            else if (![self slot: 0 index: map->buffer_base_index holds: NULL offset: 0 length: 0 laid: false])
+                [self sendBytes: &none length: sizeof none stage: 0 index: map->buffer_base_index
+                           from: NULL offset: 0 laid: false];
 
             // clear buffer data dirty bits
-            ptr->data.dirty_bits &= ~DIRTY_BUFFER_DATA;
+            consumeBufferBits(ptr, DIRTY_BUFFER_DATA | DIRTY_BUFFER_ADDR);
         }
         else
         {
@@ -1770,13 +3590,18 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
 
             id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)(ptr->data.mtl_data);
 
-            [_currentRenderEncoder setVertexBuffer:buffer offset:offset atIndex:map->buffer_base_index];
+            [self sendBuffer: buffer offset: (NSUInteger)offset stage: 0 index: map->buffer_base_index];
         }
     }
 
     [self fillPlainTable: &ctx->state.vertex_buffer_map_list
+                   stage: 0
                 setBytes: ^(const void *b, NSUInteger l, NSUInteger i) { [self->_currentRenderEncoder setVertexBytes: b length: l atIndex: i]; }
                      use: ^(id<MTLResource> r) { [self->_currentRenderEncoder useResource: r usage: MTLResourceUsageRead stages: MTLRenderStageVertex]; }];
+
+    _bufferBindPending &= ~1u;
+    // every slot just sent or matched holds its buffer's serial as of entry
+    _serialSeen[0] = serial_on_entry;
 
     return true;
 }
@@ -1890,6 +3715,7 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
     };
 
     MTL_CHECK_RETURN_FALSE(enc, GL_INVALID_OPERATION);
+    [self standInForDeleted: list];
 
     {
         uint32_t sizes[31];
@@ -1914,11 +3740,20 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
         GLintptr inline_len = offset < ptr->size ? ptr->size - offset : 0;
         GLubyte laid[4096];
         size_t laid_len = metalUniformLayout(map, ptr, laid, sizeof laid);
+        id<MTLBuffer> arena = nil;
+        NSUInteger at = 0;
+        const void *padded = laid_len ? NULL : [self shortBlock: map buffer: ptr pad: laid arena: &arena at: &at];
 
         if (laid_len)
         {
             setBytes(laid, laid_len, map->buffer_base_index);
-            ptr->data.dirty_bits &= ~DIRTY_BUFFER_DATA;
+            consumeBufferBits(ptr, DIRTY_BUFFER_DATA);
+        }
+        else if (padded)
+        {
+            if (arena) setBuffer(arena, at, map->buffer_base_index);
+            else       setBytes(padded, map->need, map->buffer_base_index);
+            consumeBufferBits(ptr, DIRTY_BUFFER_DATA);
         }
         else if (!writable && ptr->size < 4096 && ptr->data.mtl_data == NULL)
         {
@@ -1926,7 +3761,7 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
 
             setBytes(inline_len > 0 ? (const void *)(ptr->data.buffer_data + offset) : (const void *)&none,
                      (NSUInteger)(inline_len > 0 ? inline_len : sizeof none), map->buffer_base_index);
-            ptr->data.dirty_bits &= ~DIRTY_BUFFER_DATA;
+            consumeBufferBits(ptr, DIRTY_BUFFER_DATA);
         }
         else
         {
@@ -1940,6 +3775,7 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
     }
 
     [self fillPlainTable: list
+                   stage: -1
                 setBytes: ^(const void *b, NSUInteger l, NSUInteger i) { setBytes(b, l, i); }
                      use: ^(id<MTLResource> r) { [enc useResource: r usage: MTLResourceUsageRead
                                                            stages: object ? MTLRenderStageObject : MTLRenderStageMesh]; }];
@@ -1967,12 +3803,15 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
         mask &= coverage;
     }
 
-    [_currentRenderEncoder setFragmentBytes: &mask length: sizeof mask atIndex: MGL_SAMPLE_MASK_MSL_SLOT];
+    [self sendWord: mask stage: 1 index: MGL_SAMPLE_MASK_MSL_SLOT];
 }
 
 - (bool) bindFragmentBuffersToCurrentRenderEncoder
 {
     BufferMap *map;
+    // taken before this binder consumes anything: a serial another context
+    // moves while it runs must still be looked at
+    uint64_t serial_on_entry = mglBindSerialNow();
 
     ctx->stats.buffer_rebinds++;
     Buffer *ptr;
@@ -1980,15 +3819,22 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
     
     MTL_CHECK_RETURN_FALSE(_currentRenderEncoder, GL_INVALID_OPERATION);
 
+    // nothing is recorded while off, so the next shadowed binder starts from
+    // UNKNOWN
+    _shadowOn = bufferShadowable(ctx->state.program);
+    if (!_shadowOn)
+        [self forgetBufferShadow];
+
     [self bindSampleMask];
 
     [self bindPointCoordFlip];
+    [self standInForDeleted: &ctx->state.fragment_buffer_map_list];
 
     {
         uint32_t sizes[31];
 
         if (bufferSizesFor(ctx->state.program, _FRAGMENT_SHADER, &ctx->state.fragment_buffer_map_list, sizes))
-            [_currentRenderEncoder setFragmentBytes: sizes length: sizeof sizes atIndex: MGL_BUFFER_SIZES_MSL_SLOT];
+            [self sendSizes: sizes stage: 1];
     }
 
     for(int i=0; i<ctx->state.fragment_buffer_map_list.count; i++)
@@ -2013,28 +3859,39 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
 
         {
             GLubyte laid[4096];
-            size_t laid_len = metalUniformLayout(map, ptr, laid, sizeof laid);
+            size_t laid_len = metalUniformLayoutLength(map, ptr, sizeof laid);
 
             if (laid_len)
             {
-                [_currentRenderEncoder setFragmentBytes: laid length: laid_len atIndex: map->buffer_base_index];
-                ptr->data.dirty_bits &= ~DIRTY_BUFFER_DATA;
+                if (![self slot: 1 index: map->buffer_base_index holds: ptr offset: map->offset length: laid_len laid: true])
+                {
+                    metalUniformLayout(map, ptr, laid, sizeof laid);
+                    [self sendBytes: laid length: laid_len stage: 1 index: map->buffer_base_index
+                               from: ptr offset: map->offset laid: true];
+                }
                 continue;
             }
+
+            if ([self sendShortBlock: map buffer: ptr pad: laid stage: 1])
+                continue;
         }
 
         if (!writable && ptr->size < 4096 && ptr->data.mtl_data == NULL)
         {
             static const uint32_t none = 0;
 
-            [_currentRenderEncoder setFragmentBytes: inline_len > 0
-                                                ? (const void *)(ptr->data.buffer_data + offset)
-                                                : (const void *)&none
-                                             length:(NSUInteger)(inline_len > 0 ? inline_len : sizeof none)
-                                            atIndex:map->buffer_base_index];
+            if (inline_len > 0)
+            {
+                if (![self slot: 1 index: map->buffer_base_index holds: ptr offset: offset length: (size_t)inline_len laid: false])
+                    [self sendBytes: (const GLubyte *)ptr->data.buffer_data + offset length: (size_t)inline_len
+                              stage: 1 index: map->buffer_base_index from: ptr offset: offset laid: false];
+            }
+            else if (![self slot: 1 index: map->buffer_base_index holds: NULL offset: 0 length: 0 laid: false])
+                [self sendBytes: &none length: sizeof none stage: 1 index: map->buffer_base_index
+                           from: NULL offset: 0 laid: false];
 
             // clear buffer data dirty bits
-            ptr->data.dirty_bits &= ~DIRTY_BUFFER_DATA;
+            consumeBufferBits(ptr, DIRTY_BUFFER_DATA | DIRTY_BUFFER_ADDR);
         }
         else
         {
@@ -2044,13 +3901,17 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
 
             MTL_CHECK_RETURN_FALSE(buffer, GL_OUT_OF_MEMORY);
 
-            [_currentRenderEncoder setFragmentBuffer:buffer offset:offset atIndex:map->buffer_base_index];
+            [self sendBuffer: buffer offset: (NSUInteger)offset stage: 1 index: map->buffer_base_index];
         }
     }
 
     [self fillPlainTable: &ctx->state.fragment_buffer_map_list
+                   stage: 1
                 setBytes: ^(const void *b, NSUInteger l, NSUInteger i) { [self->_currentRenderEncoder setFragmentBytes: b length: l atIndex: i]; }
                      use: ^(id<MTLResource> r) { [self->_currentRenderEncoder useResource: r usage: MTLResourceUsageRead stages: MTLRenderStageFragment]; }];
+
+    _bufferBindPending &= ~2u;
+    _serialSeen[1] = serial_on_entry;
 
     return true;
 }
@@ -2128,6 +3989,15 @@ static bool isRGB32BufferFormat(GLenum f)
 
         id<MTLBuffer> wide = [_device newBufferWithLength: texels * 16 options: MTLResourceStorageModeShared];
         const uint8_t *src = (const uint8_t *)mtlbuf.contents + offset;
+
+        // a shader may write the buffer; a texel-fetch barrier then waits for it
+        ctx->rgb32_copy_live = true;
+
+        // a persistent coherent map is written with no GL call after it, so
+        // the next draw makes the copy again for as long as the map lives
+        if (buf->mapped && (buf->access_flags & (GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT | GL_MAP_WRITE_BIT)) ==
+                               (GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT | GL_MAP_WRITE_BIT))
+            _coherentCopyBound = true;
         uint8_t *dst = (uint8_t *)wide.contents;
 
         // the missing alpha reads as one
@@ -2187,6 +4057,36 @@ static bool isRGB32BufferFormat(GLenum f)
     return view;
 }
 
+// GL 4.6 section 8.17 lets a mutable texture hold a level of a size its mip
+// chain does not have; the texture is then incomplete. The Metal texture keeps
+// the chain's shape, so such a level stays in the CPU copy, and no copy into or
+// out of the Metal level may take its size from it.
+static bool levelFitsMetal(id<MTLTexture> texture, const Texture *tex, NSUInteger level, const TextureLevel *lvl)
+{
+    if (level >= texture.mipmapLevelCount || lvl->width != MAX(texture.width >> level, 1))
+        return false;
+
+    // a 1D array counts its layers in the level's height, the others in depth
+    if (tex->target != GL_TEXTURE_1D && tex->target != GL_TEXTURE_1D_ARRAY &&
+        (lvl->height ? lvl->height : 1) != MAX(texture.height >> level, 1))
+        return false;
+
+    // nor may an array level have more or fewer layers than Metal holds
+    switch (tex->target)
+    {
+        case GL_TEXTURE_3D:
+            return (lvl->depth ? lvl->depth : 1) == MAX(texture.depth >> level, 1);
+        case GL_TEXTURE_1D_ARRAY:
+            return (lvl->height ? lvl->height : 1) == texture.arrayLength;
+        case GL_TEXTURE_2D_ARRAY:
+            return (lvl->depth ? lvl->depth : 1) == texture.arrayLength;
+        case GL_TEXTURE_CUBE_MAP_ARRAY:
+            return (lvl->depth ? lvl->depth : 1) == texture.arrayLength * 6;
+    }
+
+    return true;
+}
+
 - (id<MTLTexture>) createMTLTextureFromGLTexture:(Texture *) tex
 {
     if (tex->target == GL_TEXTURE_BUFFER)
@@ -2198,12 +4098,6 @@ static bool isRGB32BufferFormat(GLenum f)
     // PROPER FIX: Enhanced pre-creation validation to prevent AGX driver issues
     if (!_device || !_commandQueue) {
         MGL_NSERR(@"MGL ERROR: Metal device or command queue not available for texture creation");
-        return nil;
-    }
-
-    // Check if we're in a recovery state that would make texture creation futile
-    if ([self shouldSkipGPUOperations]) {
-        MGL_NSINFO(@"MGL AGX: GPU operations temporarily suspended during recovery");
         return nil;
     }
 
@@ -2364,8 +4258,9 @@ static bool isRGB32BufferFormat(GLenum f)
 
     if (mipmapped)
     {
-        // as many as are actually defined, not as many as the chain could hold
-        tex_desc.mipmapLevelCount = tex->num_levels ? tex->num_levels : 1;
+        // as many as are actually defined, not as many as the chain could
+        // hold, and none past its end: a level kept there is in the CPU copy
+        tex_desc.mipmapLevelCount = MAX(MIN(tex->num_levels, tex->mipmap_levels), 1);
     }
 
     // Metal gives a 1D texture one level, however many GL asked for
@@ -2487,6 +4382,7 @@ static bool isRGB32BufferFormat(GLenum f)
 
         MTLRegion region;
 
+        ctx->stats.texture_refills++;
         _batchingUploads = true;
 
         for(int face=0; face<num_faces; face++)
@@ -2498,6 +4394,10 @@ static bool isRGB32BufferFormat(GLenum f)
                 // the old texture instead
                 if (tex->faces[face].levels[level].complete == false ||
                     tex->faces[face].levels[level].given_format != 0)
+                    continue;
+
+                // a level the chain has no room for stays in the CPU copy
+                if (!levelFitsMetal(texture, tex, (NSUInteger)level, &tex->faces[face].levels[level]))
                     continue;
 
                 width = tex->faces[face].levels[level].width;
@@ -2949,9 +4849,10 @@ static bool isRGB32BufferFormat(GLenum f)
                             MGL_NSINFO(@"MGL EMERGENCY: Creating dedicated command buffer for texture blit");
 
                             // Create a separate command buffer just for this emergency blit
-                            id<MTLCommandBuffer> emergencyCommandBuffer = [_commandQueue commandBuffer];
+                            id<MTLCommandBuffer> emergencyCommandBuffer = [[self workQueue] commandBuffer];
                             if (emergencyCommandBuffer) {
                                 id<MTLBlitCommandEncoder> blitEncoder = [emergencyCommandBuffer blitCommandEncoder];
+                                mglLabel(blitEncoder, @"MGL emergency texture fill");
                                 if (blitEncoder) {
                                     [blitEncoder copyFromBuffer:emergencyBuffer
                                                   sourceOffset:0
@@ -2965,7 +4866,11 @@ static bool isRGB32BufferFormat(GLenum f)
                                     [blitEncoder endEncoding];
 
                                     // Commit and wait for the dedicated emergency command buffer
-                                    [emergencyCommandBuffer commit];
+                                    ctx->stats.commits++;
+                                    [self commitSide: emergencyCommandBuffer];
+                                    _lastCommitted = emergencyCommandBuffer;
+                                    if (emergencyCommandBuffer.status < MTLCommandBufferStatusCompleted)
+                                        ctx->stats.gpu_waits++;
                                     [emergencyCommandBuffer waitUntilCompleted];
 
                                     MGL_NSINFO(@"MGL EMERGENCY SUCCESS: Checkerboard pattern blitted with dedicated buffer");
@@ -3306,7 +5211,10 @@ static bool isRGB32BufferFormat(GLenum f)
         _samplerCache = [NSMutableDictionary new];
     // a LOD range animated through every value should not keep them all
     if (_samplerCache.count >= 512)
+    {
         [_samplerCache removeAllObjects];
+        texShadowForget(_texShadow);
+    }
     _samplerCache[cache_key] = sampler;
 
     return sampler;
@@ -3434,14 +5342,66 @@ static bool isRGB32BufferFormat(GLenum f)
         return false;
 
     if (h->mtl_texture)
-        CFBridgingRelease(h->mtl_texture);
+        [self holdUntilDone: CFBridgingRelease(h->mtl_texture)];
 
     h->mtl_texture = (void *)CFBridgingRetain(use);
     h->mtl_base = tex->mtl_data;
-    ((MTLResourceID *)_bindlessTex.contents)[h->tex_slot] = use.gpuResourceID;
+    [self setBindlessSlot: h->tex_slot to: use.gpuResourceID];
     ctx->bindless.serial++;
 
     return true;
+}
+
+// Draws already recorded reach a handle's texture only through the encoder's
+// resource list, so the texture is kept until the work recorded so far is done
+- (void) holdUntilDone: (id) obj
+{
+    id<MTLCommandBuffer> cb = _currentCommandBuffer;
+
+    if (obj == nil || cb == nil || cb.status > MTLCommandBufferStatusEnqueued)
+        return;
+
+    [cb addCompletedHandler: ^(id<MTLCommandBuffer> done) { (void)obj; }];
+}
+
+// Draws already recorded read the table when they run. A slot one of them may
+// read changes in a copy, which the next draw binds; the old table goes when
+// the work recorded so far is done.
+- (void) setBindlessSlot: (GLuint) slot to: (MTLResourceID) rid
+{
+    MTLResourceID *table = (MTLResourceID *)_bindlessTex.contents;
+    static const MTLResourceID none;
+
+    if (_bindlessTexBound && memcmp(&table[slot], &none, sizeof none) != 0 &&
+        memcmp(&table[slot], &rid, sizeof rid) != 0)
+    {
+        NSUInteger len = _bindlessTex.length;
+        id<MTLBuffer> fresh = [self pooledBuffer: len options: MTLResourceStorageModeShared];
+
+        if (fresh == nil)
+            fresh = [_device newBufferWithLength: len options: MTLResourceStorageModeShared];
+        if (fresh)
+        {
+            memcpy(fresh.contents, table, len);
+            fresh.label = @"MGL bindless textures";
+            [self retireBuffer: _bindlessTex];
+            _bindlessTex = fresh;
+            _bindlessTexBound = false;
+            table = (MTLResourceID *)fresh.contents;
+        }
+        else
+        {
+            // no memory for a copy: the recorded work has to finish first
+            [self mtlFlush: ctx finish: true];
+        }
+    }
+
+    table[slot] = rid;
+}
+
+static bool isImageBufferType(GLenum gl_type)
+{
+    return gl_type == GL_IMAGE_BUFFER || gl_type == GL_INT_IMAGE_BUFFER || gl_type == GL_UNSIGNED_INT_IMAGE_BUFFER;
 }
 
 static bool usesBindless(Program *program, int first, int last)
@@ -3541,12 +5501,20 @@ static bool usesBindless(Program *program, int first, int last)
     MglBindlessSets *fs = &program->bindless[_FRAGMENT_SHADER];
 
     for (int i = 0; i < vs->count; i++)
+    {
         [_currentRenderEncoder setVertexBuffer: vs->is_sampler[i] ? _bindlessSmp : _bindlessTex
                                         offset: 0 atIndex: vs->slot[i]];
+        _bindlessTexBound |= !vs->is_sampler[i];
+        [self forgetBufferSlot: 0 index: vs->slot[i]];
+    }
 
     for (int i = 0; i < fs->count; i++)
+    {
         [_currentRenderEncoder setFragmentBuffer: fs->is_sampler[i] ? _bindlessSmp : _bindlessTex
                                           offset: 0 atIndex: fs->slot[i]];
+        _bindlessTexBound |= !fs->is_sampler[i];
+        [self forgetBufferSlot: 1 index: fs->slot[i]];
+    }
 
     [self useBindlessOn: _currentRenderEncoder render: true];
 }
@@ -3561,7 +5529,10 @@ static bool usesBindless(Program *program, int first, int last)
     MglBindlessSets *cs = &program->bindless[_COMPUTE_SHADER];
 
     for (int i = 0; i < cs->count; i++)
+    {
         [enc setBuffer: cs->is_sampler[i] ? _bindlessSmp : _bindlessTex offset: 0 atIndex: cs->slot[i]];
+        _bindlessTexBound |= !cs->is_sampler[i];
+    }
 
     [self useBindlessOn: enc render: false];
 }
@@ -3720,6 +5691,7 @@ static void formatChannels(Texture *tex, id<MTLTexture> base, MTLTextureSwizzle 
     tex->mtl_sample_view = (void *)CFBridgingRetain(view);
     tex->mtl_sample_base = (__bridge void *)base;
     tex->mtl_sample_key = key;
+    texShadowForget(_texShadow);
 
     return view;
 }
@@ -3776,6 +5748,7 @@ static void formatChannels(Texture *tex, id<MTLTexture> base, MTLTextureSwizzle 
 
         if (gl_sampler->mtl_data == NULL)
         {
+            texShadowForget(_texShadow);
             gl_sampler->mtl_data = (void *)CFBridgingRetain([self createMTLSamplerForTexParam: &gl_sampler->params
                                                                                        target: ptr->target]);
             gl_sampler->dirty_bits = 0;
@@ -3934,8 +5907,9 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
     // run at once in a command buffer of their own.
     [self flushCommandBuffer: true];
 
-    id<MTLCommandBuffer> cmd = [_commandQueue commandBuffer];
+    id<MTLCommandBuffer> cmd = [[self workQueue] commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    mglLabel(blit, @"MGL texture remake");
 
     if (!integer_storage)
         [blit copyFromTexture: old toTexture: remade];
@@ -3965,7 +5939,11 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
     }
 
     [blit endEncoding];
-    [cmd commit];
+    ctx->stats.commits++;
+    [self commitSide: cmd];
+    _lastCommitted = cmd;
+    if (cmd.status < MTLCommandBufferStatusCompleted)
+        ctx->stats.gpu_waits++;
     [cmd waitUntilCompleted];
 
     id<MTLTexture> use = integer_storage ? [remade newTextureViewWithPixelFormat: own] : remade;
@@ -3978,6 +5956,7 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
 
     CFBridgingRelease(tex->mtl_data);
     tex->mtl_data = (void *)CFBridgingRetain(use);
+    texShadowForget(_texShadow);
     if (format_views)
         tex->format_view = GL_TRUE;
 
@@ -4007,7 +5986,7 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
     if (base == nil)
         return nil;
 
-    if ((iu->tex->sparse && (iu->access != GL_READ_ONLY || atomic)) || isDepthFormat(base.pixelFormat))
+    if ((mglTexIsSparse(iu->tex) && (iu->access != GL_READ_ONLY || atomic)) || isDepthFormat(base.pixelFormat))
     {
         NSMutableDictionary *s = [self sparseShadowFor: base create: false];
 
@@ -4257,20 +6236,67 @@ static bool isCubeSampler(GLenum t)
     return false;
 }
 
-static MGLTexParam texParamFor(GLMContext ctx, const TextureParameter *p, GLenum sampler_type)
+// Metal's three border colours cover a float border of all zeros, or of
+// zeros or ones with alpha one; an integer texture needs the exact values
+static inline bool nativeBorder(const TextureParameter *p, GLenum sampler_type)
+{
+    const GLfloat *c = p->border_color;
+
+    return !isIntegerSampler(sampler_type) && !isUnsignedSampler(sampler_type) &&
+           ((c[0] == 0 && c[1] == 0 && c[2] == 0 && (c[3] == 0 || c[3] == 1)) ||
+            (c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == 1));
+}
+
+// The texture's or sampler's LOD bias plus, in a compatibility context, the
+// unit's (GL 4.6 compatibility 8.14.1, equation 8.9: biastexobj +
+// biastexunit, clamped together); the shader's own bias is added in the MSL
+static inline GLfloat lodBiasFor(GLMContext ctx, const TextureParameter *p, GLuint unit)
+{
+    GLfloat b = p->lod_bias;
+
+#ifdef MGL_COMPAT_CONTEXTS
+    if (__builtin_expect(ctx->compat != NULL, 0))
+        b += mglCompatUnitLodBias(ctx, unit);
+#else
+    (void)ctx;
+    (void)unit;
+#endif
+    return b;
+}
+
+// Whether sampling the texture tex through unit, with the sampler object so
+// if there is one, needs the texture-parameter wrapper: when texParamFor
+// gives a record the wrapper acts on (a bias, a border axis, the cube bit).
+// A slot with nothing bound gets a zero record, which needs nothing; an
+// incomplete texture is asked about as bound, and its wrapped function then
+// reads the zero record its stand-in is sent.
+static inline bool texWrapNeeded(GLMContext ctx, const Texture *tex, const Sampler *so, GLenum sampler_type,
+                                 GLuint unit)
+{
+    if (tex == NULL || __builtin_expect(ctx->test_tex_wrap_off, 0))
+        return false;
+
+    const TextureParameter *p = so ? &so->params : &tex->params;
+
+    if (lodBiasFor(ctx, p, unit) != 0.0f)
+        return true;
+    if (!ctx->state.caps.texture_cube_map_seamless && isCubeSampler(sampler_type))
+        return true;
+    if (p->wrap_s != GL_CLAMP_TO_BORDER && p->wrap_t != GL_CLAMP_TO_BORDER && p->wrap_r != GL_CLAMP_TO_BORDER)
+        return false;
+    return !nativeBorder(p, sampler_type);
+}
+
+static MGLTexParam texParamFor(GLMContext ctx, const TextureParameter *p, GLenum sampler_type, GLuint unit)
 {
     MGLTexParam tp = { 0 };
     GLfloat max = (GLfloat)ctx->state.var.max_texture_lod_bias;
     bool is_int = isIntegerSampler(sampler_type), is_uint = isUnsignedSampler(sampler_type);
-    const GLfloat *c = p->border_color;
+    GLfloat bias = lodBiasFor(ctx, p, unit);
 
-    tp.lod_bias = p->lod_bias > max ? max : (p->lod_bias < -max ? -max : p->lod_bias);
+    tp.lod_bias = bias > max ? max : (bias < -max ? -max : bias);
 
-    // Metal's three border colours cover a float border of all zeros, or of
-    // zeros or ones with alpha one; an integer texture needs the exact values
-    bool native = !is_int && !is_uint &&
-                  ((c[0] == 0 && c[1] == 0 && c[2] == 0 && (c[3] == 0 || c[3] == 1)) ||
-                   (c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == 1));
+    bool native = nativeBorder(p, sampler_type);
 
     if (!native)
     {
@@ -4300,6 +6326,21 @@ static MGLTexParam texParamFor(GLMContext ctx, const TextureParameter *p, GLenum
         tp.border |= 8u;
 
     return tp;
+}
+
+// the 2D-array image type of the same data kind, for a cube image the
+// shader holds as an array of its faces
+static GLenum imageCubeAsArrayType(GLenum t)
+{
+    switch (t)
+    {
+        case GL_INT_IMAGE_CUBE: case GL_INT_IMAGE_CUBE_MAP_ARRAY:
+            return GL_INT_IMAGE_2D_ARRAY;
+        case GL_UNSIGNED_INT_IMAGE_CUBE: case GL_UNSIGNED_INT_IMAGE_CUBE_MAP_ARRAY:
+            return GL_UNSIGNED_INT_IMAGE_2D_ARRAY;
+        default:
+            return GL_IMAGE_2D_ARRAY;
+    }
 }
 
 // Binds every texture and image a stage reads, each into the Metal slot
@@ -4348,11 +6389,22 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
     MGLTexParam params[MGL_TEX_PARAM_SLOTS];
     GLuint param_count = 0;
     bool wants_params = setParams && (program->spirv[stage].msl_flags & MGL_MSL_TEX_PARAMS);
+    // The sampled slots' records are read only by the wrapped function. A
+    // stage whose MSL fences the wrapper and that takes its plain function
+    // (the selection, read through selectedFor:compute:; a flip raises
+    // DIRTY_TEX_BINDING, which brings the binding back here) is sent none,
+    // unless a storage image needs its own record. Until then only what to
+    // make each record from is noted.
+    bool wrapped = !(program->spirv[stage].msl_flags & MGL_MSL_TEX_WRAP) ||
+                   ([self selectedFor: stage compute: stage == _COMPUTE_SHADER] & MGL_FN_TEX_WRAP);
+    struct { const TextureParameter *p; GLenum type; GLuint unit, slot; } sampled[MGL_TEX_PARAM_SLOTS];
+    struct { MGLTexParam tp; GLuint slot; } image_params[MGL_TEX_PARAM_SLOTS];
+    GLuint sampled_count = 0, image_count = 0;
     // page maps of sparse image units, sent after the params; a unit's
     // pad[1] says how many words on from its own entry its map starts
     GLuint pages[512], page_words = 0, page_slot[MGL_TEX_PARAM_SLOTS], page_at[MGL_TEX_PARAM_SLOTS], page_units = 0;
-
-    memset(params, 0, sizeof params);
+    // where the page map that has every page missing went, once one is needed
+    GLuint missing_at = (GLuint)-1;
 
     SpirvResourceList *samplers = &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE];
 
@@ -4381,7 +6433,21 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
             if (ptr && !mglTextureSamplingComplete(ptr, so ? &so->params : NULL))
                 ptr = NULL;
 
-            if (ptr && [self bindMTLTexture: ptr] && ptr->mtl_data)
+            bool ready = false;
+
+            // a view or a buffer texture looks at its source on every bind
+            if (ptr)
+            {
+                if (ptr->bound_pass != _texBindPass || ptr->dirty_bits || ptr->mtl_data == NULL ||
+                    ptr->params.mtl_data == NULL || ptr->view_of || ptr->target == GL_TEXTURE_BUFFER)
+                    ready = [self bindMTLTexture: ptr];
+                else
+                    ready = true;
+                if (ready && ptr->mtl_data)
+                    ptr->bound_pass = _texBindPass;
+            }
+
+            if (ready && ptr->mtl_data)
                 texture = [self samplingTexture: ptr from: (__bridge id<MTLTexture>)(ptr->mtl_data)];
 
             // GL reads an unbound or unusable sampler as black; Metal wants
@@ -4392,6 +6458,13 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
                 setTexture(texture ? texture : [self incompleteTexture], res->msl_index + e);
                 setSampler(table_len ? [self tableSamplerForUnit: unit texture: NULL] : [self incompleteSampler],
                            res->msl_sampler_index + e);
+
+                // the shader still reads this slot's parameters, so they are
+                // sent, as zero: no border, no bias
+                GLuint stand_slot = res->msl_index + (GLuint)e;
+
+                if (wants_params && stand_slot < MGL_TEX_PARAM_SLOTS && stand_slot + 1 > param_count)
+                    param_count = stand_slot + 1;
                 continue;
             }
 
@@ -4401,9 +6474,12 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
 
             GLuint slot = res->msl_index + (GLuint)e;
 
-            if (wants_params && slot < MGL_TEX_PARAM_SLOTS)
+            if (wants_params && wrapped && slot < MGL_TEX_PARAM_SLOTS)
             {
-                params[slot] = texParamFor(ctx, so ? &so->params : &ptr->params, res->gl_type);
+                sampled[sampled_count].p = so ? &so->params : &ptr->params;
+                sampled[sampled_count].type = res->gl_type;
+                sampled[sampled_count].unit = (GLuint)unit;
+                sampled[sampled_count++].slot = slot;
                 if (slot + 1 > param_count)
                     param_count = slot + 1;
             }
@@ -4429,12 +6505,17 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
             ImageUnit *iu = &STATE(image_units[binding]);
             id<MTLTexture> texture = nil;
 
-            if (iu->tex && mglImageUnitValid(iu->tex, iu->level) &&
+            if (iu->tex && mglImageUnitValid(iu) &&
                 ((iu->tex->mtl_data && !iu->tex->view_of) || [self bindMTLTexture: iu->tex]))
                 texture = [self imageTexture: iu cubeAsArray: res->cube_as_array atomic: res->atomic];
 
-            if (texture == nil)
-                texture = [self dummyTextureForGLType: res->cube_as_array ? GL_IMAGE_2D_ARRAY : res->gl_type];
+            bool stand_in = texture == nil;
+
+            if (stand_in && isImageBufferType(res->gl_type))
+                texture = [self imageBufferStandIn: res->gl_type];
+            else if (stand_in)
+                texture = [self dummyTextureForGLType: res->cube_as_array ? imageCubeAsArrayType(res->gl_type)
+                                                                          : res->gl_type];
 
             if (texture)
                 setTexture(texture, res->msl_index + e);
@@ -4449,9 +6530,31 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
                 tp.pad[0] = iu->tex && iu->tex->samples > 1 && texture.textureType == MTLTextureType2DArray
                           ? iu->tex->samples : 1;
 
-                if (iu->tex && iu->tex->sparse && page_units < MGL_TEX_PARAM_SLOTS)
+                // nothing valid on the unit: every texel of the stand-in is
+                // a missing page, so loads read zero and stores do nothing
+                if (stand_in && page_units < MGL_TEX_PARAM_SLOTS &&
+                    page_words + 8 <= sizeof pages / sizeof pages[0])
                 {
-                    size_t n = mglSparseUnitPages(ctx, iu->tex, iu->level, iu->layered ? 0 : (GLuint)MAX(iu->layer, 0),
+                    if (missing_at == (GLuint)-1)
+                    {
+                        static const GLuint none[8] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 2, 2, 2, 0, 0 };
+
+                        memcpy(pages + page_words, none, sizeof none);
+                        missing_at = page_words;
+                        page_words += 8;
+                    }
+                    page_slot[page_units] = slot;
+                    page_at[page_units++] = missing_at;
+                }
+                else if (iu->tex && mglTexIsSparse(iu->tex) && page_units < MGL_TEX_PARAM_SLOTS)
+                {
+                    // a view's pages are its root's, from the view's first
+                    // level and layer on
+                    Texture *pt = iu->tex->view_of ? iu->tex->view_of : iu->tex;
+                    GLuint lv = iu->tex->view_of ? iu->tex->view_min_level : 0;
+                    GLuint ly = iu->tex->view_of ? iu->tex->view_min_layer : 0;
+                    size_t n = mglSparseUnitPages(ctx, pt, (GLint)lv + iu->level,
+                                                  ly + (iu->layered ? 0 : (GLuint)MAX(iu->layer, 0)),
                                                   pages + page_words, sizeof pages / sizeof pages[0] - page_words);
 
                     if (n)
@@ -4461,16 +6564,28 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
                         page_words += (GLuint)n;
                     }
                 }
-                params[slot] = tp;
+                image_params[image_count].tp = tp;
+                image_params[image_count++].slot = slot;
                 if (slot + 1 > param_count)
                     param_count = slot + 1;
             }
         }
     }
 
+    // the plain function reads no record, so with no image record either
+    // none is made or sent: the CPU side of the plain function's saving
+    if (!wrapped && image_count == 0)
+        wants_params = false;
+
     if (wants_params)
     {
         size_t head = sizeof(MGLTexParam) * (param_count ? param_count : 1);
+
+        memset(params, 0, head);
+        for (GLuint k = 0; k < sampled_count; k++)
+            params[sampled[k].slot] = texParamFor(ctx, sampled[k].p, sampled[k].type, sampled[k].unit);
+        for (GLuint k = 0; k < image_count; k++)
+            params[image_params[k].slot] = image_params[k].tp;
 
         if (page_units && head + page_words * sizeof(GLuint) <= 4096)
         {
@@ -4482,6 +6597,14 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
             memcpy(blob, params, head);
             memcpy(blob + head, pages, page_words * sizeof(GLuint));
             setParams(blob, head + page_words * sizeof(GLuint));
+        }
+        else if (__builtin_expect(ctx->test_poison_tex_params, 0))
+        {
+            GLubyte blob[sizeof params];
+
+            memset(blob, 0xFF, sizeof blob);
+            memcpy(blob, params, head);
+            setParams(blob, sizeof blob);
         }
         else
             setParams(params, head);
@@ -4517,18 +6640,20 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
                                 setParams: ^(const void *p, NSUInteger n) { [self->_currentRenderEncoder setObjectBytes: p length: n atIndex: MGL_VERTEX_TEX_PARAM_MSL_SLOT]; }
                                setTable: ^(const void *p, NSUInteger n, id<MTLResource> __unsafe_unretained *u, NSUInteger c) { [self->_currentRenderEncoder setObjectBytes: p length: n atIndex: MGL_TEX_TABLE_MSL_SLOT]; [self->_currentRenderEncoder useResources: u count: c usage: MTLResourceUsageRead stages: MTLRenderStageObject]; }];
 
+    // the vertex and fragment slots are shadowed: one already holding what
+    // it should is not sent again
     if (stage == _VERTEX_SHADER)
         return [self bindTexturesForStage: stage
-                               setTexture: ^(id<MTLTexture> t, NSUInteger i) { [self->_currentRenderEncoder setVertexTexture: t atIndex: i]; }
-                               setSampler: ^(id<MTLSamplerState> s, NSUInteger i) { [self->_currentRenderEncoder setVertexSamplerState: s atIndex: i]; }
-                                setParams: ^(const void *p, NSUInteger n) { [self->_currentRenderEncoder setVertexBytes: p length: n atIndex: MGL_VERTEX_TEX_PARAM_MSL_SLOT]; }
-                               setTable: ^(const void *p, NSUInteger n, id<MTLResource> __unsafe_unretained *u, NSUInteger c) { [self->_currentRenderEncoder setVertexBytes: p length: n atIndex: MGL_TEX_TABLE_MSL_SLOT]; [self->_currentRenderEncoder useResources: u count: c usage: MTLResourceUsageRead stages: MTLRenderStageVertex]; }];
+                               setTexture: ^(id<MTLTexture> t, NSUInteger i) { [self sendTexture: t stage: 0 index: i]; }
+                               setSampler: ^(id<MTLSamplerState> s, NSUInteger i) { [self sendSampler: s stage: 0 index: i]; }
+                                setParams: ^(const void *p, NSUInteger n) { [self sendTexParams: p length: n stage: 0]; }
+                               setTable: ^(const void *p, NSUInteger n, id<MTLResource> __unsafe_unretained *u, NSUInteger c) { [self->_currentRenderEncoder setVertexBytes: p length: n atIndex: MGL_TEX_TABLE_MSL_SLOT]; [self forgetBufferSlot: 0 index: MGL_TEX_TABLE_MSL_SLOT]; [self->_currentRenderEncoder useResources: u count: c usage: MTLResourceUsageRead stages: MTLRenderStageVertex]; }];
 
     return [self bindTexturesForStage: stage
-                           setTexture: ^(id<MTLTexture> t, NSUInteger i) { [self->_currentRenderEncoder setFragmentTexture: t atIndex: i]; }
-                           setSampler: ^(id<MTLSamplerState> s, NSUInteger i) { [self->_currentRenderEncoder setFragmentSamplerState: s atIndex: i]; }
-                            setParams: ^(const void *p, NSUInteger n) { [self->_currentRenderEncoder setFragmentBytes: p length: n atIndex: MGL_TEX_PARAM_MSL_SLOT]; }
-                               setTable: ^(const void *p, NSUInteger n, id<MTLResource> __unsafe_unretained *u, NSUInteger c) { [self->_currentRenderEncoder setFragmentBytes: p length: n atIndex: MGL_TEX_TABLE_MSL_SLOT]; [self->_currentRenderEncoder useResources: u count: c usage: MTLResourceUsageRead stages: MTLRenderStageFragment]; }];
+                           setTexture: ^(id<MTLTexture> t, NSUInteger i) { [self sendTexture: t stage: 1 index: i]; }
+                           setSampler: ^(id<MTLSamplerState> s, NSUInteger i) { [self sendSampler: s stage: 1 index: i]; }
+                            setParams: ^(const void *p, NSUInteger n) { [self sendTexParams: p length: n stage: 1]; }
+                               setTable: ^(const void *p, NSUInteger n, id<MTLResource> __unsafe_unretained *u, NSUInteger c) { [self->_currentRenderEncoder setFragmentBytes: p length: n atIndex: MGL_TEX_TABLE_MSL_SLOT]; [self forgetBufferSlot: 1 index: MGL_TEX_TABLE_MSL_SLOT]; [self->_currentRenderEncoder useResources: u count: c usage: MTLResourceUsageRead stages: MTLRenderStageFragment]; }];
 }
 
 // The stages MGL runs as compute passes, or through another stage's slot,
@@ -4537,6 +6662,7 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
 // tessellating.
 - (void) bindTexturesForStage: (int) stage toCompute: (id<MTLComputeCommandEncoder>) enc
 {
+    _texBindPass++;
     [self bindTexturesForStage: stage
                     setTexture: ^(id<MTLTexture> t, NSUInteger i) { [enc setTexture: t atIndex: i]; }
                     setSampler: ^(id<MTLSamplerState> s, NSUInteger i) { [enc setSamplerState: s atIndex: i]; }
@@ -4546,15 +6672,20 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
 
 - (void) bindTexturesForStageAsVertex: (int) stage
 {
+    _texBindPass++;
+    // writes the vertex stage's texture slots behind the shadow's back
+    texShadowForget(_texShadow);
     [self bindTexturesForStage: stage
                     setTexture: ^(id<MTLTexture> t, NSUInteger i) { [self->_currentRenderEncoder setVertexTexture: t atIndex: i]; }
                     setSampler: ^(id<MTLSamplerState> s, NSUInteger i) { [self->_currentRenderEncoder setVertexSamplerState: s atIndex: i]; }
-                     setParams: ^(const void *p, NSUInteger n) { [self->_currentRenderEncoder setVertexBytes: p length: n atIndex: MGL_VERTEX_TEX_PARAM_MSL_SLOT]; }
-                               setTable: ^(const void *p, NSUInteger n, id<MTLResource> __unsafe_unretained *u, NSUInteger c) { [self->_currentRenderEncoder setVertexBytes: p length: n atIndex: MGL_TEX_TABLE_MSL_SLOT]; [self->_currentRenderEncoder useResources: u count: c usage: MTLResourceUsageRead stages: MTLRenderStageVertex]; }];
+                     setParams: ^(const void *p, NSUInteger n) { [self->_currentRenderEncoder setVertexBytes: p length: n atIndex: MGL_VERTEX_TEX_PARAM_MSL_SLOT]; [self forgetBufferSlot: 0 index: MGL_VERTEX_TEX_PARAM_MSL_SLOT]; }
+                               setTable: ^(const void *p, NSUInteger n, id<MTLResource> __unsafe_unretained *u, NSUInteger c) { [self->_currentRenderEncoder setVertexBytes: p length: n atIndex: MGL_TEX_TABLE_MSL_SLOT]; [self forgetBufferSlot: 0 index: MGL_TEX_TABLE_MSL_SLOT]; [self->_currentRenderEncoder useResources: u count: c usage: MTLResourceUsageRead stages: MTLRenderStageVertex]; }];
 }
 
 - (bool) bindTexturesToCurrentRenderEncoder
 {
+    _texBindPass++;
+
     if (mglProgramIsMesh(ctx->state.program))
     {
         if (![self bindTexturesForStage: _MESH_SHADER] || ![self bindTexturesForStage: _TASK_SHADER])
@@ -4594,7 +6725,7 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
     bool is1D = t.textureType == MTLTextureType1D || t.textureType == MTLTextureType1DArray;
     bool cube = t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray;
     NSUInteger slices = t.arrayLength * (cube ? 6 : 1);
-    id<MTLCommandBuffer> cb = [_commandQueue commandBuffer];
+    id<MTLCommandBuffer> cb = [[self workQueue] commandBuffer];
 
     if ((t.usage & MTLTextureUsageRenderTarget) && !is1D)
     {
@@ -4652,7 +6783,18 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
         NSUInteger row_bytes = ((t.width + bw - 1) / bw) * d->bytes_per_block;
         id<MTLBuffer> zeros = [_device newBufferWithLength: MAX(band_bytes, row_bytes)
                                                    options: MTLResourceStorageModePrivate];
+
+        // the zeros are a courtesy: GL leaves storage without data undefined,
+        // and a nil source would take the blit, and the process, down with it
+        if (zeros == nil)
+        {
+            MGL_NSERR(@"MGL: no buffer to zero a new %lux%lu texture with; it is left as Metal made it",
+                      (unsigned long)t.width, (unsigned long)t.height);
+            return;
+        }
+
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        mglLabel(blit, @"MGL zero fill");
 
         [blit fillBuffer: zeros range: NSMakeRange(0, zeros.length) value: 0];
 
@@ -4685,7 +6827,9 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
     else
         return;
 
-    [cb commit];
+    ctx->stats.commits++;
+    [self commitSide: cb];
+    _lastCommitted = cb;
 }
 
 // Metal resolves a multisample texture by ending a render pass on it, so a
@@ -4721,6 +6865,20 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
          "                         constant int2 &k [[buffer(0)]]) {\n"
          "    uint2 at = uint2(int2(in.pos.xy) + k);\n"
          "    ODS o; o.depth = d.read(at); o.stencil = s.read(at).r; return o;\n"
+         "}\n"
+         // a multisample source, read per sample (sample 0 into a single-sample image)
+         "fragment OD mgl_fill_d_ms(VOut in [[stage_in]], uint i [[sample_id]], depth2d_ms<float> d [[texture(0)]],\n"
+         "                          constant int2 &k [[buffer(0)]]) {\n"
+         "    OD o; o.depth = d.read(uint2(int2(in.pos.xy) + k), i); return o;\n"
+         "}\n"
+         "fragment OS mgl_fill_s_ms(VOut in [[stage_in]], uint i [[sample_id]], texture2d_ms<uint> s [[texture(1)]],\n"
+         "                          constant int2 &k [[buffer(0)]]) {\n"
+         "    OS o; o.stencil = s.read(uint2(int2(in.pos.xy) + k), i).r; return o;\n"
+         "}\n"
+         "fragment ODS mgl_fill_ds_ms(VOut in [[stage_in]], uint i [[sample_id]], depth2d_ms<float> d [[texture(0)]],\n"
+         "                            texture2d_ms<uint> s [[texture(1)]], constant int2 &k [[buffer(0)]]) {\n"
+         "    uint2 at = uint2(int2(in.pos.xy) + k);\n"
+         "    ODS o; o.depth = d.read(at, i); o.stencil = s.read(at, i).r; return o;\n"
          "}\n";
     static id<MTLLibrary> lib = nil;
 
@@ -4748,8 +6906,9 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
 
     pd.vertexFunction = [lib newFunctionWithName: @"mgl_fill_vs"];
-    pd.fragmentFunction = [lib newFunctionWithName: do_depth && do_stencil ? @"mgl_fill_ds"
-                                                   : do_depth ? @"mgl_fill_d" : @"mgl_fill_s"];
+    NSString *fn = do_depth && do_stencil ? @"mgl_fill_ds" : do_depth ? @"mgl_fill_d" : @"mgl_fill_s";
+
+    pd.fragmentFunction = [lib newFunctionWithName: src.sampleCount > 1 ? [fn stringByAppendingString: @"_ms"] : fn];
     pd.depthAttachmentPixelFormat = has_depth ? dst.pixelFormat : MTLPixelFormatInvalid;
     pd.stencilAttachmentPixelFormat = has_stencil ? dst.pixelFormat : MTLPixelFormatInvalid;
     pd.rasterSampleCount = dst.sampleCount;
@@ -4782,11 +6941,54 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
 
     id<MTLDepthStencilState> dss = [_device newDepthStencilStateWithDescriptor: dsd];
 
-    [self endRenderEncoding];
-    [self endComputeEncoding];
+    // The stencil of a combined format is read through an X32_Stencil8 view,
+    // which needs the image made for views. From one that was not, the region
+    // the fill reads -- level 0, slice 0, (sx, sy) on -- is copied into a twin
+    // that is, at the same place, and the twin is viewed. The twin has one
+    // level and slice and reaches only as far as the region (a texture copy,
+    // which Metal allows between images of one format and sample count).
+    id<MTLTexture> stencil_view = nil;
 
-    if ([self liveCommandBuffer] == nil)
-        return false;
+    if (do_stencil)
+    {
+        id<MTLTexture> viewable = src;
+
+        if (src.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 && !(src.usage & MTLTextureUsagePixelFormatView))
+        {
+            NSUInteger rw = MIN(sx + w, src.width), rh = MIN(sy + h, src.height);
+
+            if (rw <= sx || rh <= sy)
+                return true;
+
+            MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+
+            td.textureType = src.sampleCount > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
+            td.pixelFormat = src.pixelFormat;
+            td.width = rw;
+            td.height = rh;
+            td.sampleCount = src.sampleCount;
+            td.storageMode = MTLStorageModePrivate;
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+            viewable = [_device newTextureWithDescriptor: td];
+
+            id<MTLBlitCommandEncoder> blit = viewable ? [self newBlitEncoderLeavingClears] : nil;
+
+            if (blit == nil)
+                return false;
+
+            [blit copyFromTexture: src sourceSlice: 0 sourceLevel: 0 sourceOrigin: MTLOriginMake(sx, sy, 0)
+                       sourceSize: MTLSizeMake(rw - sx, rh - sy, 1)
+                        toTexture: viewable destinationSlice: 0 destinationLevel: 0
+                destinationOrigin: MTLOriginMake(sx, sy, 0)];
+            [blit endEncoding];
+        }
+
+        stencil_view = src.pixelFormat != MTLPixelFormatDepth32Float_Stencil8 ? src :
+                       [viewable newTextureViewWithPixelFormat: MTLPixelFormatX32_Stencil8];
+
+        if (stencil_view == nil)
+            return false;
+    }
 
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
 
@@ -4804,21 +7006,12 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
         pass.stencilAttachment.storeAction = MTLStoreActionStore;
     }
 
-    id<MTLRenderCommandEncoder> enc = [_currentCommandBuffer renderCommandEncoderWithDescriptor: pass];
+    id<MTLRenderCommandEncoder> enc = [self newPassEncoder: pass];
 
     if (enc == nil)
         return false;
 
     int k[2] = { (int)sx - (int)dx, (int)sy - (int)dy };
-    id<MTLTexture> stencil_view = nil;
-
-    if (do_stencil)
-    {
-        MTLPixelFormat sf = src.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLPixelFormatX32_Stencil8
-                          : src.pixelFormat;
-
-        stencil_view = sf == src.pixelFormat ? src : [src newTextureViewWithPixelFormat: sf];
-    }
 
     [enc setRenderPipelineState: pso];
     [enc setDepthStencilState: dss];
@@ -4850,6 +7043,10 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
     desc.storageMode = MTLStorageModePrivate;
     desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 
+    // the stencil of a combined format is read through an X32_Stencil8 view
+    if (src.pixelFormat == MTLPixelFormatDepth32Float_Stencil8)
+        desc.usage |= MTLTextureUsagePixelFormatView;
+
     bool is_depth = mtlFormatIsDepth(src.pixelFormat);
     bool is_stencil = mtlFormatIsStencil(src.pixelFormat);
     GLenum kind = mglFormatComponentType(mglFormatDescForMetal((uint16_t)src.pixelFormat)->gl_format);
@@ -4861,12 +7058,6 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
     id<MTLTexture> dst = [_device newTextureWithDescriptor: desc];
 
     if (dst == nil)
-        return nil;
-
-    [self endRenderEncoding];
-    [self endComputeEncoding];
-
-    if ([self liveCommandBuffer] == nil)
         return nil;
 
     // GL resolves an integer image by taking one sample; Metal has no
@@ -4927,8 +7118,7 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
             pass.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
         }
 
-        id<MTLRenderCommandEncoder> enc =
-            [_currentCommandBuffer renderCommandEncoderWithDescriptor: pass];
+        id<MTLRenderCommandEncoder> enc = [self newPassEncoder: pass];
 
         if (enc == nil)
             return nil;
@@ -5037,7 +7227,81 @@ static MTLColorWriteMask writeMaskFor(MTLPixelFormat f, MTLColorWriteMask m)
     if (tex == NULL || ![self bindMTLTexture: tex] || tex->mtl_data == NULL)
         return nil;
 
+    // glBlitFramebuffer's attachments
+    [self settleAtomicsOf: tex];
+
     return [self attachmentView: a texture: tex plane: plane];
+}
+
+// GL_LEFT and GL_FRONT_AND_BACK on the double-buffered window: a draw writes
+// both colour buffers, BACK at attachment 0 and FRONT at attachment 1, with
+// the fragment variant copying the shader's colour 0 to colour 1
+- (bool) drawsBothWindowBuffers
+{
+    GLenum b = STATE(default_draw_buffer);
+
+    return ctx->state.framebuffer == NULL && !ctx->present_on_flush && (b == GL_LEFT || b == GL_FRONT_AND_BACK);
+}
+
+// The fragment stage for a draw: the variant writing both window buffers
+// when the draw does and the shader has a colour to copy, else plain
+- (Spirv *) fragmentFor: (Program *) p plain: (Spirv *) plain
+{
+    if (plain && p && [self drawsBothWindowBuffers] && mglBuildBothBuffersFragment(ctx, p) &&
+        [self buildStageFunction: &p->fs_both] && p->fs_both.mtl_function)
+        return &p->fs_both;
+
+    return plain;
+}
+
+// The window colour buffer a draw or read buffer names, -1 for none. The
+// window is mono: the left buffers are FRONT and BACK. LEFT and FRONT_AND_BACK
+// read the front one (GL 4.6 18.2.1); drawing, they write both buffers, of
+// which a draw reaches the back one (only clears and blits write both).
+- (int) defaultSlotFor: (GLenum) b reading: (bool) reading
+{
+    switch (b)
+    {
+        case GL_FRONT: case GL_FRONT_LEFT:
+            return _FRONT;
+        // glDrawBuffers takes BACK on a single-buffered context, where it
+        // means the one (front) buffer
+        case GL_BACK: case GL_BACK_LEFT: case GL_COLOR_ATTACHMENT0:
+            return ctx->present_on_flush ? _FRONT : _BACK;
+        case GL_LEFT: case GL_FRONT_AND_BACK:
+            return reading || ctx->present_on_flush ? _FRONT : _BACK;
+        default:
+            return -1;
+    }
+}
+
+// One of the window's colour buffers, made, or remade at the window's size,
+// the way a draw into it would
+- (id<MTLTexture>) defaultBuffer: (int) slot
+{
+    if (![self drawBufferSizeMatches: slot])
+    {
+        if (_lastDefaultTarget == _drawBuffers[slot].drawbuffer)
+            _lastDefaultTarget = nil;
+        _drawBuffers[slot].drawbuffer = nil;
+        // a FRONT made anew is not the image the present queue holds
+        if (slot == _FRONT)
+            _frontQueued = false;
+    }
+
+    if (_drawBuffers[slot].drawbuffer == nil)
+    {
+        id<MTLTexture> t = [self newDrawBuffer: ctx->pixel_format.mtl_pixel_format isDepthStencil: false];
+
+        if (t == nil)
+            return nil;
+
+        _drawBuffers[slot].drawbuffer = t;
+        _drawBuffers[slot].width = (GLuint)t.width;
+        _drawBuffers[slot].height = (GLuint)t.height;
+    }
+
+    return _drawBuffers[slot].drawbuffer;
 }
 
 // The default framebuffer's colour image: the window's, or MGL's own when
@@ -5060,30 +7324,19 @@ static MTLColorWriteMask writeMaskFor(MTLPixelFormat f, MTLColorWriteMask m)
                 return nil;
 
             _drawBuffers[i].drawbuffer = t;
-            _drawBuffers[i].depthbuffer = nil;
-            _drawBuffers[i].stencilbuffer = nil;
             _drawBuffers[i].width = (GLuint)t.width;
             _drawBuffers[i].height = (GLuint)t.height;
             _lastDefaultTarget = t;
+            if (i == _FRONT)
+                _frontQueued = false;
         }
     }
 
     if (_lastDefaultTarget != nil)
         return _lastDefaultTarget;
 
-    if (_drawBuffers[_BACK].drawbuffer == nil)
-    {
-        id<MTLTexture> t = [self newDrawBuffer: ctx->pixel_format.mtl_pixel_format isDepthStencil: false];
-
-        if (t == nil)
-            return nil;
-
-        _drawBuffers[_BACK].drawbuffer = t;
-        _drawBuffers[_BACK].width = (GLuint)t.width;
-        _drawBuffers[_BACK].height = (GLuint)t.height;
-    }
-
-    _lastDefaultTarget = _drawBuffers[_BACK].drawbuffer;
+    // nothing drawn yet: the buffer a draw would write
+    _lastDefaultTarget = [self defaultBuffer: ctx->present_on_flush ? _FRONT : _BACK];
 
     return _lastDefaultTarget;
 }
@@ -5097,25 +7350,28 @@ static MTLColorWriteMask writeMaskFor(MTLPixelFormat f, MTLColorWriteMask m)
     if (colour == nil || f == MTLPixelFormatInvalid)
         return nil;
 
-    // the buffer the window last drew into, front or back
-    int which = _BACK;
+    return [self windowDepthStencil: stencil width: colour.width height: colour.height];
+}
 
-    for (int i = 0; i < _MAX_DRAW_BUFFERS; i++)
-        if (_drawBuffers[i].drawbuffer == colour)
-            which = i;
+// The window's one depth (or stencil) buffer, shared by its colour buffers
+// and kept across swaps; made again only when the window's size changes
+- (id<MTLTexture>) windowDepthStencil: (bool) stencil width: (NSUInteger) w height: (NSUInteger) h
+{
+    MTLPixelFormat f = stencil ? ctx->stencil_format.mtl_pixel_format : ctx->depth_format.mtl_pixel_format;
+    id<MTLTexture> t = stencil ? _windowStencil : _windowDepth;
 
-    id<MTLTexture> t = stencil ? _drawBuffers[which].stencilbuffer : _drawBuffers[which].depthbuffer;
+    if (f == MTLPixelFormatInvalid)
+        return nil;
 
-    if (t == nil)
-    {
-        t = [self newDrawBufferWithCustomSize: f isDepthStencil: true
-                                   customSize: CGSizeMake(colour.width, colour.height)];
+    if (t && t.width == w && t.height == h)
+        return t;
 
-        if (stencil)
-            _drawBuffers[which].stencilbuffer = t;
-        else
-            _drawBuffers[which].depthbuffer = t;
-    }
+    t = [self newDrawBufferWithCustomSize: f isDepthStencil: true customSize: CGSizeMake(w, h)];
+
+    if (stencil)
+        _windowStencil = t;
+    else
+        _windowDepth = t;
 
     return t;
 }
@@ -5210,7 +7466,13 @@ static void readableSpan(long s0, long sw, long d0, long dw, long size, long *c0
         NSUInteger readplane = 0;
 
         if (readfbo == NULL)
-            readtexid = [self defaultSurface];
+        {
+            int rs = [self defaultSlotFor: STATE(default_read_buffer) reading: true];
+
+            readtexid = rs < 0 ? nil : [self defaultBuffer: rs];
+            if (rs == _BACK)
+                [self payBackDebt];
+        }
         else
         {
             // GL starts a user framebuffer reading from attachment 0
@@ -5222,13 +7484,9 @@ static void readableSpan(long s0, long sw, long d0, long dw, long size, long *c0
             readtexid = [self blitImage: getFBOAttachment(ctx, readfbo, read_from) plane: &readplane];
         }
 
-        // A framebuffer object with no colour image to read leaves the colour
-        // bit out of the blit, GL 4.6 18.3.1; depth and stencil still go
-        if (readtexid == nil && readfbo == NULL)
-        {
-            ctx->error_func(ctx, __FUNCTION__, GL_INVALID_FRAMEBUFFER_OPERATION);
-            return;
-        }
+        // No colour image to read (a framebuffer object without one, or the
+        // window's read buffer GL_NONE) leaves the colour bit out of the blit,
+        // GL 4.6 18.3.1; depth and stencil still go
 
         // GL blits out of a multisampled framebuffer by resolving
         if (readtexid && readtexid.sampleCount > 1)
@@ -5262,14 +7520,64 @@ static void readableSpan(long s0, long sw, long d0, long dw, long size, long *c0
                                                                   MTLTextureSwizzleBlue, MTLTextureSwizzleOne)] ?: readtexid;
         }
 
-        // every draw buffer receives the same copy
-        for (int k = 0; readtexid && k < (drawfbo ? MAX_COLOR_ATTACHMENTS : 1); k++)
+        // every draw buffer receives the same copy; the window's GL_NONE is
+        // none of its buffers, LEFT and FRONT_AND_BACK are both of them
+        int window[2], windows = 0;
+
+        if (drawfbo == NULL)
+        {
+            GLenum db = STATE(default_draw_buffer);
+            int ds = [self defaultSlotFor: db reading: false];
+
+            if (ds >= 0 && (db == GL_LEFT || db == GL_FRONT_AND_BACK) && ds == _BACK)
+                window[windows++] = _FRONT;
+            if (ds >= 0)
+                window[windows++] = ds;
+        }
+
+        // a blit that overwrites every pixel of BACK makes the frame it owes
+        // moot: GL 4.6 18.3.1, a blit writes each destination pixel it covers
+        // whatever the write masks, so only the scissor and the part of the
+        // source that can be read limit what it covers. The debt is dropped
+        // only once the blit into BACK has been encoded: one that fails leaves
+        // it, to be paid as before
+        id<MTLTexture> back = _drawBuffers[_BACK].drawbuffer;
+        bool covers = false;
+
+        if (_backOwes && drawfbo == NULL && readtexid && back && windows && window[windows - 1] == _BACK)
+        {
+            long cx0, cx1, cy0, cy1;
+
+            readableSpan(srcX0, sw, dstX0, dw, (long)readtexid.width, &cx0, &cx1);
+            readableSpan(srcY0, sh, dstY0, dh, (long)readtexid.height, &cy0, &cy1);
+            if (ctx->state.caps.scissor_test)
+            {
+                cx0 = MAX(cx0, (long)ctx->state.scissor[0].x);
+                cy0 = MAX(cy0, (long)ctx->state.scissor[0].y);
+                cx1 = MIN(cx1, (long)ctx->state.scissor[0].x + ctx->state.scissor[0].width);
+                cy1 = MIN(cy1, (long)ctx->state.scissor[0].y + ctx->state.scissor[0].height);
+            }
+            covers = cx0 <= 0 && cy0 <= 0 && cx1 >= (long)back.width && cy1 >= (long)back.height;
+        }
+
+        for (int k = 0; readtexid && k < (drawfbo ? MAX_COLOR_ATTACHMENTS : windows); k++)
         {
             id<MTLTexture> drawtexid = nil;
             NSUInteger drawplane = 0;
 
             if (drawfbo == NULL)
-                drawtexid = [self defaultSurface];
+            {
+                // BACK takes the frame shown before either buffer changes,
+                // unless this blit writes all of it
+                if (!covers)
+                    [self payBackDebt];
+                // what the blit writes into BACK is kept
+                if (window[k] == _BACK)
+                    _backInvalid = false;
+                drawtexid = _lastDefaultTarget = [self defaultBuffer: window[k]];
+                if (window[k] == _FRONT && !ctx->present_on_flush)
+                    drawtexid = _lastDefaultTarget = [self frontToWrite];
+            }
             else
             {
                 FBOAttachment *slot = drawSlot(drawfbo, k);
@@ -5329,7 +7637,15 @@ static void readableSpan(long s0, long sw, long d0, long dw, long size, long *c0
                                    linear: filter == GL_LINEAR && !(sw == dw && sh == dh)] == false)
             {
                 ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
+                continue;
             }
+
+            // all of BACK is written: the frame it owed is moot. Not
+            // reached when the blit fails, which leaves the debt to be paid
+            // as before (checked by forcing shaderBlitFrom: to fail; nothing
+            // a test can do through GL makes it fail)
+            if (covers && drawfbo == NULL && window[k] == _BACK)
+                _backOwes = false;
         }
     }
 
@@ -5554,6 +7870,41 @@ static NSUInteger layerCount(id<MTLTexture> t)
     return (height + bh - 1) / bh;
 }
 
+// One row of a level's packed depth-stencil pixels as the two planes Metal
+// takes them in: 4-byte depth (unorm24 in a word, or a float when to_float)
+// and a stencil byte
+static void splitDepthStencilRow(const uint8_t *in, NSUInteger bpp, bool to_float,
+                                 uint8_t *drow, uint8_t *srow, NSUInteger width)
+{
+    for (NSUInteger x = 0; x < width; x++, in += bpp)
+    {
+        uint32_t out;
+        float f;
+
+        if (bpp == 4)
+        {
+            uint32_t w;
+
+            memcpy(&w, in, 4);
+            srow[x] = (uint8_t)(w >> 24);
+            out = w & 0xFFFFFFu;
+            f = (float)out / 16777215.0f;
+        }
+        else
+        {
+            memcpy(&f, in, 4);
+            srow[x] = in[4];
+            f = f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
+            out = (uint32_t)(f * 16777215.0f + 0.5f);
+        }
+
+        if (to_float)
+            memcpy(&out, &f, 4);
+
+        memcpy(drow + x * 4, &out, 4);
+    }
+}
+
 - (bool) uploadDepthStencil:(const void *)src
                   toTexture:(id<MTLTexture>)texture
                 bytesPerRow:(NSUInteger)srcBytesPerRow
@@ -5588,42 +7939,12 @@ static NSUInteger layerCount(id<MTLTexture> t)
 
     for (NSUInteger z = 0; z < depth; z++)
         for (NSUInteger y = 0; y < height; y++)
-        {
-            const uint8_t *in = s8 + (z * height + y) * srcBytesPerRow;
-            uint8_t *drow = dp + (z * height + y) * d_row;
-            uint8_t *srow = sp + (z * height + y) * s_row;
+            splitDepthStencilRow(s8 + (z * height + y) * srcBytesPerRow, bpp, to_float,
+                                 dp + (z * height + y) * d_row, sp + (z * height + y) * s_row, width);
 
-            for (NSUInteger x = 0; x < width; x++, in += bpp)
-            {
-                uint32_t out;
-                float f;
-
-                if (bpp == 4)
-                {
-                    uint32_t w;
-
-                    memcpy(&w, in, 4);
-                    srow[x] = (uint8_t)(w >> 24);
-                    out = w & 0xFFFFFFu;
-                    f = (float)out / 16777215.0f;
-                }
-                else
-                {
-                    memcpy(&f, in, 4);
-                    srow[x] = in[4];
-                    f = f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
-                    out = (uint32_t)(f * 16777215.0f + 0.5f);
-                }
-
-                if (to_float)
-                    memcpy(&out, &f, 4);
-
-                memcpy(drow + x * 4, &out, 4);
-            }
-        }
-
-    id<MTLCommandBuffer> cmd = [_commandQueue commandBuffer];
+    id<MTLCommandBuffer> cmd = [[self workQueue] commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    mglLabel(blit, @"MGL upload");
 
     if (cmd == nil || blit == nil)
         return false;
@@ -5638,7 +7959,11 @@ static NSUInteger layerCount(id<MTLTexture> t)
        destinationOrigin: MTLOriginMake(0, 0, 0) options: MTLBlitOptionStencilFromDepthStencil];
     [blit endEncoding];
 
-    [cmd commit];
+    ctx->stats.commits++;
+    [self commitSide: cmd];
+    _lastCommitted = cmd;
+    if (cmd.status < MTLCommandBufferStatusCompleted)
+        ctx->stats.gpu_waits++;
     [cmd waitUntilCompleted];
 
     if (cmd.error)
@@ -5674,14 +7999,16 @@ static void noteUpload(id<MTLCommandQueue> queue, id<MTLCommandBuffer> cmd)
     os_unfair_lock_unlock(&uploadLock);
 }
 
-static void waitForOtherUploads(id<MTLCommandQueue> queue)
+// Returns how many of the command buffers it waited on were still running
+static NSUInteger waitForOtherUploads(id<MTLCommandQueue> queue)
 {
     NSMutableArray<id<MTLCommandBuffer>> *wait = nil;
     void *uploading = atomic_load(&uploadingQueue);
+    NSUInteger running = 0;
 
     // the usual case: nothing pending, or only this context's own uploads
     if (uploading == NULL || uploading == (__bridge void *)queue)
-        return;
+        return 0;
 
     os_unfair_lock_lock(&uploadLock);
     for (id<MTLCommandQueue> q in newestUpload.keyEnumerator.allObjects)
@@ -5699,7 +8026,13 @@ static void waitForOtherUploads(id<MTLCommandQueue> queue)
     os_unfair_lock_unlock(&uploadLock);
 
     for (id<MTLCommandBuffer> cmd in wait)
+    {
+        if (cmd.status < MTLCommandBufferStatusCompleted)
+            running++;
         [cmd waitUntilCompleted];
+    }
+
+    return running;
 }
 
 // Which shader output a format takes for an exact copy, or -1 when the draw
@@ -5834,6 +8167,7 @@ static const char *uploadMSL =
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
 
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor: rp];
+        mglLabel(enc, @"MGL upload draw");
 
         [enc setRenderPipelineState: pipeline];
         [enc setFragmentTexture: sources[z] atIndex: 0];
@@ -5847,12 +8181,20 @@ static const char *uploadMSL =
 // Later work on this queue runs after it, so nothing waits for it here
 - (void) commitUpload: (id<MTLCommandBuffer>) cmd
 {
+    // counted with every other lost command buffer, and told once per run
     [cmd addCompletedHandler: ^(id<MTLCommandBuffer> done) {
-        if (done.error)
-            MGL_NSERR(@"MGL Error: texture upload failed: %@", done.error);
+        [self noteCompletion: done.error queue: done.commandQueue];
+        [self addGPUTimeOf: done owed: true];
     }];
+    ctx->stats.commits++;
+    // its handler above adds its GPU time, so it is not committed through
+    // commitSide:, which would add a second
+    [self noteCommitQueue: cmd];
     [cmd commit];
-    noteUpload(_commandQueue, cmd);
+    if (cmd)
+        [self oweGPUTime];
+    _lastCommitted = cmd;
+    noteUpload(cmd.commandQueue, cmd);
 }
 
 - (bool) uploadBytes:(const void *)src
@@ -5874,6 +8216,12 @@ static const char *uploadMSL =
 
     if (depth == 0)
         depth = 1;
+
+    // never past the end of the Metal level, whatever the caller was told
+    if (level >= texture.mipmapLevelCount || width > MAX(texture.width >> level, 1) ||
+        height > MAX(texture.height >> level, 1) ||
+        (texture.textureType == MTLTextureType3D && depth > MAX(texture.depth >> level, 1)))
+        return false;
 
     if (texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8)
         return [self uploadDepthStencil: src toTexture: texture bytesPerRow: srcBytesPerRow
@@ -5900,8 +8248,8 @@ static const char *uploadMSL =
     NSUInteger dstBytesPerImage = dstBytesPerRow * rows;
     NSUInteger totalBytes = dstBytesPerImage * depth;
 
-    id<MTLCommandBuffer> cmd = _batchingUploads ? (_uploadBatch ?: (_uploadBatch = [_commandQueue commandBuffer]))
-                                                : [_commandQueue commandBuffer];
+    id<MTLCommandBuffer> cmd = _batchingUploads ? (_uploadBatch ?: (_uploadBatch = [[self workQueue] commandBuffer]))
+                                                : [[self workQueue] commandBuffer];
     if (cmd == nil)
     {
         MGL_NSERR(@"MGL Error: no command buffer for texture upload");
@@ -5934,6 +8282,7 @@ static const char *uploadMSL =
     }
 
     id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    mglLabel(blit, @"MGL upload");
     if (blit == nil)
     {
         MGL_NSERR(@"MGL Error: no blit encoder for texture upload");
@@ -6058,6 +8407,7 @@ static MTLTextureType viewTextureType(GLenum target)
         return false;
     }
 
+    texShadowForget(_texShadow);
     if (tex->mtl_data)
         CFBridgingRelease(tex->mtl_data);
     if (tex->mtl_view_src)
@@ -6077,6 +8427,10 @@ static MTLTextureType viewTextureType(GLenum target)
 // that the CPU copy has nothing newer for, copied across on the GPU
 - (void) keepLevels:(Texture *)tex from:(id<MTLTexture>)old
 {
+    // the copies below read the old texture, which image atomics may have
+    // written: they lose the atomics for good otherwise
+    [self settleAtomicsOf: tex];
+
     id<MTLTexture> now = (__bridge id<MTLTexture>)tex->mtl_data;
     bool convert = old.pixelFormat != now.pixelFormat;
 
@@ -6153,11 +8507,14 @@ static MTLTextureType viewTextureType(GLenum target)
 
 - (bool)bindMTLTexture:(Texture *)tex
 {
-    waitForOtherUploads(_commandQueue);
+    ctx->stats.gpu_waits += (GLuint)waitForOtherUploads(_commandQueue);
 
-    // an upload gives the texture contents an invalidated attachment would lose
+    // An upload gives the texture contents an invalidated attachment would
+    // lose. A backstop: every upload path known drops a waiting invalidation
+    // before this (an encoder wrapper, or new attachments), and knocking it
+    // out changed nothing a review could reach.
     if (tex && (tex->dirty_bits & (DIRTY_TEXTURE_DATA | DIRTY_TEXTURE_LEVEL)))
-        _invalidFbo = NULL;
+        _invalidPending = false;
 
     // A texture with no storage is an ordinary thing to find bound to a unit
     // the shader never reads. Metal cannot make one, but saying so on every
@@ -6179,7 +8536,10 @@ static MTLTextureType viewTextureType(GLenum target)
         }
 
         if (tex->params.mtl_data == NULL)
+        {
             tex->params.mtl_data = (void *)CFBridgingRetain([self createMTLSamplerForTexParam:&tex->params target:tex->target]);
+            texShadowForget(_texShadow);
+        }
 
         tex->dirty_bits = 0;
         return true;
@@ -6196,6 +8556,7 @@ static MTLTextureType viewTextureType(GLenum target)
         {
             CFBridgingRelease(tex->mtl_data);
             tex->mtl_data = NULL;
+            texShadowForget(_texShadow);
         }
     }
 
@@ -6211,6 +8572,10 @@ static MTLTextureType viewTextureType(GLenum target)
         storage_changed = false;
 
     id<MTLTexture> kept = nil;
+
+    // a remade texture or sampler may land at an address a slot still names
+    if (storage_changed || sampler_changed || tex->mtl_data == NULL)
+        texShadowForget(_texShadow);
 
     if (storage_changed && tex->mtl_data)
     {
@@ -6259,14 +8624,18 @@ static MTLTextureType viewTextureType(GLenum target)
         if (kept)
             [self keepLevels: tex from: kept];
 
-        // every CPU copy has gone into the new texture
+        // every CPU copy has gone into the new texture, but for a level of a
+        // size the chain does not have, which only the CPU copy holds
         for (int f = 0; f < _CUBE_MAP_MAX_FACE; f++)
             for (GLuint l = 0; tex->faces[f].levels && l < tex->mipmap_levels; l++)
-                tex->faces[f].levels[l].cpu_newer = GL_FALSE;
+                if (!tex->faces[f].levels[l].complete ||
+                    levelFitsMetal((__bridge id<MTLTexture>)tex->mtl_data, tex, l, &tex->faces[f].levels[l]))
+                    tex->faces[f].levels[l].cpu_newer = GL_FALSE;
     }
 
     if (tex->params.mtl_data == NULL)
     {
+        texShadowForget(_texShadow);
         tex->params.mtl_data = (void *)CFBridgingRetain([self createMTLSamplerForTexParam:&tex->params target:tex->target]);
         // Sampler creation should not fail even in recovery mode
         if (!tex->params.mtl_data) {
@@ -6275,47 +8644,52 @@ static MTLTextureType viewTextureType(GLenum target)
         }
     }
 
+    // the sampler now matches the parameters; leaving the bits set remade it
+    // on every later bind
+    tex->dirty_bits &= ~(DIRTY_TEXTURE_PARAM | DIRTY_TEXTURE_ACCESS);
+
     return true;
 }
 
 - (bool)bindActiveTexturesToMTL
 {
-    // search through active_texture_mask for enabled bits
-    // 128 bits long.. do it on 4 parts
-    for(int i=0; i<4; i++)
+    Program *program = ctx->state.program;
+
+    // A unit no stage samples is left alone: the vertex, fragment, mesh and
+    // task binders realise what they sample before the draw's encoder opens.
+    // The geometry and tessellation stages bind theirs into encoders opened
+    // later in the draw, where a realise (a blit) would end that encoder, so
+    // their textures are made real here.
+    for (int stage = _TESS_CONTROL_SHADER; program && stage <= _GEOMETRY_SHADER; stage++)
     {
-        unsigned mask = STATE(active_texture_mask[i]);
+        SpirvResourceList *samplers = &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE];
 
-        if (mask)
+        for (GLuint i = 0; i < samplers->count; i++)
         {
-            for(int bitpos=0; bitpos<32; bitpos++)
+            SpirvResource *res = &samplers->list[i];
+
+            if (res->msl_index == (GLuint)-1)
+                continue;
+
+            for (GLint e = 0; e < (res->array_size > 1 ? res->array_size : 1); e++)
             {
-                if (mask & (0x1 << bitpos))
-                {
-                    Texture *tex;
+                GLint unit = mglResourceUnit(res, e);
 
-                    tex = STATE(active_textures[i*32+bitpos]);
-                    MTL_CHECK_RETURN_FALSE(tex, GL_INVALID_OPERATION);
+                if (unit < 0 || unit >= TEXTURE_UNITS)
+                    unit = 0;
 
-                    // one texture that will not go resident is not a reason to
-                    // drop the draw: the shader may not even read it, and the
-                    // per-stage binder still checks the ones it does
-                    if ([self bindMTLTexture: tex] == false)
-                        MGL_NSERR(@"MGL: texture %u on unit %d would not bind, leaving it out",
-                                  tex->name, i * 32 + bitpos);
-                }
+                GLenum target = targetForSampler(res->gl_type);
+                Texture *tex = target ? STATE(texture_units[unit].textures[textureIndexFromTarget(ctx, target)])
+                                      : STATE(active_textures[unit]);
 
-                // early out
-                if ((mask >> (bitpos + 1)) == 0)
-                    break;
+                if (tex && [self bindMTLTexture: tex] == false)
+                    MGL_NSERR(@"MGL: texture %u on unit %d would not bind, leaving it out", tex->name, unit);
             }
         }
     }
 
     // Images too. Making a Metal texture can end the encoder, and done in the
     // binding loop that dropped the images bound before it.
-    Program *program = ctx->state.program;
-
     for (int stage = 0; program && stage < _MAX_SHADER_TYPES; stage++)
     {
         SpirvResourceList *images = &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_STORAGE_IMAGE];
@@ -6571,7 +8945,7 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
 // already been built.
 - (bool) buildStageFunction: (Spirv *) sp
 {
-    if (sp->msl_str == NULL || sp->entry_point == NULL || sp->mtl_library)
+    if (sp->msl_str == NULL || sp->entry_point == NULL || __atomic_load_n(&sp->mtl_function, __ATOMIC_ACQUIRE))
         return true;
 
     id<MTLLibrary> library = [self compileShader: sp->msl_str];
@@ -6590,8 +8964,17 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
         return false;
     }
 
+    // two contexts sharing the program may build the same stage at once: the
+    // first one's function stays, and the other lets its own go
+    void *fn = (void *)CFBridgingRetain(function), *none = NULL;
+
+    if (!__atomic_compare_exchange_n(&sp->mtl_function, &none, fn, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    {
+        CFRelease(fn);
+        return true;
+    }
+
     sp->mtl_library = (void *)CFBridgingRetain(library);
-    sp->mtl_function = (void *)CFBridgingRetain(function);
 
     return true;
 }
@@ -6615,21 +8998,20 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
         }
 
         {
-            Spirv *cull[] = { &ptr->cull_capture, &ptr->cull_kernel, &ptr->vs_raster, &ptr->vs_noraster,
-                              &ptr->fs_sample_rate };
+            Spirv *variant[] = { &ptr->vs_raster, &ptr->vs_noraster, &ptr->fs_sample_rate, &ptr->fs_both };
 
-            for (int c = 0; c < 5; c++)
+            for (int c = 0; c < 4; c++)
             {
-                if (cull[c]->mtl_function)
+                if (variant[c]->mtl_function)
                 {
-                    CFBridgingRelease(cull[c]->mtl_function);
-                    cull[c]->mtl_function = NULL;
+                    CFBridgingRelease(variant[c]->mtl_function);
+                    variant[c]->mtl_function = NULL;
                 }
 
-                if (cull[c]->mtl_library)
+                if (variant[c]->mtl_library)
                 {
-                    CFBridgingRelease(cull[c]->mtl_library);
-                    cull[c]->mtl_library = NULL;
+                    CFBridgingRelease(variant[c]->mtl_library);
+                    variant[c]->mtl_library = NULL;
                 }
             }
         }
@@ -6687,18 +9069,14 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
         ptr->spirv[i].mtl_function = (void *)CFBridgingRetain(function);
     }
 
-    // the generated vertex shader a geometry program draws with, and the two
-    // the cull distance pass needs
+    // the generated vertex shader a geometry program draws with
     if ([self buildStageFunction: &ptr->gs_passthrough] == false)
-        return false;
-
-    if ([self buildStageFunction: &ptr->cull_capture] == false)
         return false;
 
     // a missing variant only means depth-only draws stay dark
     [self buildStageFunction: &ptr->vs_raster];
 
-    return [self buildStageFunction: &ptr->cull_kernel];
+    return true;
 }
 
 #pragma mark draw buffers
@@ -6710,7 +9088,7 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
 
     // in pixels: the layer's frame is in points, half the size on Retina
     assert(_layer);
-    size = _layer.drawableSize;
+    size = [self defaultFramebufferSize];
 
     tex_desc = [[MTLTextureDescriptor alloc] init];
     tex_desc.width = size.width;
@@ -6726,6 +9104,7 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
 
     texture = [_device newTextureWithDescriptor:tex_desc];
     MTL_CHECK_RETURN_VALUE(texture, GL_OUT_OF_MEMORY, nil);
+    ctx->stats.draw_buffers_made++;
 
     return texture;
 }
@@ -6738,17 +9117,23 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
     tex_desc = [[MTLTextureDescriptor alloc] init];
     tex_desc.width = size.width;
     tex_desc.height = size.height;
-    tex_desc.width = size.width;
     tex_desc.pixelFormat = pixelFormat;
-    tex_desc.usage = MTLTextureUsageRenderTarget;
+    // the present queue reads a colour one
+    tex_desc.usage = MTLTextureUsageRenderTarget | (depthStencil ? 0 : MTLTextureUsageShaderRead);
 
     if (depthStencil)
     {
         tex_desc.storageMode = MTLStorageModePrivate;
+        // a blit out of the window samples its depth and stencil (the stencil
+        // of a combined format through an X32_Stencil8 view)
+        tex_desc.usage |= MTLTextureUsageShaderRead;
+        if (pixelFormat == MTLPixelFormatDepth32Float_Stencil8)
+            tex_desc.usage |= MTLTextureUsagePixelFormatView;
     }
 
     texture = [_device newTextureWithDescriptor:tex_desc];
     MTL_CHECK_RETURN_VALUE(texture, GL_OUT_OF_MEMORY, nil);
+    ctx->stats.draw_buffers_made++;
 
     return texture;
 }
@@ -6765,7 +9150,7 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
     if (_drawBuffers[index].drawbuffer == nil)
         return true;
 
-    size = _layer.drawableSize;
+    size = [self defaultFramebufferSize];
 
     if ((GLuint)size.width != _drawBuffers[index].width)
         return false;
@@ -6809,13 +9194,16 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
     return true;
 }
 
-// one state object per distinct descriptor, made once
-- (id<MTLDepthStencilState>) depthStencilStateFor: (MTLDepthStencilDescriptor *) d
+// The depth-stencil state's identity: depth compare and write, then per face
+// (front, back) whether it has a stencil descriptor, its compare, three
+// operations and two masks
+static void depthKeyFromDescriptor(MTLDepthStencilDescriptor *d, uint32_t k[16])
 {
-    uint32_t k[16] = { (uint32_t)d.depthCompareFunction, d.depthWriteEnabled };
     MTLStencilDescriptor *faces[2] = { d.frontFaceStencil, d.backFaceStencil };
-    NSData *key;
-    id<MTLDepthStencilState> st;
+
+    memset(k, 0, 16 * sizeof(uint32_t));
+    k[0] = (uint32_t)d.depthCompareFunction;
+    k[1] = d.depthWriteEnabled;
 
     for (int f = 0; f < 2; f++)
         if (faces[f])
@@ -6830,12 +9218,28 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
             o[5] = faces[f].readMask;
             o[6] = faces[f].writeMask;
         }
+}
 
-    key = [NSData dataWithBytes: k length: sizeof k];
+// one state object per distinct key, made once
+- (id<MTLDepthStencilState>) depthStencilStateForKey: (const uint32_t *) k descriptor: (MTLDepthStencilDescriptor *) d
+{
+    NSData *key = [NSData dataWithBytes: k length: 16 * sizeof(uint32_t)];
+    id<MTLDepthStencilState> st;
+
     if (_depthStencilStates == nil)
         _depthStencilStates = [NSMutableDictionary dictionary];
     if ((st = _depthStencilStates[key]) == nil)
     {
+        if (d == nil)
+            d = [self depthStencilDescriptorFromGLState];
+#ifndef NDEBUG
+        {
+            uint32_t check[16];
+
+            depthKeyFromDescriptor(d, check);
+            assert(memcmp(check, k, sizeof check) == 0);
+        }
+#endif
         st = [_device newDepthStencilStateWithDescriptor: d];
         if (st)
             _depthStencilStates[key] = st;
@@ -6843,71 +9247,190 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
     return st;
 }
 
+- (id<MTLDepthStencilState>) depthStencilStateFor: (MTLDepthStencilDescriptor *) d
+{
+    uint32_t k[16];
+
+    depthKeyFromDescriptor(d, k);
+    return [self depthStencilStateForKey: k descriptor: d];
+}
+
+// A framebuffer object with no depth, or no stencil, image passes that test,
+// GL 4.6 sections 17.3.5 and 17.3.6 -- also when a packed image is attached as
+// only the other half. With no depth buffer in GL terms, the test always passes.
+- (bool) depthTestApplies
+{
+    Framebuffer *dfb = ctx->state.framebuffer;
+
+    return ctx->state.caps.depth_test && !_encoderScratchDepth && (dfb == NULL || dfb->depth.texture);
+}
+
+- (bool) stencilTestApplies
+{
+    Framebuffer *dfb = ctx->state.framebuffer;
+
+    return ctx->state.caps.stencil_test && (dfb == NULL || dfb->stencil.texture);
+}
+
+// The descriptor updateCurrentRenderEncoder's depth-stencil state is made
+// from; set even with both tests off, where the defaults pass everything and
+// write nothing
+- (MTLDepthStencilDescriptor *) depthStencilDescriptorFromGLState
+{
+    MTLDepthStencilDescriptor *dsDesc = [[MTLDepthStencilDescriptor alloc] init];
+
+    // mtl maps directly to gl
+    if ([self depthTestApplies])
+    {
+        dsDesc.depthCompareFunction = ctx->state.var.depth_func - GL_NEVER;
+        dsDesc.depthWriteEnabled = ctx->state.var.depth_writemask;
+    }
+
+    if ([self stencilTestApplies])
+    {
+        // mtl maps directly to gl, GL_NEVER included: a test that always
+        // fails still runs its fail operation
+        MTLStencilDescriptor *frontSDesc = [[MTLStencilDescriptor alloc] init];
+
+        frontSDesc.stencilCompareFunction = ctx->state.var.stencil_func - GL_NEVER;
+        frontSDesc.stencilFailureOperation = [self mtlStencilOpForGLOp:ctx->state.var.stencil_fail ];
+        frontSDesc.depthFailureOperation = [self mtlStencilOpForGLOp:ctx->state.var.stencil_pass_depth_fail];
+        frontSDesc.depthStencilPassOperation = [self mtlStencilOpForGLOp:ctx->state.var.stencil_pass_depth_pass];
+        frontSDesc.writeMask = ctx->state.var.stencil_writemask;
+        frontSDesc.readMask = ctx->state.var.stencil_value_mask;
+
+        dsDesc.frontFaceStencil = frontSDesc;
+
+        MTLStencilDescriptor *backSDesc = [[MTLStencilDescriptor alloc] init];
+
+        backSDesc.stencilCompareFunction = ctx->state.var.stencil_back_func - GL_NEVER;
+        backSDesc.stencilFailureOperation = [self mtlStencilOpForGLOp:ctx->state.var.stencil_back_fail ];
+        backSDesc.depthFailureOperation = [self mtlStencilOpForGLOp:ctx->state.var.stencil_back_pass_depth_fail];
+        backSDesc.depthStencilPassOperation = [self mtlStencilOpForGLOp:ctx->state.var.stencil_back_pass_depth_pass];
+        backSDesc.writeMask = ctx->state.var.stencil_back_writemask;
+        backSDesc.readMask = ctx->state.var.stencil_back_value_mask;
+
+        dsDesc.backFaceStencil = backSDesc;
+    }
+
+    return dsDesc;
+}
+
+// The same key depthKeyFromDescriptor makes of depthStencilDescriptorFromGLState,
+// made straight from GL state without a descriptor
+- (void) depthKeyFromGLState: (uint32_t *) k
+{
+    memset(k, 0, 16 * sizeof(uint32_t));
+
+    // a fresh descriptor's depth compare passes everything and writes nothing
+    k[0] = MTLCompareFunctionAlways;
+    if ([self depthTestApplies])
+    {
+        k[0] = (uint32_t)(MTLCompareFunction)(ctx->state.var.depth_func - GL_NEVER);
+        k[1] = ctx->state.var.depth_writemask ? 1 : 0;
+    }
+
+    if (![self stencilTestApplies])
+    {
+        // a descriptor reads back a default stencil face it was never given:
+        // always pass, keep, all bits
+        for (int f = 0; f < 2; f++)
+        {
+            uint32_t *o = k + 2 + f * 7;
+
+            o[0] = 1;
+            o[1] = MTLCompareFunctionAlways;
+            o[2] = o[3] = o[4] = MTLStencilOperationKeep;
+            o[5] = o[6] = 0xFFFFFFFFu;
+        }
+    }
+    else
+    {
+        uint32_t *o = k + 2;
+
+        o[0] = 1;
+        o[1] = (uint32_t)(MTLCompareFunction)(ctx->state.var.stencil_func - GL_NEVER);
+        o[2] = (uint32_t)[self mtlStencilOpForGLOp: ctx->state.var.stencil_fail];
+        o[3] = (uint32_t)[self mtlStencilOpForGLOp: ctx->state.var.stencil_pass_depth_fail];
+        o[4] = (uint32_t)[self mtlStencilOpForGLOp: ctx->state.var.stencil_pass_depth_pass];
+        o[5] = (uint32_t)ctx->state.var.stencil_value_mask;
+        o[6] = (uint32_t)ctx->state.var.stencil_writemask;
+
+        o = k + 9;
+        o[0] = 1;
+        o[1] = (uint32_t)(MTLCompareFunction)(ctx->state.var.stencil_back_func - GL_NEVER);
+        o[2] = (uint32_t)[self mtlStencilOpForGLOp: ctx->state.var.stencil_back_fail];
+        o[3] = (uint32_t)[self mtlStencilOpForGLOp: ctx->state.var.stencil_back_pass_depth_fail];
+        o[4] = (uint32_t)[self mtlStencilOpForGLOp: ctx->state.var.stencil_back_pass_depth_pass];
+        o[5] = (uint32_t)ctx->state.var.stencil_back_value_mask;
+        o[6] = (uint32_t)ctx->state.var.stencil_back_writemask;
+    }
+}
+
+// A program whose rasterised vertex stage picks a viewport (or a layer) needs
+// all sixteen; any other uses viewport and scissor 0 alone, which is what
+// Metal reads when the vertex output has no [[viewport_array_index]].
+static bool usesViewportIndex(GLMContext ctx, Program *p)
+{
+    if (ctx->state.program_pipeline)
+        return true;
+    if (p == NULL)
+        return false;
+    if (mglProgramHasGeometry(p))
+        return true;
+    return ((p->spirv[_VERTEX_SHADER].msl_flags | p->spirv[_TESS_EVALUATION_SHADER].msl_flags |
+             p->spirv[_MESH_SHADER].msl_flags) & MGL_MSL_LAYER_VIEWPORT) != 0;
+}
+
+- (void) forgetRenderStateShadow
+{
+    renderStateForget(_rs);
+    _encoderPipeline = nil;
+}
+
+// Sends the render state that is not in the pipeline or the pass descriptor,
+// only what differs from what this encoder was last sent
 - (void) updateCurrentRenderEncoder
 {
-    // set even with both tests off, where the defaults pass everything and
-    // write nothing; otherwise the last state set stays in force
+    __unsafe_unretained id<MTLRenderCommandEncoder> enc = _currentRenderEncoder;
+    MGLRenderStateShadow *rs = _rs;
+
+    if (enc == nil || rs == NULL)
     {
-        MTLDepthStencilDescriptor *dsDesc = [[MTLDepthStencilDescriptor alloc] init];
+        [self bindBindlessToRenderEncoder];
+        return;
+    }
 
-        // A framebuffer object with no depth, or no stencil, image passes that
-        // test, GL 4.6 sections 17.3.5 and 17.3.6 -- also when a packed image
-        // is attached as only the other half
-        Framebuffer *dfb = ctx->state.framebuffer;
-        bool has_depth = dfb == NULL || dfb->depth.texture;
-        bool has_stencil = dfb == NULL || dfb->stencil.texture;
+    bool valid = rs->valid;
 
-        // mtl maps directly to gl
-        // with no depth buffer in GL terms, the test always passes
-        if (ctx->state.caps.depth_test && !_encoderScratchDepth && has_depth)
+    {
+        uint32_t k[16];
+
+        [self depthKeyFromGLState: k];
+
+        if (!valid || memcmp(k, rs->depth_key, sizeof k))
         {
-            MTLCompareFunction depthCompareFunction;
-
-            depthCompareFunction = ctx->state.var.depth_func - GL_NEVER;
-            dsDesc.depthCompareFunction = depthCompareFunction;
-
-            dsDesc.depthWriteEnabled = ctx->state.var.depth_writemask;
+            [enc setDepthStencilState: [self depthStencilStateForKey: k descriptor: nil]];
+            memcpy(rs->depth_key, k, sizeof k);
+            ctx->stats.encoder_state_sets++;
         }
 
-        if (ctx->state.caps.stencil_test && has_stencil)
-        {
-            // mtl maps directly to gl, GL_NEVER included: a test that always
-            // fails still runs its fail operation
-            {
-                MTLStencilDescriptor *frontSDesc = [[MTLStencilDescriptor alloc] init];
-
-                frontSDesc.stencilCompareFunction = ctx->state.var.stencil_func - GL_NEVER;
-                frontSDesc.stencilFailureOperation = [self mtlStencilOpForGLOp:ctx->state.var.stencil_fail ];
-                frontSDesc.depthFailureOperation = [self mtlStencilOpForGLOp:ctx->state.var.stencil_pass_depth_fail];
-                frontSDesc.depthStencilPassOperation = [self mtlStencilOpForGLOp:ctx->state.var.stencil_pass_depth_pass];
-                frontSDesc.writeMask = ctx->state.var.stencil_writemask;
-                frontSDesc.readMask = ctx->state.var.stencil_value_mask;    // ????
-
-                dsDesc.frontFaceStencil = frontSDesc;
-            }
-
-            {
-                MTLStencilDescriptor *backSDesc = [[MTLStencilDescriptor alloc] init];
-
-                backSDesc.stencilCompareFunction = ctx->state.var.stencil_back_func - GL_NEVER;
-                backSDesc.stencilFailureOperation = [self mtlStencilOpForGLOp:ctx->state.var.stencil_back_fail ];
-                backSDesc.depthFailureOperation = [self mtlStencilOpForGLOp:ctx->state.var.stencil_back_pass_depth_fail];
-                backSDesc.depthStencilPassOperation = [self mtlStencilOpForGLOp:ctx->state.var.stencil_back_pass_depth_pass];
-                backSDesc.writeMask = ctx->state.var.stencil_back_writemask;
-                backSDesc.readMask = ctx->state.var.stencil_back_value_mask;    // ????
-
-                dsDesc.backFaceStencil = backSDesc;
-            }
-        }
-
-        id <MTLDepthStencilState> dsState = [self depthStencilStateFor: dsDesc];
-
-        [_currentRenderEncoder setDepthStencilState: dsState];
-
-        // GL clamps the reference to what the 8 stencil bits hold
+        // GL clamps the reference to what the 8 stencil bits hold. Metal
+        // ignores it with the test off, so it is only sent with the test on.
         if (ctx->state.caps.stencil_test)
-            [_currentRenderEncoder setStencilFrontReferenceValue: (uint32_t)MIN(MAX((GLint)ctx->state.var.stencil_ref, 0), 255)
-                                               backReferenceValue: (uint32_t)MIN(MAX((GLint)ctx->state.var.stencil_back_ref, 0), 255)];
+        {
+            uint32_t ref[2] = { (uint32_t)MIN(MAX((GLint)ctx->state.var.stencil_ref, 0), 255),
+                                (uint32_t)MIN(MAX((GLint)ctx->state.var.stencil_back_ref, 0), 255) };
+
+            if (!rs->ref_valid || ref[0] != rs->stencil_ref[0] || ref[1] != rs->stencil_ref[1])
+            {
+                [enc setStencilFrontReferenceValue: ref[0] backReferenceValue: ref[1]];
+                rs->stencil_ref[0] = ref[0];
+                rs->stencil_ref[1] = ref[1];
+                rs->ref_valid = true;
+                ctx->stats.encoder_state_sets++;
+            }
+        }
     }
 
     {
@@ -6917,10 +9440,11 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
         NSUInteger tw = _renderPassDescriptor.renderTargetWidth;
         NSUInteger th = _renderPassDescriptor.renderTargetHeight;
         bool flipped = [self renderTargetIsFlipped];
+        int n = usesViewportIndex(ctx, ctx->state.program) ? MAX_VIEWPORTS : 1;
         MTLViewport vps[MAX_VIEWPORTS];
         MTLScissorRect rects[MAX_VIEWPORTS];
 
-        for (int i = 0; i < MAX_VIEWPORTS; i++)
+        for (int i = 0; i < n; i++)
         {
             // Metal stores a render target top row first, GL bottom row
             // first. Drawing into an FBO flips the viewport so a texture
@@ -6979,10 +9503,23 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
             }
         }
 
-        [_currentRenderEncoder setViewports:vps count:MAX_VIEWPORTS];
+        if (!valid || (uint32_t)n != rs->vp_count || memcmp(vps, rs->vps, n * sizeof vps[0]))
+        {
+            [enc setViewports: vps count: n];
+            rs->vp_count = (uint32_t)n;
+            memcpy(rs->vps, vps, n * sizeof vps[0]);
+            ctx->stats.encoder_state_sets++;
+        }
 
-        if (tw > 0 && th > 0)
-            [_currentRenderEncoder setScissorRects:rects count:MAX_VIEWPORTS];
+        if (tw > 0 && th > 0 &&
+            (!rs->scissor_valid || (uint32_t)n != rs->sc_count || memcmp(rects, rs->rects, n * sizeof rects[0])))
+        {
+            [enc setScissorRects: rects count: n];
+            rs->sc_count = (uint32_t)n;
+            memcpy(rs->rects, rects, n * sizeof rects[0]);
+            rs->scissor_valid = true;
+            ctx->stats.encoder_state_sets++;
+        }
     }
 
     {
@@ -6994,7 +9531,12 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
         else if (ctx->state.caps.cull_face && ctx->state.var.cull_face_mode == GL_FRONT)
             cull_mode = MTLCullModeFront;
 
-        [_currentRenderEncoder setCullMode:cull_mode];
+        if (!valid || (uint32_t)cull_mode != rs->cull)
+        {
+            [enc setCullMode: cull_mode];
+            rs->cull = (uint32_t)cull_mode;
+            ctx->stats.encoder_state_sets++;
+        }
 
         // set with culling off too, for gl_FrontFacing
 
@@ -7004,32 +9546,69 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
         if ([self renderTargetIsFlipped] != (ctx->state.var.clip_origin == GL_UPPER_LEFT))
             winding = (winding == MTLWindingClockwise) ? MTLWindingCounterClockwise : MTLWindingClockwise;
 
-        [_currentRenderEncoder setFrontFacingWinding:winding];
+        if (!valid || (uint32_t)winding != rs->winding)
+        {
+            [enc setFrontFacingWinding: winding];
+            rs->winding = (uint32_t)winding;
+            ctx->stats.encoder_state_sets++;
+        }
     }
 
-    [_currentRenderEncoder setDepthClipMode: ctx->state.caps.depth_clamp ? MTLDepthClipModeClamp : MTLDepthClipModeClip];
+    {
+        MTLDepthClipMode clip = ctx->state.caps.depth_clamp ? MTLDepthClipModeClamp : MTLDepthClipModeClip;
+        MTLTriangleFillMode fill = ctx->state.var.polygon_mode == GL_LINE ? MTLTriangleFillModeLines
+                                                                          : MTLTriangleFillModeFill;
 
-    [_currentRenderEncoder setTriangleFillMode: ctx->state.var.polygon_mode == GL_LINE ? MTLTriangleFillModeLines
-                                                                                      : MTLTriangleFillModeFill];
+        if (!valid || (uint32_t)clip != rs->clip)
+        {
+            [enc setDepthClipMode: clip];
+            rs->clip = (uint32_t)clip;
+            ctx->stats.encoder_state_sets++;
+        }
+
+        if (!valid || (uint32_t)fill != rs->fill)
+        {
+            [enc setTriangleFillMode: fill];
+            rs->fill = (uint32_t)fill;
+            ctx->stats.encoder_state_sets++;
+        }
+    }
 
     // polygon offset, switched on for the way polygons are being drawn
     {
         GLuint mode = ctx->state.var.polygon_mode;
         bool on = mode == GL_LINE ? ctx->state.caps.polygon_offset_line :
                   mode == GL_POINT ? ctx->state.caps.polygon_offset_point : ctx->state.caps.polygon_offset_fill;
+        float bias[3] = { 0.0f, 0.0f, 0.0f };
 
         if (on)
-            [_currentRenderEncoder setDepthBias: ctx->state.var.polygon_offset_units
-                                     slopeScale: ctx->state.var.polygon_offset_factor
-                                          clamp: ctx->state.var.polygon_offset_clamp];
-        else
-            [_currentRenderEncoder setDepthBias: 0.0f slopeScale: 0.0f clamp: 0.0f];
+        {
+            bias[0] = ctx->state.var.polygon_offset_units;
+            bias[1] = ctx->state.var.polygon_offset_factor;
+            bias[2] = ctx->state.var.polygon_offset_clamp;
+        }
+
+        if (!valid || memcmp(bias, rs->bias, sizeof bias))
+        {
+            [enc setDepthBias: bias[0] slopeScale: bias[1] clamp: bias[2]];
+            memcpy(rs->bias, bias, sizeof bias);
+            ctx->stats.encoder_state_sets++;
+        }
     }
 
-    [_currentRenderEncoder setBlendColorRed: ctx->state.var.blend_color[0]
-                                      green: ctx->state.var.blend_color[1]
-                                       blue: ctx->state.var.blend_color[2]
-                                      alpha: ctx->state.var.blend_color[3]];
+    {
+        float blend[4] = { ctx->state.var.blend_color[0], ctx->state.var.blend_color[1],
+                           ctx->state.var.blend_color[2], ctx->state.var.blend_color[3] };
+
+        if (!valid || memcmp(blend, rs->blend, sizeof blend))
+        {
+            [enc setBlendColorRed: blend[0] green: blend[1] blue: blend[2] alpha: blend[3]];
+            memcpy(rs->blend, blend, sizeof blend);
+            ctx->stats.encoder_state_sets++;
+        }
+    }
+
+    rs->valid = true;
 
     [self bindBindlessToRenderEncoder];
 }
@@ -7056,13 +9635,6 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
     // I can't remember why this is here...
     @autoreleasepool {
 
-    // AGX ERROR THROTTLING: Check if we should skip render encoder creation
-    // BUT allow limited render encoder creation for essential functionality
-    if ([self shouldSkipGPUOperations]) {
-        MGL_NSINFO(@"MGL AGX: Render encoder creation requested during GPU recovery - attempting essential creation");
-        // Continue with essential render encoder creation even during recovery
-    }
-
     // CRITICAL SAFETY: Check command buffer before creating render encoder
     if (!_currentCommandBuffer) {
         MGL_NSERR(@"MGL ERROR: Cannot create render encoder - no command buffer available");
@@ -7082,8 +9654,10 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
             return false;
         }
 
-        // the drawable is only needed for the swap, which takes it then
-        [self syncLayerSize];
+        // the drawable is only needed for the swap, which takes it then; a
+        // framebuffer object's pass draws nothing the layer's size touches
+        if (ctx->state.framebuffer == NULL)
+            [self syncLayerSize];
 
         _attachedToWindowSystem = true;
     }
@@ -7223,38 +9797,23 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
         GLenum want_buffer = ctx->state.framebuffer ? ctx->state.draw_buffer
                                                     : STATE(default_draw_buffer);
 
-        if (want_buffer == 0)
-            want_buffer = GL_BACK;
+        // GL_NONE writes no colour: the pass has the window's depth and
+        // stencil and its size, with no colour attachment
+        _passDefaultDrawBuffer = want_buffer;
 
-        switch(want_buffer)
-        {
-            case GL_FRONT: mgl_drawbuffer = _FRONT; break;
-            // the default framebuffer has one colour surface, so attachment 0
-            // and BACK name the same thing
-            case GL_COLOR_ATTACHMENT0:
-            case GL_BACK: mgl_drawbuffer = _BACK; break;
-            case GL_FRONT_LEFT: mgl_drawbuffer = _FRONT_LEFT; break;
-            case GL_FRONT_RIGHT: mgl_drawbuffer = _FRONT_RIGHT; break;
-            case GL_BACK_LEFT: mgl_drawbuffer = _BACK_LEFT; break;
-            case GL_BACK_RIGHT: mgl_drawbuffer = _BACK_RIGHT; break;
-            case GL_NONE:
-                // Handle GL_NONE gracefully - no draw buffer selected
-                mgl_drawbuffer = _FRONT; // fallback to front
-                DEBUG_PRINT("MGL: draw_buffer is GL_NONE, falling back to FRONT\n");
-                break;
-            default:
-                DEBUG_PRINT("MGL: Unknown draw_buffer value: 0x%x, falling back to FRONT\n", want_buffer);
-                mgl_drawbuffer = _FRONT; // fallback to front instead of crashing
-                // // CRITICAL FIX: Handle assertion gracefully instead of crashing
-            MGL_NSERR(@"MGL ERROR: Assertion hit in MGLRenderer.m at line %d", __LINE__);
-            return nil; // Don't crash, handle gracefully
-        }
+        // glDrawBuffer refuses the buffers the window lacks, so only GL_NONE
+        // has no slot; its pass is sized by the buffer a draw would write
+        // (the one buffer of a single-buffered window), and leaves the
+        // buffer last drawn -- the one a flush or swap shows -- as it was
+        int slot = [self defaultSlotFor: want_buffer reading: false];
+
+        mgl_drawbuffer = slot >= 0 ? (GLuint)slot : ctx->present_on_flush ? _FRONT : _BACK;
 
         if(![self drawBufferSizeMatches:mgl_drawbuffer])
         {
             _drawBuffers[mgl_drawbuffer].drawbuffer = NULL;
-            _drawBuffers[mgl_drawbuffer].depthbuffer = NULL;
-            _drawBuffers[mgl_drawbuffer].stencilbuffer = NULL;
+            if (mgl_drawbuffer == _FRONT)
+                _frontQueued = false;
         }
 
         // attach color buffer; the window's drawable is only written at swap,
@@ -7271,7 +9830,12 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
             _drawBuffers[mgl_drawbuffer].height = (GLuint)texture.height;
         }
 
-        _lastDefaultTarget = texture;
+        // FRONT written: copied first if the present queue may still read it
+        if (mgl_drawbuffer == _FRONT && !ctx->present_on_flush && want_buffer != GL_NONE)
+            texture = _drawBuffers[_FRONT].drawbuffer = [self frontToWrite];
+
+        if (want_buffer != GL_NONE)
+            _lastDefaultTarget = texture;
 
         // attached for a pass that tests, writes or clears them; a clear with
         // the test off still has to land
@@ -7281,32 +9845,28 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
             (ctx->state.caps.depth_test || fragmentWritesDepth(ctx->state.program) ||
              (pending_clear & GL_DEPTH_BUFFER_BIT)))
         {
-            if(_drawBuffers[mgl_drawbuffer].depthbuffer)
-            {
-                depth_texture = _drawBuffers[mgl_drawbuffer].depthbuffer;
-            }
-            else
-            {
-                depth_texture = [self newDrawBufferWithCustomSize:ctx->depth_format.mtl_pixel_format isDepthStencil:true customSize: CGSizeMake(texture.width, texture.height) ];
-                _drawBuffers[mgl_drawbuffer].depthbuffer = depth_texture;
-            }
+            depth_texture = [self windowDepthStencil: false width: texture.width height: texture.height];
         }
 
         if (ctx->stencil_format.mtl_pixel_format &&
             (ctx->state.caps.stencil_test || (pending_clear & GL_STENCIL_BUFFER_BIT)))
         {
-            if(_drawBuffers[mgl_drawbuffer].stencilbuffer)
-            {
-                stencil_texture = _drawBuffers[mgl_drawbuffer].stencilbuffer;
-            }
-            else
-            {
-                stencil_texture = [self newDrawBufferWithCustomSize:ctx->stencil_format.mtl_pixel_format isDepthStencil:true customSize: CGSizeMake(texture.width, texture.height) ];
-                _drawBuffers[mgl_drawbuffer].stencilbuffer = stencil_texture;
-            }
+            stencil_texture = [self windowDepthStencil: true width: texture.width height: texture.height];
         }
 
-        _renderPassDescriptor.colorAttachments[0].texture = texture;
+        if (want_buffer != GL_NONE)
+            _renderPassDescriptor.colorAttachments[0].texture = texture;
+        else
+            _renderPassDescriptor.defaultRasterSampleCount = texture.sampleCount;
+
+        // both window buffers: FRONT, the window's size like BACK, goes second
+        if ([self drawsBothWindowBuffers])
+        {
+            id<MTLTexture> front = [self defaultBuffer: _FRONT];
+
+            if (front && front.width == texture.width && front.height == texture.height)
+                _renderPassDescriptor.colorAttachments[1].texture = [self frontToWrite];
+        }
         _renderPassDescriptor.depthAttachment.texture = depth_texture;
         _renderPassDescriptor.stencilAttachment.texture = stencil_texture;
 
@@ -7342,8 +9902,10 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
     // draw after the encoder exists.
     // a deferred clear was checked for scissor and masks when it was issued
     bool snapped = _snapMask && (ctx->state.clear_bitmask & ~_snapMask) == 0;
+    // mtlClearBuffer decided, with the state at the time of the clear, whether
+    // a clear it opens this pass for has to be drawn; a deferred glClear never does
     bool scissored_clear = wanted_clear && !snapped &&
-        ([self scissorClipsTarget] || (attachment_clear == 0 && [self clearIsMasked: wanted_clear]));
+        (_clearIsDraw || [self scissorClipsTarget] || (attachment_clear == 0 && [self clearIsMasked: wanted_clear]));
     const GLfloat *clear_rgba = snapped ? _snapColor : STATE(color_clear_value);
     GLdouble clear_depth = snapped ? _snapDepth : STATE_VAR(depth_clear_value);
     GLuint clear_stencil = snapped ? _snapStencil : STATE_VAR(stencil_clear_value);
@@ -7362,6 +9924,14 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
         else
         {
             _renderPassDescriptor.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        }
+
+        // the window's two buffers are one draw buffer to a clear
+        if (ctx->state.framebuffer == NULL && _renderPassDescriptor.colorAttachments[1].texture)
+        {
+            _renderPassDescriptor.colorAttachments[1].clearColor = _renderPassDescriptor.colorAttachments[0].clearColor;
+            _renderPassDescriptor.colorAttachments[1].loadAction = _renderPassDescriptor.colorAttachments[0].loadAction;
+            _renderPassDescriptor.colorAttachments[1].storeAction = MTLStoreActionStore;
         }
 
         if (ctx->state.framebuffer) {
@@ -7413,7 +9983,11 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
         }
         else if (clear_fbo && (clear_fbo->depth.clear_bitmask & GL_DEPTH_BUFFER_BIT))
         {
-            _renderPassDescriptor.depthAttachment.clearDepth = clear_fbo->depth.clear_color[0];
+            // Metal takes a clear depth in [0,1] only; a floating-point
+            // buffer's value outside it is stored afterwards by mtlClearBuffer
+            GLfloat cd = clear_fbo->depth.clear_color[0];
+
+            _renderPassDescriptor.depthAttachment.clearDepth = cd < 0.0f ? 0.0 : cd > 1.0f ? 1.0 : cd;
 
             _renderPassDescriptor.depthAttachment.loadAction = MTLLoadActionClear;
             clear_fbo->depth.clear_bitmask &= ~GL_DEPTH_BUFFER_BIT;
@@ -7463,70 +10037,39 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
         _renderPassDescriptor.stencilAttachment.loadAction = MTLLoadActionLoad;
 
         if (scissored_clear)
-        {
-            bool all_color = (ctx->state.clear_bitmask & GL_COLOR_BUFFER_BIT) != 0;
-
-            // glClearBuffer* names one draw buffer and its own value;
-            // glClear means every one of them, in the glClearColor colour
-            _scissorClearColorMask = 0;
-
-            for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
-            {
-                FBOAttachment *a = (clear_fbo && i < STATE(max_color_attachments)) ? drawSlot(clear_fbo, i) : NULL;
-
-                if (_renderPassDescriptor.colorAttachments[i].texture == nil)
-                    continue;
-
-                _renderPassDescriptor.colorAttachments[i].loadAction = MTLLoadActionLoad;
-
-                if (a && (a->clear_bitmask & GL_COLOR_BUFFER_BIT))
-                    memcpy(_scissorClearColors[i], a->clear_color, sizeof(_scissorClearColors[i]));
-                else if (all_color)
-                    for (int c = 0; c < 4; c++)
-                        _scissorClearColors[i][c] = STATE(color_clear_value[c]);
-                else
-                    continue;
-
-                _scissorClearColorMask |= 1u << i;
-
-                if (hidesAlpha(ctx, i))
-                    _scissorClearColors[i][3] = 1.0f;
-            }
-
-            _scissorClearDepth = (ctx->state.clear_bitmask & GL_DEPTH_BUFFER_BIT) || !clear_fbo
-                               ? STATE_VAR(depth_clear_value) : clear_fbo->depth.clear_color[0];
-            _scissorClearStencil = (ctx->state.clear_bitmask & GL_STENCIL_BUFFER_BIT) || !clear_fbo
-                                 ? (uint32_t)STATE_VAR(stencil_clear_value) : (uint32_t)clear_fbo->stencil.clear_color[0];
-
-            ctx->state.clear_bitmask = 0;
-
-            // the draw below stands in for these, so they are spent either way
-            if (clear_fbo)
-            {
-                for (int i = 0; i < STATE(max_color_attachments); i++)
-                    clear_fbo->color_attachments[i].clear_bitmask = 0;
-
-                clear_fbo->depth.clear_bitmask = 0;
-                clear_fbo->stencil.clear_bitmask = 0;
-            }
-        }
+            [self takeClearForDraw: clear_fbo];
     }
 
     _renderPassDescriptor.colorAttachments[0].storeAction = MTLStoreActionStore;
     _renderPassDescriptor.depthAttachment.storeAction = MTLStoreActionStore;
     _renderPassDescriptor.stencilAttachment.storeAction = MTLStoreActionStore;
 
-    if (_invalidFbo && _invalidFbo == ctx->state.framebuffer)
+    // what an invalidation named need not be loaded (GL 4.6 17.4.4), unless
+    // it was bound since, which makes what another context of the share group
+    // changed in it visible here (5.3.3 rule 4)
+    if (_invalidPending && _invalidFbo == ctx->state.framebuffer)
     {
+        uint32_t bits = [self passBitsNamedBy: _invalidMask framebuffer: _invalidFbo];
+
+        if (_invalidFbo)
+            bits &= ~[self passBitsBoundSince: _invalidSince framebuffer: _invalidFbo];
+        MTLRenderPassAttachmentDescriptor *a[MAX_COLOR_ATTACHMENTS + 2];
+        uint32_t bit[MAX_COLOR_ATTACHMENTS + 2];
+        int n = 0;
+
         for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
-            if ((_invalidMask & (1u << i)) && _renderPassDescriptor.colorAttachments[i].loadAction == MTLLoadActionLoad)
-                _renderPassDescriptor.colorAttachments[i].loadAction = MTLLoadActionDontCare;
-        if ((_invalidMask & MGL_INVALIDATE_DEPTH) && _renderPassDescriptor.depthAttachment.loadAction == MTLLoadActionLoad)
-            _renderPassDescriptor.depthAttachment.loadAction = MTLLoadActionDontCare;
-        if ((_invalidMask & MGL_INVALIDATE_STENCIL) && _renderPassDescriptor.stencilAttachment.loadAction == MTLLoadActionLoad)
-            _renderPassDescriptor.stencilAttachment.loadAction = MTLLoadActionDontCare;
+            a[n] = _renderPassDescriptor.colorAttachments[i], bit[n++] = 1u << i;
+        a[n] = _renderPassDescriptor.depthAttachment, bit[n++] = MGL_PASS_DEPTH;
+        a[n] = _renderPassDescriptor.stencilAttachment, bit[n++] = MGL_PASS_STENCIL;
+
+        for (int i = 0; i < n; i++)
+            if ((bits & bit[i]) && a[i].loadAction == MTLLoadActionLoad)
+            {
+                a[i].loadAction = MTLLoadActionDontCare;
+                ctx->stats.invalidated_loads++;
+            }
     }
-    _invalidFbo = NULL;
+    _invalidPending = false;
 
     // create a render encoder from the renderpass descriptor
     // CRITICAL SAFETY: Validate inputs before creating render encoder
@@ -7539,13 +10082,7 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
     // Check if command buffer already has an active encoder (Metal API violation)
     if (_currentRenderEncoder) {
         MGL_NSERR(@"MGL WARNING: Active render encoder detected - ending it before creating new one");
-        @try {
-            [_currentRenderEncoder endEncoding];
-        } @catch (NSException *exception) {
-            MGL_NSERR(@"MGL WARNING: Exception ending existing encoder: %@", exception);
-        }
-        _currentRenderEncoder = nil;
-        [self copyBackImageShadows];
+        [self endRenderEncoding];
     }
 
     // A shader writing gl_FragDepth into a target with no depth buffer still
@@ -7597,6 +10134,26 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
     _encoderStencilFormat = _renderPassDescriptor.stencilAttachment.texture
                           ? _renderPassDescriptor.stencilAttachment.texture.pixelFormat : MTLPixelFormatInvalid;
 
+    // A program may write gl_Layer into a target that is not layered, where GL
+    // ignores it; Metal draws such a primitive into the one image only when the
+    // pass names a layer count, and reports an error without one
+    if (_renderPassDescriptor.renderTargetArrayLength == 0)
+        _renderPassDescriptor.renderTargetArrayLength = 1;
+
+    // A framebuffer object with nothing attached and no default size is
+    // incomplete: there is nothing to draw into, and Metal refuses such a pass
+    if (_renderPassDescriptor.renderTargetWidth == 0 && _renderPassDescriptor.depthAttachment.texture == nil &&
+        _renderPassDescriptor.stencilAttachment.texture == nil)
+    {
+        bool any = false;
+
+        for (int i = 0; i < MAX_COLOR_ATTACHMENTS && !any; i++)
+            any = _renderPassDescriptor.colorAttachments[i].texture != nil;
+
+        if (!any)
+            return false;
+    }
+
     // A committed buffer can't take another encoder, so swap in a fresh one
     // rather than refusing to draw for the rest of the context's life.
     if (![self liveCommandBuffer]) {
@@ -7605,10 +10162,21 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
         return false;
     }
 
+    // a pass on the window's buffers: BACK may still owe the frame last shown,
+    // or its contents may be undefined
+    if ((_backOwes || _backInvalid) && ctx->state.framebuffer == NULL)
+        [self settleBackDebtFor: _renderPassDescriptor];
+
     MGL_NSDEBUG(@"MGL DEBUG: About to create render encoder with descriptor and command buffer");
     @try {
-        _currentRenderEncoder = [[self liveCommandBuffer] renderCommandEncoderWithDescriptor: _renderPassDescriptor];
+        _currentRenderEncoder = [[self idleCommandBuffer] renderCommandEncoderWithDescriptor: _renderPassDescriptor];
+        _encoderBound = false;
+        texShadowForget(_texShadow);
+        // the shadow names none of them now
+        if (_encoderSamplers.count)
+            [_encoderSamplers removeAllObjects];
         _encoderFramebuffer = ctx->state.framebuffer;
+        _passFboName = _encoderFramebuffer ? _encoderFramebuffer->name : 0;
         ctx->stats.render_passes++;
         if (!_currentRenderEncoder) {
             MGL_NSERR(@"MGL ERROR: Failed to create render encoder - invalid render pass descriptor or command buffer");
@@ -7625,11 +10193,14 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
         _currentRenderEncoder = NULL;
         return false;
     }
-    _currentRenderEncoder.label = @"GL Render Encoder";
+    // labelled as it ends (describePassEnding), when its draws are known
+    _passDraws = 0;
+    [self forgetRenderStateShadow];
+    [self recordPassSignature];
+
+    // a new encoder holds no buffers
+    [self forgetBufferShadow];
     _renderWaited = [self waitForBarrier: nil render: _currentRenderEncoder];
-
-    [self beginOcclusionCountingOnEncoder];
-
 
     // apply all state that isn't included in a renderPassDescriptor into the render encoder
     [self updateCurrentRenderEncoder];
@@ -7638,44 +10209,18 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
     {
         [self drawScissoredClear: _pendingScissorClear];
         _pendingScissorClear = 0;
+
+        // the clear trampled the state just sent, and forgot it
+        [self updateCurrentRenderEncoder];
     }
 
-    // a mesh program takes no vertex arrays
-    if (mglProgramIsMesh(ctx->state.program) && !_clearOnly)
-    {
-        if (![self bindMeshStageBuffers: &ctx->state.mesh_buffer_map_list stage: _MESH_SHADER] ||
-            ![self bindMeshStageBuffers: &ctx->state.task_buffer_map_list stage: _TASK_SHADER] ||
-            ![self bindFragmentBuffersToCurrentRenderEncoder] ||
-            ![self bindTexturesForStage: _MESH_SHADER] || ![self bindTexturesForStage: _TASK_SHADER] ||
-            ![self bindTexturesForStage: _FRAGMENT_SHADER])
-        {
-            [self recordGPUError];
-            return false;
-        }
-    }
-    // only bind all this if there is a VAO and something will be drawn
-    else if (VAO() && !_clearOnly)
-    {
-        if ([self bindVertexBuffersToCurrentRenderEncoder] == false)
-        {
-            DEBUG_PRINT("vertex buffer binding failed\n");
-            [self recordGPUError];
-            return false;
-        }
+    // after the clear's draw: a clear adds no samples to an occlusion query
+    [self beginOcclusionCountingOnEncoder];
 
-        if ([self bindFragmentBuffersToCurrentRenderEncoder] == false)
-        {
-            DEBUG_PRINT("fragment buffer binding failed\n");
-            [self recordGPUError];
-            return false;
-        }
-
-        if ([self bindTexturesToCurrentRenderEncoder] == false)
-        {
-            DEBUG_PRINT("texture binding failed\n");
-            [self recordGPUError];
-            return false;
-        }
+    if (!_clearOnly && ![self bindEncoderFromMaps])
+    {
+        [self recordGPUError];
+        return false;
     }
 
     // Record successful render encoder creation (final success)
@@ -7683,6 +10228,55 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
     return true;
         
     } //     @autoreleasepool
+}
+
+// Every buffer and texture slot of the open encoder, sent from the maps as
+// they stand. Sets _encoderBound once done; with no vertex array (and no mesh
+// program) there is nothing to send yet and it stays false.
+- (bool) bindEncoderFromMaps
+{
+    // a mesh program takes no vertex arrays
+    if (mglProgramIsMesh(ctx->state.program))
+    {
+        _texBindPass++;
+        if (![self bindMeshStageBuffers: &ctx->state.mesh_buffer_map_list stage: _MESH_SHADER] ||
+            ![self bindMeshStageBuffers: &ctx->state.task_buffer_map_list stage: _TASK_SHADER] ||
+            ![self bindFragmentBuffersToCurrentRenderEncoder] ||
+            ![self bindTexturesForStage: _MESH_SHADER] || ![self bindTexturesForStage: _TASK_SHADER] ||
+            ![self bindTexturesForStage: _FRAGMENT_SHADER])
+            return false;
+    }
+    // only bind all this if there is a VAO and something will be drawn
+    else if (VAO())
+    {
+        // buffers written since they were last sent get their Metal storage
+        // brought up to date before it is bound
+        RETURN_FALSE_ON_FAILURE([self updateDirtyBaseBufferList: &ctx->state.vertex_buffer_map_list]);
+        RETURN_FALSE_ON_FAILURE([self updateDirtyBaseBufferList: &ctx->state.fragment_buffer_map_list]);
+
+        if ([self bindVertexBuffersToCurrentRenderEncoder] == false)
+        {
+            DEBUG_PRINT("vertex buffer binding failed\n");
+            return false;
+        }
+
+        if ([self bindFragmentBuffersToCurrentRenderEncoder] == false)
+        {
+            DEBUG_PRINT("fragment buffer binding failed\n");
+            return false;
+        }
+
+        if ([self bindTexturesToCurrentRenderEncoder] == false)
+        {
+            DEBUG_PRINT("texture binding failed\n");
+            return false;
+        }
+    }
+    else
+        return true;
+
+    _encoderBound = true;
+    return true;
 }
 
 // A committed command buffer cannot take another encoder; Metal asserts inside
@@ -7704,8 +10298,20 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
         [self endComputeEncoding];
         [self endRenderEncoding];
 
-        _currentCommandBuffer = [_commandQueue commandBuffer];
+        // ending them can copy image shadows back, which asks for this
+        // buffer and may already have made the fresh one
+        if (_currentCommandBuffer == nil || _currentCommandBuffer.status >= MTLCommandBufferStatusCommitted)
+        {
+            // promises left are a dropped buffer's (a commit takes them)
+            if (_promises.count)
+                [self resendDroppedSignals];
+            _currentCommandBuffer = [[self workQueue] commandBuffer];
+        }
     }
+
+    // every encoder, event, fence and scratch tie on the live buffer comes
+    // through here (idleCommandBuffer included): asked for, it is in use
+    _cbUsed = true;
 
     return _currentCommandBuffer;
 }
@@ -7750,6 +10356,184 @@ typedef struct { float color[MAX_COLOR_ATTACHMENTS][4]; float depth; float pad[3
                 return true;
 
     return false;
+}
+
+// Takes the clears waiting on clear_fbo for drawScissoredClear: the colour of
+// each draw buffer of the open pass, the depth and the stencil value, as they
+// are now. The waiting bits are spent. Returns the buffers to clear.
+- (GLbitfield) takeClearForDraw: (Framebuffer *) clear_fbo
+{
+    GLbitfield state_bits = ctx->state.clear_framebuffer == clear_fbo ? ctx->state.clear_bitmask : 0;
+    GLbitfield wanted = state_bits;
+    bool all_color = (state_bits & GL_COLOR_BUFFER_BIT) != 0;
+
+    if (clear_fbo)
+    {
+        for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+            wanted |= clear_fbo->color_attachments[i].clear_bitmask;
+        wanted |= clear_fbo->depth.clear_bitmask | clear_fbo->stencil.clear_bitmask;
+    }
+
+    // glClearBuffer* names one draw buffer and its own value;
+    // glClear means every one of them, in the glClearColor colour
+    _scissorClearColorMask = 0;
+
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+    {
+        FBOAttachment *a = (clear_fbo && i < STATE(max_color_attachments)) ? drawSlot(clear_fbo, i) : NULL;
+
+        if (_renderPassDescriptor.colorAttachments[i].texture == nil)
+            continue;
+
+        if (a && (a->clear_bitmask & GL_COLOR_BUFFER_BIT))
+            memcpy(_scissorClearColors[i], a->clear_color, sizeof(_scissorClearColors[i]));
+        else if (all_color)
+            for (int c = 0; c < 4; c++)
+                _scissorClearColors[i][c] = STATE(color_clear_value[c]);
+        else
+            continue;
+
+        _scissorClearColorMask |= 1u << i;
+
+        if (hidesAlpha(ctx, i))
+            _scissorClearColors[i][3] = 1.0f;
+    }
+
+    _scissorClearDepth = (state_bits & GL_DEPTH_BUFFER_BIT) || !clear_fbo
+                       ? STATE_VAR(depth_clear_value) : clear_fbo->depth.clear_color[0];
+    // a floating-point attachment keeps glClearBuffer's depth unclamped, but
+    // the quad outside [0,1] would be clipped and clear nothing, depth or
+    // stencil; Metal's load action clamps its clearDepth to 1 as well
+    _scissorClearDepth = _scissorClearDepth < 0.0f ? 0.0f : _scissorClearDepth > 1.0f ? 1.0f : _scissorClearDepth;
+    _scissorClearStencil = (state_bits & GL_STENCIL_BUFFER_BIT) || !clear_fbo
+                         ? (uint32_t)STATE_VAR(stencil_clear_value) : (uint32_t)clear_fbo->stencil.clear_color[0];
+
+    ctx->state.clear_bitmask = 0;
+
+    // the draw stands in for these, so they are spent either way
+    if (clear_fbo)
+    {
+        for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+            clear_fbo->color_attachments[i].clear_bitmask = 0;
+        clear_fbo->depth.clear_bitmask = 0;
+        clear_fbo->stencil.clear_bitmask = 0;
+    }
+
+    return wanted;
+}
+
+// The clear bits glClearBuffer* left on fb's attachments
+- (GLbitfield) attachmentClearBits: (Framebuffer *) fb
+{
+    GLbitfield bits = 0;
+
+    for (int i = 0; fb && i < MAX_COLOR_ATTACHMENTS; i++)
+        bits |= fb->color_attachments[i].clear_bitmask;
+
+    return fb ? bits | fb->depth.clear_bitmask | fb->stencil.clear_bitmask : 0;
+}
+
+// glClearBuffer* writes through the same masks as glClear, per draw buffer
+- (bool) attachmentClearIsMasked: (Framebuffer *) fb
+{
+    for (int i = 0; i < STATE(max_color_attachments); i++)
+    {
+        FBOAttachment *a = drawSlot(fb, i);
+
+        if (a && (a->clear_bitmask & GL_COLOR_BUFFER_BIT) && ctx->state.caps.use_color_mask[i] &&
+            !(ctx->state.var.color_writemask[i][0] && ctx->state.var.color_writemask[i][1] &&
+              ctx->state.var.color_writemask[i][2] && ctx->state.var.color_writemask[i][3]))
+            return true;
+    }
+
+    if ((fb->depth.clear_bitmask & GL_DEPTH_BUFFER_BIT) && !ctx->state.var.depth_writemask)
+        return true;
+
+    if ((fb->stencil.clear_bitmask & GL_STENCIL_BUFFER_BIT) && (ctx->state.var.stencil_writemask & 0xFF) != 0xFF)
+        return true;
+
+    return false;
+}
+
+// True when the pass open now is the one a draw issued now would go on using,
+// and it has every buffer the clear writes: the clear is then drawn into it.
+// Mirrors the cases where processGLState ends the encoder.
+- (bool) passTakesClearFor: (Framebuffer *) fb clearing: (GLbitfield) req
+{
+    if (_currentRenderEncoder == nil || _encoderFramebuffer != fb || _applyingClears)
+        return false;
+
+    // new attachments, draw buffers or sRGB mode: the next draw starts a new pass
+    if (fb && (fb->dirty_bits & DIRTY_FBO_BINDING))
+        return false;
+
+    // the window's pass may have been opened without depth or stencil, or for
+    // another of its draw buffers than glDrawBuffer selects now
+    if (!fb && (((req & GL_DEPTH_BUFFER_BIT) && _encoderDepthFormat == MTLPixelFormatInvalid) ||
+                ((req & GL_STENCIL_BUFFER_BIT) && _encoderStencilFormat == MTLPixelFormatInvalid) ||
+                STATE(default_draw_buffer) != _passDefaultDrawBuffer))
+        return false;
+
+    return true;
+}
+
+// Whether a clear has to be drawn rather than be a load action: a scissor box
+// short of the target, or a write mask. The target's size is only known with
+// its pass open; without one a scissored clear is drawn, which is always right.
+- (bool) clearNeedsDrawFor: (Framebuffer *) fb type: (GLuint) type mask: (GLbitfield) req passOpen: (bool) open
+{
+    if (ctx->state.caps.scissor_test && (!open || [self scissorClipsTarget]))
+        return true;
+
+    if (type == 0 && fb)
+        return [self attachmentClearIsMasked: fb];
+
+    return [self clearIsMasked: req];
+}
+
+// A clear drawn into the pass already open on the bound framebuffer: what was
+// drawn before stays under it, and nothing is stored and loaded again.
+- (void) clearInOpenPass
+{
+    GLbitfield wanted = [self takeClearForDraw: ctx->state.framebuffer];
+
+    if (wanted == 0)
+        return;
+
+    // the encoder's scissor box (and the rest) as they are now
+    [self updateCurrentRenderEncoder];
+
+    // a clear adds no samples to an occlusion query
+    [_currentRenderEncoder setVisibilityResultMode: MTLVisibilityResultModeDisabled offset: 0];
+    [self drawScissoredClear: wanted];
+    [self beginOcclusionCountingOnEncoder];
+
+    [self invalidateEncoderBindings];
+}
+
+static void holdAttachmentClears(Framebuffer *fb, GLbitfield held[MAX_COLOR_ATTACHMENTS + 2])
+{
+    memset(held, 0, sizeof(GLbitfield) * (MAX_COLOR_ATTACHMENTS + 2));
+    if (!fb)
+        return;
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+    {
+        held[i] = fb->color_attachments[i].clear_bitmask;
+        fb->color_attachments[i].clear_bitmask = 0;
+    }
+    held[MAX_COLOR_ATTACHMENTS] = fb->depth.clear_bitmask;
+    held[MAX_COLOR_ATTACHMENTS + 1] = fb->stencil.clear_bitmask;
+    fb->depth.clear_bitmask = fb->stencil.clear_bitmask = 0;
+}
+
+static void restoreAttachmentClears(Framebuffer *fb, const GLbitfield held[MAX_COLOR_ATTACHMENTS + 2])
+{
+    if (!fb)
+        return;
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+        fb->color_attachments[i].clear_bitmask = held[i];
+    fb->depth.clear_bitmask = held[MAX_COLOR_ATTACHMENTS];
+    fb->stencil.clear_bitmask = held[MAX_COLOR_ATTACHMENTS + 1];
 }
 
 // Metal's colour type for a format: 'f' float, 'i' signed int, 'u' unsigned
@@ -7936,7 +10720,8 @@ static char clearColorKind(MTLPixelFormat f)
     NSUInteger th = _renderPassDescriptor.renderTargetHeight;
 
     [_currentRenderEncoder setRenderPipelineState: ps];
-    [_currentRenderEncoder setDepthStencilState: [_device newDepthStencilStateWithDescriptor: dsd]];
+    _encoderPipeline = nil;
+    [_currentRenderEncoder setDepthStencilState: [self depthStencilStateFor: dsd]];
     [_currentRenderEncoder setStencilReferenceValue: _scissorClearStencil & 0xFF];
     [_currentRenderEncoder setCullMode: MTLCullModeNone];
     [_currentRenderEncoder setTriangleFillMode: MTLTriangleFillModeFill];
@@ -7952,11 +10737,14 @@ static char clearColorKind(MTLPixelFormat f)
     }
     [_currentRenderEncoder setVertexBytes: &in length: sizeof in atIndex: 0];
     [_currentRenderEncoder setFragmentBytes: &in length: sizeof in atIndex: 0];
+    [self forgetBufferSlot: 0 index: 0];
+    [self forgetBufferSlot: 1 index: 0];
 
     [_currentRenderEncoder drawPrimitives: MTLPrimitiveTypeTriangle vertexStart: 0 vertexCount: 3
                             instanceCount: layers > 1 ? layers : 1];
 
     // whatever the app had set has been trampled
+    [self forgetRenderStateShadow];
     ctx->state.dirty_bits |= DIRTY_STATE | DIRTY_RENDER_STATE | DIRTY_ALPHA_STATE;
 }
 
@@ -8041,18 +10829,7 @@ static char clearColorKind(MTLPixelFormat f)
 
     // STEP 0: End any existing encoder to prevent MTLReleaseAssertionFailure
     [self endComputeEncoding];
-
-    if (_currentRenderEncoder) {
-        MGL_NSINFO(@"MGL INFO: Ending existing render encoder before creating new command buffer");
-        @try {
-            [_currentRenderEncoder endEncoding];
-            _currentRenderEncoder = nil;
-            [self copyBackImageShadows];
-        } @catch (NSException *exception) {
-            MGL_NSERR(@"MGL WARNING: Exception ending render encoder: %@", exception);
-            _currentRenderEncoder = nil; // Force clear even on exception
-        }
-    }
+    [self endRenderEncoding];
 
     // STEP 1: Clean up any existing sync events safely
     [self retireSyncList];
@@ -8076,37 +10853,6 @@ static char clearColorKind(MTLPixelFormat f)
             }
         }
 
-        // CRITICAL FIX: Validate _commandQueue before dereferencing to prevent NULL pointer crashes
-        if (!_commandQueue) {
-            MGL_NSINFO(@"MGL AGX CRITICAL: _commandQueue is NULL - cannot create command buffer");
-            [self recordGPUError];
-            return false;
-        }
-
-        // Additional validation: Ensure _commandQueue is a valid Metal object
-        @try {
-            // Test if _commandQueue is valid by checking its class
-            Class queueClass = [_commandQueue class];
-            if (!queueClass) {
-                MGL_NSINFO(@"MGL AGX CRITICAL: _commandQueue is invalid (no class) - recreating");
-                _commandQueue = [_device newCommandQueue];
-                if (!_commandQueue) {
-                    MGL_NSINFO(@"MGL AGX CRITICAL: Failed to recreate command queue");
-                    [self recordGPUError];
-                    return false;
-                }
-            }
-        } @catch (NSException *exception) {
-            MGL_NSINFO(@"MGL AGX CRITICAL: _commandQueue validation exception: %@ - recreating", exception);
-            [self recordGPUError];
-            _commandQueue = [_device newCommandQueue];
-            if (!_commandQueue) {
-                MGL_NSINFO(@"MGL AGX CRITICAL: Failed to recreate command queue after exception");
-                [self recordGPUError];
-                return false;
-            }
-        }
-
         // Anything recorded on the outgoing buffer is lost unless it is
         // committed first. This is where compute dispatches used to disappear:
         // the dispatch set DIRTY_ALL, the next processGLState asked for a fresh
@@ -8119,16 +10865,10 @@ static char clearColorKind(MTLPixelFormat f)
                 MGL_INFO("MGLCOMP: committing outgoing cmdbuf %p before replacing it\n",
                          (__bridge void *)_currentCommandBuffer);
 
-            [_scratchPool recycleWhenComplete: _currentCommandBuffer];
-
-            @try {
-                [_currentCommandBuffer commit];
-            } @catch (NSException *exception) {
-                MGL_NSERR(@"MGL WARNING: could not commit outgoing command buffer: %@", exception);
-            }
+            [self commitCurrentCommandBuffer];
         }
 
-        _currentCommandBuffer = [_commandQueue commandBuffer];
+        _currentCommandBuffer = [[self workQueue] commandBuffer];
         if (!_currentCommandBuffer) {
             MGL_NSINFO(@"MGL AGX ERROR: Failed to create Metal command buffer - command queue may be in error state");
             [self recordGPUError];
@@ -8169,6 +10909,7 @@ static char clearColorKind(MTLPixelFormat f)
             return false;
         }
 
+        _cbUsed = false;
         MGL_NSINFO(@"MGL INFO: Successfully created new Metal command buffer (AGX validated)");
     } @catch (NSException *exception) {
         MGL_NSINFO(@"MGL AGX ERROR: Exception creating command buffer: %@", exception);
@@ -8180,10 +10921,46 @@ static char clearColorKind(MTLPixelFormat f)
         return false;
     }
 
+    // Every value a command buffer dropped uncommitted was to signal (its
+    // promises, and the fence recorded on it) still goes off, after
+    // everything already on the queue, and is raised if that buffer fails too.
+    // Anything left in _promises here belongs to a buffer that was dropped: a
+    // commit takes them.
+    if ((_pendingSignalValue && _currentEvent) || _promises.count)
+    {
+        if (_pendingSignalValue && _currentEvent)
+            [self promise: _currentEvent value: _pendingSignalValue];
+        _pendingSignalValue = 0;
+        [self resendDroppedSignals];
+    }
+
     _currentEvent = NULL;
     _currentSyncName = 0;
 
     return true;
+}
+
+// The promises of a command buffer dropped uncommitted, sent again on a buffer
+// of their own after everything already on the queue, whose handler raises
+// them if it fails too. From newCommandBuffer, and from liveCommandBuffer when
+// it replaces a buffer dropped without its commit (whose promises would
+// otherwise ride on the next commit and be raised only if that one failed).
+- (void) resendDroppedSignals
+{
+    id<MTLCommandBuffer> s = [[self workQueue] commandBuffer];
+    NSArray<NSArray *> *promises = _promises;
+
+    _promises = nil;
+    for (NSArray *p in promises)
+        [s encodeSignalEvent: p[0] value: [p[1] unsignedLongLongValue]];
+    [s addCompletedHandler: ^(id<MTLCommandBuffer> done) {
+        if (done.error)
+            for (NSArray *p in promises)
+                raiseLostSignal(p[0], [p[1] unsignedLongLongValue]);
+    }];
+    ctx->stats.commits++;
+    [self commitSide: s];
+    _lastCommitted = s;
 }
 
 - (bool) newCommandBufferAndRenderEncoder
@@ -8322,21 +11099,19 @@ static int blitIntegerKind(MTLPixelFormat f)
         _blitPipelines[key] = pipeline;
     }
 
-    [self endComputeEncoding];
-    [self endRenderEncoding];
-
-    id<MTLCommandBuffer> cmd = [self liveCommandBuffer];
-
-    if (cmd == nil)
-        return false;
-
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    // The pipeline has no blending and writes every channel, the pass has no
+    // scissor, and the one triangle covers the viewport, so a blit over all
+    // of the destination writes every pixel and need not load the old ones.
+    // A blit over part of it keeps the rest.
+    bool whole = dstOrigin.x == 0 && dstOrigin.y == 0 &&
+                 dstSize.width >= dst.width && dstSize.height >= dst.height;
 
     pass.colorAttachments[0].texture = dst;
-    pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    pass.colorAttachments[0].loadAction = whole ? MTLLoadActionDontCare : MTLLoadActionLoad;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor: pass];
+    id<MTLRenderCommandEncoder> enc = [self newPassEncoder: pass];
 
     if (enc == nil)
         return false;
@@ -8366,8 +11141,10 @@ static int blitIntegerKind(MTLPixelFormat f)
 
     if (nearest)
     {
-        float fargs[9] = { rect[0], rect[1], rect[2], rect[3], (float)dstOrigin.x, (float)dstOrigin.y,
-                           (float)dstSize.width, (float)dstSize.height, _blitFlipY ? 1.0f : 0.0f };
+        // MGLBlitNearestArgs: four float2s and a float, padded to its 8-byte
+        // alignment, so 40 bytes; the last float is that padding
+        float fargs[10] = { rect[0], rect[1], rect[2], rect[3], (float)dstOrigin.x, (float)dstOrigin.y,
+                            (float)dstSize.width, (float)dstSize.height, _blitFlipY ? 1.0f : 0.0f, 0.0f };
 
         [enc setFragmentBytes: fargs length: sizeof(fargs) atIndex: 0];
     }
@@ -8379,101 +11156,267 @@ static int blitIntegerKind(MTLPixelFormat f)
     return true;
 }
 
-// A 1x1 black stand-in for a sampler the app declared but never bound. Metal
-// faults on a nil texture, and GL says reads from an incomplete texture are
-// black, so this is both safe and about right.
+// The stand-in for an imageBuffer unit with nothing valid on it. Buffer
+// images have no page checks (the shader compiler makes none for them), so
+// the stand-in takes their stores, and the shared one below would hand them
+// to every other program's empty unit (GL 4.6 §8.26: loads read zero). So
+// each binding gets a zeroed one that no work still recorded or running
+// uses. A context keeps up to MGL_IMAGE_BUFFER_STAND_INS_KEPT of a kind in
+// the order they were bound; one is in use until the command buffer it was
+// bound in completes (its status, read here: no handler, so a glFinish frees
+// it at once). A queue completes its buffers in order, so if the oldest is
+// in use the rest are too, and only the oldest is looked at: a free one is
+// zeroed again on the CPU (shared storage, 64 bytes) and moves to the back.
+// Otherwise a new one, kept if there is room; if not, the command buffer it
+// is bound in keeps it (Metal retains what is bound) and it goes with that
+// buffer. So a binding costs the same however much is in flight, and nothing
+// in flight is reused or waited for. Only for an app that left the unit
+// empty, never on an ordinary program's draws.
+// Stores through the unit are seen by its loads until it is bound again (a
+// known limit; see the design note).
+- (id<MTLTexture>) imageBufferStandIn: (GLenum) gl_type
+{
+    id<MTLTexture> like = [self dummyTextureForGLType: gl_type];
+    id<MTLCommandBuffer> cb = _currentCommandBuffer;
+    int kind = like.pixelFormat == MTLPixelFormatR32Sint ? 1 : like.pixelFormat == MTLPixelFormatR32Uint ? 2 : 0;
+
+    if (like.buffer == nil || cb == nil || cb.status > MTLCommandBufferStatusEnqueued)
+        return like;
+
+    if (_imageBufferStandIns[kind] == nil)
+        _imageBufferStandIns[kind] = [NSMutableArray array];
+
+    NSMutableArray<MGLImageBufferStandIn *> *kept = _imageBufferStandIns[kind];
+    MGLImageBufferStandIn *use = kept.firstObject;
+    id<MTLCommandBuffer> last = use ? use->cb : nil;
+
+    if (use && (last == nil || last.status >= MTLCommandBufferStatusCompleted))
+    {
+        [kept removeObjectAtIndex: 0];
+        memset(use->tex.buffer.contents, 0, use->tex.buffer.length);
+    }
+    else
+    {
+        id<MTLBuffer> store = [_device newBufferWithLength: like.buffer.length options: MTLResourceStorageModeShared];
+        MTLTextureDescriptor *desc =
+            [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat: like.pixelFormat width: like.width
+                                                         resourceOptions: MTLResourceStorageModeShared
+                                                                   usage: like.usage];
+        id<MTLTexture> tex = store ? [store newTextureWithDescriptor: desc offset: 0
+                                                         bytesPerRow: like.bufferBytesPerRow] : nil;
+
+        if (tex == nil)
+            return like;
+        memset(store.contents, 0, store.length);
+
+        if (kept.count >= MGL_IMAGE_BUFFER_STAND_INS_KEPT)
+            return tex;
+
+        use = [MGLImageBufferStandIn new];
+        use->tex = tex;
+        ctx->stats.image_buffer_stand_ins++;
+    }
+
+    use->cb = cb;
+    [kept addObject: use];
+
+    return use->tex;
+}
+
+// A stand-in for a sampler or image the app declared but left with nothing
+// usable bound. Metal faults on a nil texture and checks that the texture's
+// type and data type match the shader's, so there is one of each kind: GL
+// reads an incomplete texture as (0,0,0,1) (§11.1.3.5), and an image unit
+// with nothing valid loads zero (§8.26), which the image's page guard makes
+// of any texel. Integer kinds are R32, which reads (0,0,0,1) and takes atomics.
+// Shadow samplers are depth textures in the shader, and get a Depth32Float
+// one holding 0.
 - (id<MTLTexture>) dummyTextureForGLType: (GLenum) gl_type
 {
     MTLTextureType mtl_type;
-    int slot;
+    int slot, kind = 0;     // kind: 0 float, 1 int, 2 unsigned, 3 depth
 
     switch (gl_type)
     {
-        case GL_SAMPLER_3D:
-        case GL_INT_SAMPLER_3D:
-        case GL_UNSIGNED_INT_SAMPLER_3D:
-        case GL_IMAGE_3D:
+        case GL_INT_SAMPLER_1D: case GL_INT_SAMPLER_2D: case GL_INT_SAMPLER_3D: case GL_INT_SAMPLER_CUBE:
+        case GL_INT_SAMPLER_1D_ARRAY: case GL_INT_SAMPLER_2D_ARRAY: case GL_INT_SAMPLER_2D_RECT:
+        case GL_INT_SAMPLER_CUBE_MAP_ARRAY: case GL_INT_SAMPLER_BUFFER: case GL_INT_SAMPLER_2D_MULTISAMPLE:
+        case GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY:
+        case GL_INT_IMAGE_1D: case GL_INT_IMAGE_2D: case GL_INT_IMAGE_3D: case GL_INT_IMAGE_2D_RECT:
+        case GL_INT_IMAGE_CUBE: case GL_INT_IMAGE_BUFFER: case GL_INT_IMAGE_1D_ARRAY: case GL_INT_IMAGE_2D_ARRAY:
+        case GL_INT_IMAGE_CUBE_MAP_ARRAY: case GL_INT_IMAGE_2D_MULTISAMPLE: case GL_INT_IMAGE_2D_MULTISAMPLE_ARRAY:
+            kind = 1; break;
+        case GL_UNSIGNED_INT_SAMPLER_1D: case GL_UNSIGNED_INT_SAMPLER_2D: case GL_UNSIGNED_INT_SAMPLER_3D:
+        case GL_UNSIGNED_INT_SAMPLER_CUBE: case GL_UNSIGNED_INT_SAMPLER_1D_ARRAY:
+        case GL_UNSIGNED_INT_SAMPLER_2D_ARRAY: case GL_UNSIGNED_INT_SAMPLER_2D_RECT:
+        case GL_UNSIGNED_INT_SAMPLER_CUBE_MAP_ARRAY: case GL_UNSIGNED_INT_SAMPLER_BUFFER:
+        case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE: case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY:
+        case GL_UNSIGNED_INT_IMAGE_1D: case GL_UNSIGNED_INT_IMAGE_2D: case GL_UNSIGNED_INT_IMAGE_3D:
+        case GL_UNSIGNED_INT_IMAGE_2D_RECT: case GL_UNSIGNED_INT_IMAGE_CUBE: case GL_UNSIGNED_INT_IMAGE_BUFFER:
+        case GL_UNSIGNED_INT_IMAGE_1D_ARRAY: case GL_UNSIGNED_INT_IMAGE_2D_ARRAY:
+        case GL_UNSIGNED_INT_IMAGE_CUBE_MAP_ARRAY: case GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE:
+        case GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE_ARRAY:
+            kind = 2; break;
+        case GL_SAMPLER_1D_SHADOW: case GL_SAMPLER_2D_SHADOW: case GL_SAMPLER_CUBE_SHADOW:
+        case GL_SAMPLER_1D_ARRAY_SHADOW: case GL_SAMPLER_2D_ARRAY_SHADOW: case GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW:
+        case GL_SAMPLER_2D_RECT_SHADOW:
+            kind = 3; break;
+        default:
+            break;
+    }
+
+    switch (gl_type)
+    {
+        case GL_SAMPLER_3D: case GL_INT_SAMPLER_3D: case GL_UNSIGNED_INT_SAMPLER_3D:
+        case GL_IMAGE_3D: case GL_INT_IMAGE_3D: case GL_UNSIGNED_INT_IMAGE_3D:
             mtl_type = MTLTextureType3D; slot = 1; break;
 
-        case GL_SAMPLER_CUBE:
-        case GL_SAMPLER_CUBE_SHADOW:
-        case GL_INT_SAMPLER_CUBE:
+        case GL_SAMPLER_CUBE: case GL_SAMPLER_CUBE_SHADOW: case GL_INT_SAMPLER_CUBE:
         case GL_UNSIGNED_INT_SAMPLER_CUBE:
-        case GL_IMAGE_CUBE:
+        case GL_IMAGE_CUBE: case GL_INT_IMAGE_CUBE: case GL_UNSIGNED_INT_IMAGE_CUBE:
             mtl_type = MTLTextureTypeCube; slot = 2; break;
 
-        case GL_SAMPLER_1D_ARRAY:
-        case GL_SAMPLER_1D_ARRAY_SHADOW:
-        case GL_INT_SAMPLER_1D_ARRAY:
+        case GL_SAMPLER_1D_ARRAY: case GL_SAMPLER_1D_ARRAY_SHADOW: case GL_INT_SAMPLER_1D_ARRAY:
         case GL_UNSIGNED_INT_SAMPLER_1D_ARRAY:
-        case GL_IMAGE_1D_ARRAY:
-        case GL_SAMPLER_2D_ARRAY:
-        case GL_SAMPLER_2D_ARRAY_SHADOW:
-        case GL_INT_SAMPLER_2D_ARRAY:
+        case GL_SAMPLER_2D_ARRAY: case GL_SAMPLER_2D_ARRAY_SHADOW: case GL_INT_SAMPLER_2D_ARRAY:
         case GL_UNSIGNED_INT_SAMPLER_2D_ARRAY:
-        case GL_IMAGE_2D_ARRAY:
-        case GL_INT_IMAGE_2D_ARRAY:
-        case GL_UNSIGNED_INT_IMAGE_2D_ARRAY:
-        case GL_INT_IMAGE_1D_ARRAY:
-        case GL_UNSIGNED_INT_IMAGE_1D_ARRAY:
+        case GL_IMAGE_1D_ARRAY: case GL_INT_IMAGE_1D_ARRAY: case GL_UNSIGNED_INT_IMAGE_1D_ARRAY:
+        case GL_IMAGE_2D_ARRAY: case GL_INT_IMAGE_2D_ARRAY: case GL_UNSIGNED_INT_IMAGE_2D_ARRAY:
         // a multisampled image is a layer per sample
-        case GL_IMAGE_2D_MULTISAMPLE:
-        case GL_INT_IMAGE_2D_MULTISAMPLE:
-        case GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE:
-        case GL_IMAGE_2D_MULTISAMPLE_ARRAY:
-        case GL_INT_IMAGE_2D_MULTISAMPLE_ARRAY:
+        case GL_IMAGE_2D_MULTISAMPLE: case GL_INT_IMAGE_2D_MULTISAMPLE: case GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE:
+        case GL_IMAGE_2D_MULTISAMPLE_ARRAY: case GL_INT_IMAGE_2D_MULTISAMPLE_ARRAY:
         case GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE_ARRAY:
             mtl_type = MTLTextureType2DArray; slot = 3; break;
+
+        case GL_SAMPLER_CUBE_MAP_ARRAY: case GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW: case GL_INT_SAMPLER_CUBE_MAP_ARRAY:
+        case GL_UNSIGNED_INT_SAMPLER_CUBE_MAP_ARRAY:
+        case GL_IMAGE_CUBE_MAP_ARRAY: case GL_INT_IMAGE_CUBE_MAP_ARRAY: case GL_UNSIGNED_INT_IMAGE_CUBE_MAP_ARRAY:
+            mtl_type = MTLTextureTypeCubeArray; slot = 4; break;
+
+        case GL_SAMPLER_2D_MULTISAMPLE: case GL_INT_SAMPLER_2D_MULTISAMPLE:
+        case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE:
+            mtl_type = MTLTextureType2DMultisample; slot = 5; break;
+
+        case GL_SAMPLER_2D_MULTISAMPLE_ARRAY: case GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY:
+        case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY:
+            mtl_type = MTLTextureType2DMultisampleArray; slot = 6; break;
+
+        case GL_SAMPLER_BUFFER: case GL_INT_SAMPLER_BUFFER: case GL_UNSIGNED_INT_SAMPLER_BUFFER:
+        case GL_IMAGE_BUFFER: case GL_INT_IMAGE_BUFFER: case GL_UNSIGNED_INT_IMAGE_BUFFER:
+            mtl_type = MTLTextureTypeTextureBuffer; slot = 7; break;
 
         default:
             mtl_type = MTLTextureType2D; slot = 0; break;
     }
 
-    // images get their own, all zero and writable: an invalid unit loads zero
-    bool image = gl_type >= GL_IMAGE_1D && gl_type <= GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE_ARRAY;
+    // images get their own, writable; their loads read zero
+    bool image = (gl_type >= GL_IMAGE_1D && gl_type <= GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE_ARRAY);
+    __strong id<MTLTexture> *cache = &_dummyTextures[slot][kind][image ? 1 : 0];
 
-    if (image)
-        slot += 4;
+    if (*cache != nil)
+        return *cache;
 
-    if (_dummyTextures[slot] == nil)
+    static const MTLPixelFormat formats[4] = { MTLPixelFormatRGBA8Unorm, MTLPixelFormatR32Sint, MTLPixelFormatR32Uint,
+                                               MTLPixelFormatDepth32Float };
+    MTLPixelFormat format = formats[kind];
+    MTLTextureUsage usage = image ? MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite : MTLTextureUsageShaderRead;
+    bool ms = mtl_type == MTLTextureType2DMultisample || mtl_type == MTLTextureType2DMultisampleArray;
+    // GL's incomplete texture: (0,0,0,1); an integer one holds 0, which a
+    // one-channel texture reads with alpha 1
+    const uint8_t texel[4] = { 0, 0, 0, (image || kind) ? 0 : 255 };
+    bool depth = kind == 3;
+    id<MTLTexture> tex = nil;
+
+    if (mtl_type == MTLTextureTypeTextureBuffer)
+    {
+        NSUInteger align = [_device minimumLinearTextureAlignmentForPixelFormat: format];
+        NSUInteger row = MAX(align, (NSUInteger)64);
+        id<MTLBuffer> store = [_device newBufferWithLength: row options: MTLResourceStorageModeShared];
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat: format
+                                                                                            width: 16
+                                                                                  resourceOptions: MTLResourceStorageModeShared
+                                                                                            usage: usage];
+
+        if (store)
+        {
+            memset(store.contents, 0, row);
+            for (int i = 0; kind == 0 && !image && i < 16; i++)
+                ((uint8_t *)store.contents)[i * 4 + 3] = 255;
+            tex = [store newTextureWithDescriptor: desc offset: 0 bytesPerRow: row];
+        }
+    }
+    else
     {
         MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
 
         desc.textureType = mtl_type;
-        desc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        desc.pixelFormat = format;
         desc.width = 1;
         desc.height = 1;
-        desc.depth = (mtl_type == MTLTextureType3D) ? 1 : 1;
-        desc.arrayLength = (mtl_type == MTLTextureType2DArray) ? 1 : 1;
+        desc.depth = 1;
+        desc.arrayLength = 1;
         desc.mipmapLevelCount = 1;
-        desc.usage = image ? MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite : MTLTextureUsageShaderRead;
-        desc.storageMode = MTLStorageModeShared;
+        desc.sampleCount = ms ? 4 : 1;
+        desc.usage = ms ? usage | MTLTextureUsageRenderTarget : usage;
+        // a depth texture's bytes only the GPU can write
+        desc.storageMode = ms || depth ? MTLStorageModePrivate : MTLStorageModeShared;
 
-        id<MTLTexture> tex = [_device newTextureWithDescriptor: desc];
+        tex = [_device newTextureWithDescriptor: desc];
 
-        if (tex == nil)
+        if (tex && ms)
         {
-            MGL_NSERR(@"MGL ERROR: could not create the %lu stand-in texture", (unsigned long)mtl_type);
-            return nil;
+            // nothing can write a multisampled texture's bytes but a pass
+            id<MTLCommandBuffer> cb = [[self workQueue] commandBuffer];
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+
+            pass.colorAttachments[0].texture = tex;
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, kind ? 0 : 1);
+            if (mtl_type == MTLTextureType2DMultisampleArray)
+                pass.renderTargetArrayLength = 1;
+            [[cb renderCommandEncoderWithDescriptor: pass] endEncoding];
+            [self commitSide: cb];
+            _lastCommitted = cb;
         }
-
-        const uint8_t black[4] = { 0, 0, 0, image ? 0 : 255 };
-        NSUInteger faces = (mtl_type == MTLTextureTypeCube) ? 6 : 1;
-
-        for (NSUInteger f = 0; f < faces; f++)
+        else if (tex && depth)
         {
-            [tex replaceRegion: MTLRegionMake2D(0, 0, 1, 1)
-                   mipmapLevel: 0
-                         slice: f
-                     withBytes: black
-                   bytesPerRow: 4
-                 bytesPerImage: 4];
-        }
+            NSUInteger slices = mtl_type == MTLTextureTypeCube || mtl_type == MTLTextureTypeCubeArray ? 6 : 1;
+            id<MTLBuffer> zero = [_device newBufferWithLength: 4 options: MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb = [[self workQueue] commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            mglLabel(blit, @"MGL zero fill");
 
-        _dummyTextures[slot] = tex;
+            memset(zero.contents, 0, 4);
+            for (NSUInteger f = 0; f < slices; f++)
+                [blit copyFromBuffer: zero sourceOffset: 0 sourceBytesPerRow: 4 sourceBytesPerImage: 4
+                          sourceSize: MTLSizeMake(1, 1, 1) toTexture: tex destinationSlice: f
+                    destinationLevel: 0 destinationOrigin: MTLOriginMake(0, 0, 0)];
+            [blit endEncoding];
+            [self commitSide: cb];
+        }
+        else if (tex)
+        {
+            NSUInteger slices = mtl_type == MTLTextureTypeCube || mtl_type == MTLTextureTypeCubeArray ? 6 : 1;
+
+            for (NSUInteger f = 0; f < slices; f++)
+                [tex replaceRegion: MTLRegionMake2D(0, 0, 1, 1)
+                       mipmapLevel: 0
+                             slice: f
+                         withBytes: texel
+                       bytesPerRow: 4
+                     bytesPerImage: 4];
+        }
     }
 
-    return _dummyTextures[slot];
+    if (tex == nil)
+    {
+        MGL_NSERR(@"MGL ERROR: could not create the %lu stand-in texture", (unsigned long)mtl_type);
+        return nil;
+    }
+
+    *cache = tex;
+    return tex;
 }
 
 // A stand-in for a sampler the app declared but never bound.
@@ -8656,6 +11599,21 @@ static GLuint drawPrimitiveCount(GLenum mode, GLsizei count)
 // feedback counters only count while it is recording.
 - (void) countDrawnPrimitives: (GLenum) mode count: (GLsizei) count instances: (GLsizei) instances
 {
+#ifndef NDEBUG
+    {
+        GLuint n = 0;
+
+        for (int t = 0; t < _MAX_QUERY_TARGETS; t++)
+            for (int i = 0; i < MAX_QUERY_STREAMS; i++)
+                n += ctx->state.active_query[t][i] != NULL;
+        assert(n == ctx->state.active_query_count);
+    }
+#endif
+
+    // no query running, nothing to count
+    if (ctx->state.active_query_count == 0)
+        return;
+
     TransformFeedback *xfb = ctx->state.transform_feedback;
     Program *program = ctx->state.program;
 
@@ -8732,7 +11690,7 @@ static bool restartIndexFor(GLMContext ctx, size_t elem, uint32_t *out)
     _xfbGather = false;
 
     if (program == NULL || program->xfb.rewritten_src == NULL || xfb == NULL || !xfb->active || xfb->paused ||
-        mglProgramHasGeometry(program) || mglProgramCulls(program) || program->tess.active || count <= 0)
+        mglProgramHasGeometry(program) || program->tess.active || count <= 0)
         return;
 
     if (mode != GL_POINTS && mode != GL_LINES && mode != GL_TRIANGLES && mode != GL_LINE_STRIP &&
@@ -8748,6 +11706,8 @@ static bool restartIndexFor(GLMContext ctx, size_t elem, uint32_t *out)
     if (indexed && (eb == NULL || !eb->data.buffer_data || _gsElementOffset + (size_t)count * elem > (size_t)eb->size))
         return;
 
+    // The CPU copy is current here only because indicesReadOnCPU (draw_buffers.c)
+    // covers this reader; a new CPU index reader must extend it.
     const uint8_t *from = indexed ? (const uint8_t *)eb->data.buffer_data + _gsElementOffset : NULL;
     uint32_t lo = UINT32_MAX, hi = 0, restart = 0;
 
@@ -8892,23 +11852,39 @@ static bool restartIndexFor(GLMContext ctx, size_t elem, uint32_t *out)
 
     on = xfb && xfb->active && !xfb->paused;
 
-    if (!on || _currentRenderEncoder == nil)
+    if (_currentRenderEncoder == nil)
         return 0;
 
     for (int b = 0; b < program->xfb.buffer_count; b++)
     {
         BufferBaseTarget *slot = &ctx->state.buffer_base[_TRANSFORM_FEEDBACK_BUFFER].buffers[b];
-        Buffer *buf = xfb->buffers[b].buf ? xfb->buffers[b].buf : slot->buf;
-        GLintptr offset = xfb->buffers[b].buf ? xfb->buffers[b].offset : slot->offset;
+        Buffer *buf = NULL;
+        GLintptr offset = 0;
 
-        if (buf == NULL || program->xfb.buffer_slot[b] < 0)
+        if (program->xfb.buffer_slot[b] < 0)
             continue;
 
-        if (buf->data.mtl_data == NULL)
-            [self bindMTLBuffer: buf];
+        if (on)
+        {
+            buf = xfb->buffers[b].buf ? xfb->buffers[b].buf : slot->buf;
+            offset = xfb->buffers[b].buf ? xfb->buffers[b].offset : slot->offset;
 
-        if (buf->data.mtl_data == NULL)
+            if (buf && buf->data.mtl_data == NULL)
+                [self bindMTLBuffer: buf];
+        }
+
+        // Not recording (paused, or no feedback active): the shader writes
+        // nothing, its count uniform being 0, but Metal still wants a buffer
+        // for the argument it declares.
+        if (buf == NULL || buf->data.mtl_data == NULL)
+        {
+            Buffer *zero = [self standInBuffer: true length: [self xfbStrideFor: program buffer: b]];
+
+            if (zero && zero->data.mtl_data)
+                [self sendBuffer: (__bridge id<MTLBuffer>)(zero->data.mtl_data) offset: 0
+                           stage: 0 index: (NSUInteger)program->xfb.buffer_slot[b]];
             continue;
+        }
 
         NSUInteger stride = [self xfbStrideFor: program buffer: b];
         NSUInteger at = (NSUInteger)offset + xfb->vertices_recorded * stride;
@@ -8935,6 +11911,7 @@ static bool restartIndexFor(GLMContext ctx, size_t elem, uint32_t *out)
                 _xfbGatherStride[b] = stride;
 
                 [_currentRenderEncoder setVertexBuffer: scratch offset: 0 atIndex: program->xfb.buffer_slot[b]];
+                [self forgetBufferSlot: 0 index: program->xfb.buffer_slot[b]];
                 continue;
             }
         }
@@ -8943,7 +11920,11 @@ static bool restartIndexFor(GLMContext ctx, size_t elem, uint32_t *out)
         [_currentRenderEncoder setVertexBuffer: (__bridge id<MTLBuffer>)(buf->data.mtl_data)
                                         offset: at
                                        atIndex: program->xfb.buffer_slot[b]];
+        [self forgetBufferSlot: 0 index: program->xfb.buffer_slot[b]];
     }
+
+    if (!on)
+        return 0;
 
     // each instance records all its vertices after the one before, as far as
     // there is room
@@ -8988,6 +11969,132 @@ static GLuint gsPrimitiveCount(GLenum mode, GLsizei count, GLint *stride)
         case GL_TRIANGLE_STRIP:          *stride = -4; return count > 2 ? count - 2 : 0;
         default:                         *stride = 1; return count;   // GL_POINTS
     }
+}
+
+// The most list entries gsSplitAtRestarts writes for `count` indices: a
+// strip with adjacency makes six for every two, a line strip with adjacency
+// four for each.
+#define MGL_GS_SPLIT_PER_INDEX 4
+
+// A restart ends the strip, fan, loop or list it is in and starts another, so
+// an index list holding any is rewritten as the independent primitives its
+// pieces make, in the order the geometry stage takes their vertices, and
+// read at a fixed step. Primitive IDs run on across a restart, as they do in
+// the list. Returns how many entries `out` holds and sets the step.
+// strip_first orders odd strip triangles as GeometryInfo's
+// strip_provoking_first says.
+static NSUInteger gsSplitAtRestarts(GLenum mode, const uint32_t *in, GLsizei count, uint32_t restart,
+                                    bool strip_first, uint32_t *out, GLint *stride)
+{
+    NSUInteger n = 0;
+    GLsizei start = 0;
+
+    switch (mode)
+    {
+        case GL_POINTS:                                       *stride = 1; break;
+        case GL_LINES: case GL_LINE_STRIP: case GL_LINE_LOOP: *stride = 2; break;
+        case GL_LINES_ADJACENCY: case GL_LINE_STRIP_ADJACENCY: *stride = 4; break;
+        case GL_TRIANGLES_ADJACENCY: case GL_TRIANGLE_STRIP_ADJACENCY: *stride = 6; break;
+        default:                                              *stride = 3; break;
+    }
+
+    while (start < count)
+    {
+        GLsizei end = start;
+
+        while (end < count && in[end] != restart)
+            end++;
+
+        const uint32_t *v = in + start;
+        GLsizei len = end - start;
+
+        switch (mode)
+        {
+            case GL_POINTS: case GL_LINES: case GL_TRIANGLES:
+            case GL_LINES_ADJACENCY: case GL_TRIANGLES_ADJACENCY:
+                for (GLsizei i = 0; i + *stride <= len; i += *stride)
+                    for (GLint k = 0; k < *stride; k++)
+                        out[n++] = v[i + k];
+                break;
+
+            case GL_LINE_STRIP: case GL_LINE_LOOP:
+                for (GLsizei i = 0; i + 1 < len; i++)
+                {
+                    out[n++] = v[i];
+                    out[n++] = v[i + 1];
+                }
+                if (mode == GL_LINE_LOOP && len > 1)
+                {
+                    out[n++] = v[len - 1];
+                    out[n++] = v[0];
+                }
+                break;
+
+            case GL_LINE_STRIP_ADJACENCY:
+                for (GLsizei i = 0; i + 3 < len; i++)
+                    for (GLint k = 0; k < 4; k++)
+                        out[n++] = v[i + k];
+                break;
+
+            case GL_TRIANGLE_STRIP:
+                for (GLsizei i = 0; i + 2 < len; i++)
+                {
+                    bool odd = (i & 1) == 1;
+
+                    if (odd && strip_first)
+                    {
+                        out[n++] = v[i];
+                        out[n++] = v[i + 2];
+                        out[n++] = v[i + 1];
+                        continue;
+                    }
+
+                    out[n++] = v[odd ? i + 1 : i];
+                    out[n++] = v[odd ? i : i + 1];
+                    out[n++] = v[i + 2];
+                }
+                break;
+
+            case GL_TRIANGLE_FAN:
+                for (GLsizei i = 1; i + 1 < len; i++)
+                {
+                    out[n++] = v[0];
+                    out[n++] = v[i];
+                    out[n++] = v[i + 1];
+                }
+                break;
+
+            case GL_TRIANGLE_STRIP_ADJACENCY:
+            {
+                // GL 4.6 table 10.1, as the kernel's mglStripAdjacent has it
+                GLsizei tris = len > 5 ? (len - 4) / 2 : 0;
+
+                for (GLsizei p = 0; p < tris; p++)
+                {
+                    GLsizei b = 2 * p;
+                    bool last = p == tris - 1;
+                    GLsizei at[6];
+
+                    if (p == 0 && tris == 1)
+                    { at[0] = 0; at[1] = 1; at[2] = 2; at[3] = 5; at[4] = 4; at[5] = 3; }
+                    else if (p == 0)
+                    { at[0] = 0; at[1] = 1; at[2] = 2; at[3] = 6; at[4] = 4; at[5] = 3; }
+                    else if (p & 1)
+                    { at[0] = b + 2; at[1] = b - 2; at[2] = b; at[3] = b + 3; at[4] = b + 4; at[5] = last ? b + 5 : b + 6; }
+                    else
+                    { at[0] = b; at[1] = b - 2; at[2] = b + 2; at[3] = last ? b + 5 : b + 6; at[4] = b + 4; at[5] = b + 3; }
+
+                    for (int k = 0; k < 6; k++)
+                        out[n++] = v[at[k]];
+                }
+                break;
+            }
+        }
+
+        start = end + 1;
+    }
+
+    return n;
 }
 
 static MTLPrimitiveType gsOutputPrimitive(GLenum prim)
@@ -9044,9 +12151,10 @@ static void appendDrawKey(NSMutableString *key, MTLRenderPipelineDescriptor *d)
                            (unsigned long)c.sourceAlphaBlendFactor, (unsigned long)c.destinationAlphaBlendFactor];
     }
 
-    [key appendFormat: @"|d%lu:%lu:%lu:%d:%d:%p", (unsigned long)d.depthAttachmentPixelFormat,
+    [key appendFormat: @"|d%lu:%lu:%lu:%d:%d:%p:%p", (unsigned long)d.depthAttachmentPixelFormat,
                        (unsigned long)d.stencilAttachmentPixelFormat, (unsigned long)d.rasterSampleCount,
-                       d.alphaToCoverageEnabled ? 1 : 0, d.alphaToOneEnabled ? 1 : 0, (__bridge void *)d.vertexFunction];
+                       d.alphaToCoverageEnabled ? 1 : 0, d.alphaToOneEnabled ? 1 : 0, (__bridge void *)d.vertexFunction,
+                       (__bridge void *)d.fragmentFunction];
 }
 
 static MTLTessellationPartitionMode mtlPartitionForSpv(GLuint mode);
@@ -9054,11 +12162,17 @@ static MTLTessellationPartitionMode mtlPartitionForSpv(GLuint mode);
 - (bool) buildGeometryPipelines: (Program *) program
 {
     int cap_stage = program->tess.active ? _TESS_EVALUATION_SHADER : _VERTEX_SHADER;
-    id<MTLFunction> vfn = (__bridge id<MTLFunction>)(program->spirv[cap_stage].mtl_function);
-    id<MTLFunction> gfn = (__bridge id<MTLFunction>)(program->spirv[_GEOMETRY_SHADER].mtl_function);
+    // the selected macros each stage takes; the pipeline key below holds
+    // them, since it does not hold the functions
+    [self selectForDraw: ctx->state.dirty_bits];
+    _fnFailed = false;
+    id<MTLFunction> vfn = [self functionFor: &program->spirv[cap_stage] macros: fnMacros(ctx, false, [self selectedFor: cap_stage compute: false])];
+    id<MTLFunction> gfn = [self functionFor: &program->spirv[_GEOMETRY_SHADER] macros: fnMacros(ctx, false, [self selectedFor: _GEOMETRY_SHADER compute: false])];
     id<MTLFunction> pfn = (__bridge id<MTLFunction>)(program->gs_passthrough.mtl_function);
-    id<MTLFunction> ffn = (__bridge id<MTLFunction>)(program->spirv[_FRAGMENT_SHADER].mtl_function);
+    Spirv *fsp = program->spirv[_FRAGMENT_SHADER].mtl_function ? &program->spirv[_FRAGMENT_SHADER] : NULL;
 
+    if (_fnFailed)
+        return false;
     if (vfn == nil || gfn == nil || pfn == nil)
     {
         MGL_NSERR(@"MGL ERROR: geometry program %u is missing a generated stage", program->name);
@@ -9077,8 +12191,19 @@ static MTLTessellationPartitionMode mtlPartitionForSpv(GLuint mode);
         return false;
 
     draw.label = @"GS Draw";
-    draw.vertexFunction = pfn ? [self clipVariant: &program->gs_passthrough] : pfn;
-    draw.fragmentFunction = ffn;
+    draw.vertexFunction = pfn ? [self functionFor: &program->gs_passthrough macros: fnMacros(ctx, true, MGL_FN_SELECTED)] : pfn;
+    // GL_SAMPLE_SHADING runs the fragment stage per sample here as on any
+    // other draw
+    if (fsp && ctx->state.caps.sample_shading &&
+        ctx->state.var.min_sample_shading * (GLfloat)mglDrawFramebufferSamples(ctx) > 1.0f &&
+        mglBuildSampleRateFragment(ctx, program) &&
+        [self buildStageFunction: &program->fs_sample_rate] && program->fs_sample_rate.mtl_function)
+        fsp = &program->fs_sample_rate;
+    else if (fsp)
+        fsp = [self fragmentFor: program plain: fsp];
+    draw.fragmentFunction = fsp ? [self functionFor: fsp macros: fnMacros(ctx, false, [self selectedFor: _FRAGMENT_SHADER compute: false])] : nil;
+    if (_fnFailed)
+        return false;
     draw.vertexDescriptor = nil;
     draw.inputPrimitiveTopology = gsOutputTopologyClass(program->geom.out_primitive);
 
@@ -9091,7 +12216,8 @@ static MTLTessellationPartitionMode mtlPartitionForSpv(GLuint mode);
     [self updateBlendStateCache];
     [self bindBlendStateToPipelineStateDescriptor: draw];
 
-    NSMutableString *key = [NSMutableString stringWithFormat: @"%u:%u:%d", program->name, program->link_serial, cap_stage];
+    NSMutableString *key = [NSMutableString stringWithFormat: @"%u:%u:%d:%llx", program->name, program->link_serial,
+                                                              cap_stage, (unsigned long long)[self drawSelectionKey: ~0u]];
 
     appendLayoutKey(key, vd);
     appendDrawKey(key, draw);
@@ -9165,13 +12291,15 @@ static const char *mgl_gs_capture_msl =
     "using namespace metal;\n"
     // before[s] is how many vertices the slots ahead of s emitted. A slot's
     // vertices are packed at its front, so the first unused one ends it. With
-    // cfg.w set, the same again per vertex stream follows, slots + 1 apart.
+    // cfg.w set, the same again per vertex stream follows, slots + 1 apart;
+    // without, before[slots + 1] counts the ones drawn, leaving out those of
+    // culled primitives, which are marked 2.0 rather than 1.0.
     "kernel void mglGsCount(const device uint *w [[buffer(0)]],\n"
     "                       device uint *before [[buffer(1)]],\n"
     "                       constant uint4 &cfg [[buffer(2)]],\n"
     "                       uint id [[thread_position_in_grid]])\n"
     "{\n"
-    "    uint stride = cfg.x, cap = cfg.y, slots = cfg.z, total = 0;\n"
+    "    uint stride = cfg.x, cap = cfg.y, slots = cfg.z, total = 0, drawn = 0;\n"
     "    uint t[4] = { 0, 0, 0, 0 };\n"
     "    for (uint s = 0; s < slots; s++) {\n"
     "        before[s] = total;\n"
@@ -9179,12 +12307,14 @@ static const char *mgl_gs_capture_msl =
     "        uint n = 0;\n"
     "        while (n < cap && w[(s * cap + n) * stride + 5] != 0) {\n"
     "            t[w[(s * cap + n) * stride + 9] & 3]++;\n"
+    "            if (as_type<float>(w[(s * cap + n) * stride + 5]) < 1.5) drawn++;\n"
     "            n++;\n"
     "        }\n"
     "        total += n;\n"
     "    }\n"
     "    before[slots] = total;\n"
     "    if (cfg.w != 0) for (uint k = 0; k < 4; k++) before[(k + 1) * (slots + 1) + slots] = t[k];\n"
+    "    else before[slots + 1] = drawn;\n"
     "}\n"
     // Each emitted vertex goes to the buffers of its own stream, at the next
     // place that stream has; fits says how many of each stream there is room for.
@@ -9272,7 +12402,8 @@ static const char *mgl_gs_capture_msl =
     if ([self buildGsCapturePipelines] == false)
         return;
 
-    id<MTLBuffer> before = [_scratchPool bufferOfLength: (slots + 1) * sizeof(uint32_t)
+    // the counts ahead of each slot, the total, then how many were drawn
+    id<MTLBuffer> before = [_scratchPool bufferOfLength: (slots + 2) * sizeof(uint32_t)
                                        forCommandBuffer: _currentCommandBuffer];
     id<MTLComputeCommandEncoder> enc = before ? [self liveComputeEncoder] : nil;
 
@@ -9292,12 +12423,14 @@ static const char *mgl_gs_capture_msl =
     // strips were split into separate primitives as they were emitted
     GLuint per = gi->out_primitive == GL_POINTS ? 1 : gi->out_primitive == GL_LINE_STRIP ? 2 : 3;
     GLuint64 prims = ((uint32_t *)before.contents)[slots] / per;
+    // culled primitives go into clipping and do not come out
+    GLuint64 drawn = ((uint32_t *)before.contents)[slots + 1] / per;
 
     if (real)
         mglAddStatistic(ctx, GL_GEOMETRY_SHADER_PRIMITIVES_EMITTED, prims);
 
     mglAddStatistic(ctx, GL_CLIPPING_INPUT_PRIMITIVES, prims);
-    mglAddStatistic(ctx, GL_CLIPPING_OUTPUT_PRIMITIVES, prims);
+    mglAddStatistic(ctx, GL_CLIPPING_OUTPUT_PRIMITIVES, drawn);
 }
 
 // Copies what the geometry stage emitted into the bound feedback buffers, in
@@ -9476,7 +12609,10 @@ static const char *mgl_gs_capture_msl =
     if (_tessGenInFlight && _tessGenInFlight.status < MTLCommandBufferStatusCommitted)
         [self flushCommandBuffer: true];
     if (_tessGenInFlight && _tessGenInFlight.status < MTLCommandBufferStatusCompleted)
+    {
+        ctx->stats.gpu_waits++;
         [_tessGenInFlight waitUntilCompleted];
+    }
 
     _tessGenInFlight = nil;
 
@@ -9709,10 +12845,16 @@ static const char *mgl_gs_capture_msl =
     if ([self liveCommandBuffer] == nil)
         return true;
 
-    // The kernel reads 32 bit indices, and the vertex stage has to have run
-    // for every vertex one of them names, not just the first `count`.
-    id<MTLBuffer> gs_indices = nil;
-    GLuint top_index = 0;
+    // The kernel reads 32 bit indices counted from the lowest one the list
+    // names, and the vertex stage runs once for each vertex the list names --
+    // not for the ones between that it skips, which GL never runs -- writing
+    // it where the kernel will look. `named` lists them, each once.
+    id<MTLBuffer> gs_indices = nil, named = nil;
+    NSUInteger named_count = 0;
+    GLuint low_index = 0, top_index = 0;
+    // where the capture counts its vertices from: the first vertex, or the
+    // base vertex plus the lowest index
+    GLint cap_first = first;
 
     if (indexed && !tess)
     {
@@ -9723,36 +12865,215 @@ static const char *mgl_gs_capture_msl =
             _gsElementOffset + (size_t)count * elem > (size_t)eb->size)
             return true;
 
-        gs_indices = [_scratchPool bufferOfLength: (NSUInteger)count * 4 forCommandBuffer: _currentCommandBuffer];
+        uint32_t restart = 0;
+        bool restarts = restartIndexFor(ctx, elem, &restart);
+        bool provoking_first = program->geom.strip_provoking_first;
+        // only the CPU's writes move version; a buffer the GPU writes, or one
+        // the application writes through a mapping, could change unseen
+        bool keep = eb->uid != 0 && !eb->data.gpu_written && !eb->mapped && eb != ctx->state.client_indices &&
+                    !(eb->storage_flags & (GL_MAP_PERSISTENT_BIT | GL_CLIENT_STORAGE_BIT));
+
+        if (keep)
+        {
+            NSUInteger n = _gsIndexLists.count, at = 0;
+            MGLGsIndexList *l = nil;
+
+            for (; at < n; at++)
+            {
+                MGLGsIndexList *c = _gsIndexLists[at];
+
+                if (c->uid == eb->uid && c->version == eb->data.version && c->offset == _gsElementOffset &&
+                    c->count == count && c->type == _gsElementType && c->mode == mode &&
+                    c->restarts == restarts && (!restarts || c->restart == restart) &&
+                    c->provoking_first == provoking_first)
+                {
+                    l = c;
+                    break;
+                }
+            }
+
+            if (l)
+            {
+                gs_indices = l->indices;
+                named = l->named;
+                named_count = l->named_count;
+                low_index = l->low_index;
+                top_index = l->top_index;
+                prims = l->prims;
+                stride = l->stride;
+                cap_first = first + (GLint)low_index;
+
+                if (at > 0)
+                {
+                    [_gsIndexLists removeObjectAtIndex: at];
+                    [_gsIndexLists insertObject: l atIndex: 0];
+                }
+            }
+        }
+    }
+
+    if (indexed && !tess && gs_indices == nil)
+    {
+        Buffer *eb = getElementBuffer(ctx);
+        size_t elem = _gsElementType == GL_UNSIGNED_BYTE ? 1 : _gsElementType == GL_UNSIGNED_SHORT ? 2 : 4;
+        uint32_t restart = 0;
+        bool restarts = restartIndexFor(ctx, elem, &restart);
+        bool provoking_first = program->geom.strip_provoking_first;
+        bool keep = eb->uid != 0 && !eb->data.gpu_written && !eb->mapped && eb != ctx->state.client_indices &&
+                    !(eb->storage_flags & (GL_MAP_PERSISTENT_BIT | GL_CLIENT_STORAGE_BIT));
+        // room to split the list at its restarts, should it hold any
+        NSUInteger room = (NSUInteger)count * (restarts ? 1 + MGL_GS_SPLIT_PER_INDEX : 1);
+
+        gs_indices = [_scratchPool bufferOfLength: room * 4 forCommandBuffer: _currentCommandBuffer];
 
         if (gs_indices == nil)
             return true;
 
+        // The CPU copy is current here only because indicesReadOnCPU (draw_buffers.c)
+        // covers this reader; a new CPU index reader must extend it.
         const uint8_t *from = (const uint8_t *)eb->data.buffer_data + _gsElementOffset;
         uint32_t *to = (uint32_t *)[gs_indices contents];
-        uint32_t restart = 0;
-        bool restarts = restartIndexFor(ctx, elem, &restart);
+        bool restarted = false, any = false;
+
+        low_index = UINT32_MAX;
 
         for (GLsizei i = 0; i < count; i++)
         {
             uint32_t v = elem == 1 ? from[i] : elem == 2 ? ((const uint16_t *)from)[i] : ((const uint32_t *)from)[i];
 
-            // a restart names no vertex, and sizing the capture by it asked
-            // for gigabytes; it reads vertex 0 instead
+            // a restart names no vertex
             if (restarts && v == restart)
-                v = 0;
+            {
+                to[i] = 0xFFFFFFFFu;
+                restarted = true;
+                continue;
+            }
 
             to[i] = v;
+            low_index = MIN(low_index, v);
             top_index = MAX(top_index, v);
+            any = true;
         }
 
-        if (top_index >= MGL_MAX_GATHER_VERTICES)
+        if (!any || top_index - low_index >= MGL_MAX_GATHER_VERTICES)
             return true;
+
+        // each vertex named, once, in order
+        NSUInteger span = (NSUInteger)(top_index - low_index) + 1;
+        uint8_t *mark = calloc((span + 7) / 8, 1);
+
+        if (mark == NULL)
+            return true;
+
+        for (GLsizei i = 0; i < count; i++)
+            if (to[i] != 0xFFFFFFFFu || !restarted)
+            {
+                uint32_t at = to[i] - low_index;
+
+                if (!(mark[at >> 3] & (1u << (at & 7))))
+                {
+                    mark[at >> 3] |= (uint8_t)(1u << (at & 7));
+                    named_count++;
+                }
+            }
+
+        ctx->stats.gs_index_lists++;
+        named = [_scratchPool bufferOfLength: named_count * 4 forCommandBuffer: _currentCommandBuffer];
+
+        if (named == nil)
+        {
+            free(mark);
+            return true;
+        }
+
+        uint32_t *list = (uint32_t *)named.contents;
+        NSUInteger n = 0;
+
+        for (NSUInteger at = 0; at < span; at++)
+            if (mark[at >> 3] & (1u << (at & 7)))
+                list[n++] = low_index + (uint32_t)at;
+
+        free(mark);
+
+        // the kernel's indices count from the lowest
+        for (GLsizei i = 0; i < count; i++)
+            if (to[i] != 0xFFFFFFFFu || !restarted)
+                to[i] -= low_index;
+
+        cap_first = first + (GLint)low_index;
+
+        // the pieces go after the list they were cut from, then over it
+        if (restarted)
+        {
+            uint32_t *pieces = to + count;
+            NSUInteger n = gsSplitAtRestarts(mode, to, count, 0xFFFFFFFFu,
+                                             program->geom.strip_provoking_first, pieces, &stride);
+
+            memmove(to, pieces, n * 4);
+            prims = (GLuint)(n / (NSUInteger)stride);
+
+            if (prims == 0)
+                return true;
+        }
+
+        // kept in buffers of their own, which no later draw's scratch reuses
+        NSUInteger used = (restarted ? (NSUInteger)prims * (NSUInteger)stride : (NSUInteger)count) * 4;
+
+        if (keep && used + named_count * 4 <= MGL_GS_INDEX_BYTES_KEPT / 4)
+        {
+            MGLGsIndexList *l = [MGLGsIndexList new];
+
+            l->indices = [_device newBufferWithBytes: to length: used options: MTLResourceStorageModeShared];
+            l->named = [_device newBufferWithBytes: named.contents length: named_count * 4
+                                           options: MTLResourceStorageModeShared];
+
+            if (l->indices && l->named)
+            {
+                l->uid = eb->uid;
+                l->version = eb->data.version;
+                l->offset = _gsElementOffset;
+                l->count = count;
+                l->type = _gsElementType;
+                l->mode = mode;
+                l->restarts = restarts;
+                l->restart = restart;
+                l->provoking_first = provoking_first;
+                l->named_count = named_count;
+                l->bytes = used + named_count * 4;
+                l->low_index = low_index;
+                l->top_index = top_index;
+                l->prims = prims;
+                l->stride = stride;
+
+                if (_gsIndexLists == nil)
+                    _gsIndexLists = [NSMutableArray new];
+
+                // a list of the same range and an older version is no use now
+                for (NSUInteger k = _gsIndexLists.count; k-- > 0;)
+                {
+                    MGLGsIndexList *o = _gsIndexLists[k];
+
+                    if (o->uid == l->uid && o->version != l->version)
+                    {
+                        _gsIndexBytes -= o->bytes;
+                        [_gsIndexLists removeObjectAtIndex: k];
+                    }
+                }
+
+                [_gsIndexLists insertObject: l atIndex: 0];
+                _gsIndexBytes += l->bytes;
+
+                while (_gsIndexLists.count > MGL_GS_INDEX_LISTS_KEPT || _gsIndexBytes > MGL_GS_INDEX_BYTES_KEPT)
+                {
+                    _gsIndexBytes -= _gsIndexLists.lastObject->bytes;
+                    [_gsIndexLists removeLastObject];
+                }
+            }
+        }
     }
 
-    // one instance's vertices, counted from the draw's first or base vertex,
-    // and every instance after it sits that far on
-    NSUInteger per_instance = gs_indices ? (NSUInteger)top_index + 1 : (NSUInteger)count;
+    // one instance's vertices, and every instance after it sits that far on
+    NSUInteger per_instance = gs_indices ? (NSUInteger)(top_index - low_index) + 1 : (NSUInteger)count;
     NSUInteger in_verts = per_instance * (NSUInteger)instances;
     NSUInteger slots = (NSUInteger)prims * (NSUInteger)gi->invocations * (NSUInteger)instances;
 
@@ -9798,7 +13119,7 @@ static const char *mgl_gs_capture_msl =
 
         v = (GLint)prims;   mglWriteProgramUniform(ctx, program, gi->prims_loc, v);
         v = gs_indices != nil || general ? 1 : 0; mglWriteProgramUniform(ctx, program, gi->indexed_loc, v);
-        v = tess ? 0 : first; mglWriteProgramUniform(ctx, program, gi->first_loc, v);
+        v = tess ? 0 : cap_first; mglWriteProgramUniform(ctx, program, gi->first_loc, v);
         v = stride;         mglWriteProgramUniform(ctx, program, gi->stride_loc, v);
         v = tess ? 0 : (GLint)per_instance; mglWriteProgramUniform(ctx, program, gi->per_instance_loc, v);
     }
@@ -9817,6 +13138,7 @@ static const char *mgl_gs_capture_msl =
         }
 
         [_currentRenderEncoder setRenderPipelineState: _gsCapturePipeline];
+        _encoderPipeline = nil;
         [self bindTessBuffersToRenderEncoder];
         [self bindTexturesForStageAsVertex: _TESS_EVALUATION_SHADER];
         [_currentRenderEncoder setVertexBuffer: _tessGenCtl offset: 0 atIndex: MGL_TESS_CONTROL_OUT_INDEX];
@@ -9825,6 +13147,9 @@ static const char *mgl_gs_capture_msl =
         [_currentRenderEncoder setTessellationFactorBuffer: _tessGenLevels offset: 0 instanceStride: 0];
         [_currentRenderEncoder setVertexBuffer: _tessGenCoords offset: 0 atIndex: gi->tes_gen_slot];
         [_currentRenderEncoder setVertexBuffer: in_buf offset: 0 atIndex: gi->vs_in_slot];
+        [self forgetTessSlots];
+        [self forgetBufferSlot: 0 index: gi->tes_gen_slot];
+        [self forgetBufferSlot: 0 index: gi->vs_in_slot];
 
         @try {
             [_currentRenderEncoder drawPatches: program->tess.out_control_points
@@ -9859,6 +13184,7 @@ static const char *mgl_gs_capture_msl =
             return true;
 
         [_currentRenderEncoder setVertexBuffer: in_buf offset: 0 atIndex: gi->vs_in_slot];
+        [self forgetBufferSlot: 0 index: gi->vs_in_slot];
 
         @try {
             [_currentRenderEncoder drawPatches: program->tess.out_control_points
@@ -9881,12 +13207,27 @@ static const char *mgl_gs_capture_msl =
             return true;
 
         [_currentRenderEncoder setRenderPipelineState: _gsCapturePipeline];
+        _encoderPipeline = nil;
         [self bindVertexBuffersToCurrentRenderEncoder];
         [_currentRenderEncoder setVertexBuffer: in_buf offset: 0 atIndex: gi->vs_in_slot];
-        [_currentRenderEncoder drawPrimitives: MTLPrimitiveTypePoint
-                                  vertexStart: first > 0 ? first : 0
-                                  vertexCount: gs_indices ? top_index + 1 : (NSUInteger)count
-                                instanceCount: (NSUInteger)instances];
+        [self forgetBufferSlot: 0 index: gi->vs_in_slot];
+        // the base instance is the vertex stage's to see, and where its
+        // per-instance attributes start; gl_InstanceID still counts from zero
+        if (named)
+            [_currentRenderEncoder drawIndexedPrimitives: MTLPrimitiveTypePoint
+                                              indexCount: named_count
+                                               indexType: MTLIndexTypeUInt32
+                                             indexBuffer: named
+                                       indexBufferOffset: 0
+                                           instanceCount: (NSUInteger)instances
+                                              baseVertex: first
+                                            baseInstance: _stageBaseInstance];
+        else
+            [_currentRenderEncoder drawPrimitives: MTLPrimitiveTypePoint
+                                      vertexStart: first > 0 ? first : 0
+                                      vertexCount: (NSUInteger)count
+                                    instanceCount: (NSUInteger)instances
+                                     baseInstance: _stageBaseInstance];
     }
 
     if (_gsBatching && !tess)
@@ -9899,7 +13240,7 @@ static const char *mgl_gs_capture_msl =
         item->slots = slots;
         item->prims = (GLint)prims;
         item->indexed = gs_indices != nil ? 1 : 0;
-        item->first = first;
+        item->first = cap_first;
         item->stride = stride;
         item->per_instance = (GLint)per_instance;
 
@@ -9945,6 +13286,7 @@ static const char *mgl_gs_capture_msl =
     if (!ctx->state.caps.rasterizer_discard)
     {
         [_currentRenderEncoder setRenderPipelineState: _gsDrawPipeline];
+        _encoderPipeline = nil;
         [self bindFragmentBuffersToCurrentRenderEncoder];
         [self bindTexturesToCurrentRenderEncoder];
         [self drawGeometryOutput: out_buf slots: slots program: program];
@@ -9973,6 +13315,7 @@ static const char *mgl_gs_capture_msl =
     bool wide = width > 1.0f && _gsDrawWidePipeline && gi->pass_wide_slot >= 0;
 
     [_currentRenderEncoder setVertexBuffer: out offset: 0 atIndex: gi->pass_out_slot];
+    [self forgetBufferSlot: 0 index: gi->pass_out_slot];
 
     if (gi->pass_wide_slot >= 0)
     {
@@ -9980,6 +13323,7 @@ static const char *mgl_gs_capture_msl =
         float w[4] = { vp->w > 0 ? vp->w : 1, vp->h > 0 ? vp->h : 1, wide ? width : 1.0f, 0 };
 
         [_currentRenderEncoder setVertexBytes: w length: sizeof w atIndex: gi->pass_wide_slot];
+        [self forgetBufferSlot: 0 index: gi->pass_wide_slot];
     }
 
     if (!wide)
@@ -9991,6 +13335,7 @@ static const char *mgl_gs_capture_msl =
     }
 
     [_currentRenderEncoder setRenderPipelineState: _gsDrawWidePipeline];
+    _encoderPipeline = nil;
     [_currentRenderEncoder setCullMode: MTLCullModeNone];
     [_currentRenderEncoder setTriangleFillMode: MTLTriangleFillModeFill];
     [_currentRenderEncoder setDepthBias: 0 slopeScale: 0 clamp: 0];
@@ -9998,6 +13343,8 @@ static const char *mgl_gs_capture_msl =
                               vertexStart: 0
                               vertexCount: slots * (NSUInteger)gi->slot_capacity * 3];
     [_currentRenderEncoder setRenderPipelineState: _gsDrawPipeline];
+    _encoderPipeline = nil;
+    [self forgetRenderStateShadow];
     ctx->state.dirty_bits |= DIRTY_RENDER_STATE;
 }
 
@@ -10053,6 +13400,7 @@ static const char *mgl_gs_capture_msl =
     if (!ctx->state.caps.rasterizer_discard)
     {
         [_currentRenderEncoder setRenderPipelineState: _gsDrawPipeline];
+        _encoderPipeline = nil;
         [self bindFragmentBuffersToCurrentRenderEncoder];
         [self bindTexturesToCurrentRenderEncoder];
 
@@ -10075,217 +13423,6 @@ static const char *mgl_gs_capture_msl =
 
     return p && mglProgramHasGeometry(p) && !p->tess.active && !(xfb && xfb->active);
 }
-
-// ---------------------------------------------------------------------------
-// Cull distance.
-//
-// gl_CullDistance drops a whole primitive when every one of its vertices says
-// so. Metal only clips, and clipping a triangle whose corners disagree keeps
-// part of it, which is the opposite of what GL asks for. So the vertex stage
-// runs once with the raster off, recording the distances; a compute pass reads
-// them, decides primitive by primitive, and writes an index list plus the draw
-// arguments; and the real draw follows that list.
-// ---------------------------------------------------------------------------
-
-// How the compute pass should walk the vertices, and how many primitives that
-// makes. Returns zero when the mode is one MGL does not cull for.
-static GLuint cullPrimitiveWalk(GLenum mode, GLsizei count, int *verts, int *topology)
-{
-    *verts = 3;
-    *topology = 0;   // an independent list
-
-    switch (mode)
-    {
-        case GL_POINTS:
-            *verts = 1; return (GLuint)count;
-
-        case GL_LINES:
-            *verts = 2; return (GLuint)(count / 2);
-
-        case GL_LINE_STRIP:
-            *verts = 2; *topology = 1; return count > 1 ? (GLuint)(count - 1) : 0;
-
-        case GL_LINE_LOOP:
-            *verts = 2; *topology = 3; return count > 1 ? (GLuint)count : 0;
-
-        case GL_TRIANGLES:
-            return (GLuint)(count / 3);
-
-        case GL_TRIANGLE_STRIP:
-            *topology = 1; return count > 2 ? (GLuint)(count - 2) : 0;
-
-        case GL_TRIANGLE_FAN:
-            *topology = 2; return count > 2 ? (GLuint)(count - 2) : 0;
-    }
-
-    return 0;
-}
-
-static MTLPrimitiveType cullDrawPrimitive(GLenum mode)
-{
-    switch (mode)
-    {
-        case GL_POINTS: return MTLPrimitiveTypePoint;
-        case GL_LINES: case GL_LINE_STRIP: case GL_LINE_LOOP:
-            return MTLPrimitiveTypeLine;
-        default:
-            return MTLPrimitiveTypeTriangle;
-    }
-}
-
-- (bool) buildCullPipelines: (Program *) program
-{
-    id<MTLFunction> cfn = (__bridge id<MTLFunction>)(program->cull_capture.mtl_function);
-    id<MTLFunction> kfn = (__bridge id<MTLFunction>)(program->cull_kernel.mtl_function);
-
-    if (cfn == nil || kfn == nil)
-        return false;
-
-    // the functions are rebuilt on every link, so they are the identity
-    if (_cullPipelineCaptureFn == program->cull_capture.mtl_function &&
-        _cullPipelineKernelFn == program->cull_kernel.mtl_function &&
-        _cullCapturePipeline && _cullKernelPipeline)
-        return true;
-
-    MTLVertexDescriptor *vd = [self generateVertexDescriptor];
-
-    if (vd == nil)
-        return false;
-
-    NSError *err = nil;
-    MTLRenderPipelineDescriptor *cap = [[MTLRenderPipelineDescriptor alloc] init];
-
-    cap.label = @"Cull Distance Capture";
-    cap.vertexFunction = cfn;
-    cap.vertexDescriptor = vd;
-    cap.rasterizationEnabled = NO;
-
-    _cullCapturePipeline = [_device newRenderPipelineStateWithDescriptor: cap error: &err];
-
-    if (_cullCapturePipeline == nil)
-    {
-        MGL_NSERR(@"MGL ERROR: cull capture pipeline failed: %@", err);
-        return false;
-    }
-
-    _cullKernelPipeline = [_device newComputePipelineStateWithFunction: kfn error: &err];
-
-    if (_cullKernelPipeline == nil)
-    {
-        MGL_NSERR(@"MGL ERROR: cull kernel pipeline failed: %@", err);
-        return false;
-    }
-
-    _cullPipelineCaptureFn = program->cull_capture.mtl_function;
-    _cullPipelineKernelFn = program->cull_kernel.mtl_function;
-
-    return true;
-}
-
-// Returns true when it drew, false to let the ordinary draw go ahead.
-- (bool) drawCulled: (GLenum) mode
-              count: (GLsizei) count
-              first: (GLint) first
-          instances: (GLsizei) instances
-            indices: (MGLIndexSource *) src
-{
-    Program *program = ctx->state.program;
-
-    if (!mglProgramCulls(program))
-        return false;
-
-    int verts = 0, topology = 0;
-    GLuint prims = cullPrimitiveWalk(mode, count, &verts, &topology);
-
-    if (prims == 0)
-        return false;
-
-    // Metal's index buffers here are 32 bit, and instancing would need the
-    // distances recorded once per instance
-    bool indexed = src != NULL && src->buffer != nil;
-
-    if (indexed && src->type != MTLIndexTypeUInt32)
-        return false;
-
-    if (instances > 1)
-        return false;
-
-    if ([self buildCullPipelines: program] == false)
-        return false;
-
-    if ([self liveCommandBuffer] == nil)
-        return false;
-
-    GLint n = program->cull.count;
-    NSUInteger verts_seen = (NSUInteger)(first > 0 ? first : 0) + (NSUInteger)count;
-
-    id<MTLBuffer> cull_buf = [_scratchPool bufferOfLength: verts_seen * (NSUInteger)n * sizeof(float)
-                                         forCommandBuffer: _currentCommandBuffer];
-    id<MTLBuffer> idx_buf = [_scratchPool bufferOfLength: (NSUInteger)prims * (NSUInteger)verts * sizeof(uint32_t)
-                                        forCommandBuffer: _currentCommandBuffer];
-    id<MTLBuffer> arg_buf = [_scratchPool bufferOfLength: 32
-                                        forCommandBuffer: _currentCommandBuffer];
-
-    if (cull_buf == nil || idx_buf == nil || arg_buf == nil)
-        return false;
-
-    // indexCount starts at zero and the kernel counts up from there
-    {
-        uint32_t args[5] = { 0, 1, 0, 0, 0 };
-
-        memcpy(arg_buf.contents, args, sizeof(args));
-    }
-
-    // ---- pass one: the vertex stage, recording ----
-    if (_currentRenderEncoder == nil && [self newRenderEncoder] == false)
-        return false;
-
-    [_currentRenderEncoder setRenderPipelineState: _cullCapturePipeline];
-    [self bindVertexBuffersToCurrentRenderEncoder];
-    [_currentRenderEncoder setVertexBuffer: cull_buf offset: 0 atIndex: program->cull.cap_out_slot];
-    [_currentRenderEncoder drawPrimitives: MTLPrimitiveTypePoint
-                              vertexStart: first > 0 ? first : 0
-                              vertexCount: count];
-
-    // ---- pass two: keep the primitives that survived ----
-    id<MTLComputeCommandEncoder> enc = [self liveComputeEncoder];
-
-    if (enc == nil)
-        return false;
-
-    int cfg[8] = { (int)prims, verts, indexed ? 1 : 0, first, topology, count, 0, 0 };
-
-    [enc setComputePipelineState: _cullKernelPipeline];
-    [enc setBuffer: cull_buf offset: 0 atIndex: program->cull.k_cull_slot];
-    [enc setBuffer: indexed ? src->buffer : cull_buf
-            offset: indexed ? src->offset : 0
-           atIndex: program->cull.k_src_slot];
-    [enc setBuffer: idx_buf offset: 0 atIndex: program->cull.k_out_slot];
-    [enc setBuffer: arg_buf offset: 0 atIndex: program->cull.k_arg_slot];
-    [enc setBytes: cfg length: sizeof(cfg) atIndex: program->cull.k_cfg_slot];
-    [enc dispatchThreads: MTLSizeMake(prims, 1, 1)
-   threadsPerThreadgroup: MTLSizeMake(1, 1, 1)];
-
-    [self endComputeEncoding];
-
-    // ---- pass three: the real draw, following the list ----
-    if (_currentRenderEncoder == nil && [self newRenderEncoder] == false)
-        return false;
-
-    [_currentRenderEncoder setRenderPipelineState: _pipelineState];
-    [self bindFragmentBuffersToCurrentRenderEncoder];
-    [self bindTexturesToCurrentRenderEncoder];
-
-    [_currentRenderEncoder drawIndexedPrimitives: cullDrawPrimitive(mode)
-                                       indexType: MTLIndexTypeUInt32
-                                     indexBuffer: idx_buf
-                               indexBufferOffset: 0
-                                  indirectBuffer: arg_buf
-                            indirectBufferOffset: 0];
-
-    return true;
-}
-
 
 // ---------------------------------------------------------------------------
 // Tessellation.
@@ -10367,6 +13504,8 @@ static MTLPrimitiveType cullDrawPrimitive(GLenum mode)
 {
     uint32_t sizes[31];
 
+    [self standInForDeleted: list];
+
     if (bufferSizesFor(ctx->state.program, stage, list, sizes))
         [enc setBytes: sizes length: sizeof sizes atIndex: MGL_BUFFER_SIZES_MSL_SLOT];
 
@@ -10391,6 +13530,19 @@ static MTLPrimitiveType cullDrawPrimitive(GLenum mode)
             continue;
         }
 
+        {
+            id<MTLBuffer> arena = nil;
+            NSUInteger at = 0;
+            const void *padded = [self shortBlock: map buffer: ptr pad: laid arena: &arena at: &at];
+
+            if (padded)
+            {
+                if (arena) [enc setBuffer: arena offset: at atIndex: map->buffer_base_index];
+                else       [enc setBytes: padded length: map->need atIndex: map->buffer_base_index];
+                continue;
+            }
+        }
+
         if (inlineable(map, ptr))
         {
             [enc setBytes: (const GLubyte *)ptr->data.buffer_data + map->offset
@@ -10410,8 +13562,31 @@ static MTLPrimitiveType cullDrawPrimitive(GLenum mode)
                atIndex: map->buffer_base_index];
     }
     [self fillPlainTable: list
+                   stage: -1
                 setBytes: ^(const void *b, NSUInteger l, NSUInteger i) { [enc setBytes: b length: l atIndex: i]; }
                      use: ^(id<MTLResource> r) { [enc useResource: r usage: MTLResourceUsageRead]; }];
+}
+
+// whether a stage of the program reads gl_DrawID, worked out once; two
+// contexts drawing the program may both work it out, to the same answer
+static bool programUsesDrawID(Program *p)
+{
+    if (p == NULL)
+        return false;
+
+    GLint uses = __atomic_load_n(&p->uses_draw_id, __ATOMIC_RELAXED);
+
+    if (uses < 0)
+    {
+        const char *msl = p->spirv[_VERTEX_SHADER].msl_str;
+        const char *mesh = p->spirv[_MESH_SHADER].msl_str, *task = p->spirv[_TASK_SHADER].msl_str;
+
+        uses = (msl && strstr(msl, "spvDrawIndex")) || (mesh && strstr(mesh, "spvDrawIndex")) ||
+               (task && strstr(task, "spvDrawIndex")) ? 1 : 0;
+        __atomic_store_n(&p->uses_draw_id, uses, __ATOMIC_RELAXED);
+    }
+
+    return uses != 0;
 }
 
 - (void) bindTessVertexBuffersToComputeEncoder: (id<MTLComputeCommandEncoder>) enc
@@ -10433,6 +13608,14 @@ static MTLPrimitiveType cullDrawPrimitive(GLenum mode)
             list.buffers[i].offset += (GLintptr)(_stageBaseInstance * list.buffers[i].layout_stride);
 
     [self bindTessBuffers: &list stage: _VERTEX_SHADER toComputeEncoder: enc];
+
+    // the kernel reads gl_DrawID where the vertex function would
+    if (programUsesDrawID(ctx->state.program))
+    {
+        uint32_t draw_id = _multiDrawIndex;
+
+        [enc setBytes: &draw_id length: sizeof draw_id atIndex: MGL_DRAW_ID_MSL_SLOT];
+    }
 }
 
 // glDrawElements into a tessellating program: the vertex kernel fetches its
@@ -10666,6 +13849,14 @@ static const char *mgl_isoline_levels_msl =
     BufferMapList *list = &ctx->state.tess_eval_buffer_map_list;
     uint32_t sizes[31];
 
+    [self standInForDeleted: list];
+
+    // every slot written below bypasses the buffer shadow
+    for (int i = 0; i < list->count; i++)
+        [self forgetBufferSlot: 0 index: list->buffers[i].buffer_base_index];
+    [self forgetBufferSlot: 0 index: MGL_BUFFER_SIZES_MSL_SLOT];
+    [self forgetBufferSlot: 0 index: MGL_PLAIN_TABLE_MSL_SLOT];
+
     if (bufferSizesFor(ctx->state.program, _TESS_EVALUATION_SHADER, list, sizes))
         [_currentRenderEncoder setVertexBytes: sizes length: sizeof sizes atIndex: MGL_BUFFER_SIZES_MSL_SLOT];
 
@@ -10690,6 +13881,19 @@ static const char *mgl_isoline_levels_msl =
             continue;
         }
 
+        {
+            id<MTLBuffer> arena = nil;
+            NSUInteger at = 0;
+            const void *padded = [self shortBlock: map buffer: ptr pad: laid arena: &arena at: &at];
+
+            if (padded)
+            {
+                if (arena) [_currentRenderEncoder setVertexBuffer: arena offset: at atIndex: map->buffer_base_index];
+                else       [_currentRenderEncoder setVertexBytes: padded length: map->need atIndex: map->buffer_base_index];
+                continue;
+            }
+        }
+
         if (inlineable(map, ptr))
         {
             [_currentRenderEncoder setVertexBytes: (const GLubyte *)ptr->data.buffer_data + map->offset
@@ -10709,6 +13913,7 @@ static const char *mgl_isoline_levels_msl =
                                        atIndex: map->buffer_base_index];
     }
     [self fillPlainTable: list
+                   stage: -1
                 setBytes: ^(const void *b, NSUInteger l, NSUInteger i) { [self->_currentRenderEncoder setVertexBytes: b length: l atIndex: i]; }
                      use: ^(id<MTLResource> r) { [self->_currentRenderEncoder useResource: r usage: MTLResourceUsageRead stages: MTLRenderStageVertex]; }];
 }
@@ -10736,15 +13941,22 @@ static const char *mgl_isoline_levels_msl =
 
 - (bool) buildTessComputePipelines: (Program *) program
 {
-    id<MTLFunction> vfn = (__bridge id<MTLFunction>)(program->spirv[_VERTEX_SHADER].mtl_function);
-    id<MTLFunction> cfn = (__bridge id<MTLFunction>)(program->spirv[_TESS_CONTROL_SHADER].mtl_function);
+    // the selected macros each stage takes; the key below holds them
+    [self selectForDraw: ctx->state.dirty_bits];
+    _fnFailed = false;
+    id<MTLFunction> vfn = [self functionFor: &program->spirv[_VERTEX_SHADER] macros: fnMacros(ctx, false, [self selectedFor: _VERTEX_SHADER compute: false])];
+    id<MTLFunction> cfn = [self functionFor: &program->spirv[_TESS_CONTROL_SHADER] macros: fnMacros(ctx, false, [self selectedFor: _TESS_CONTROL_SHADER compute: false])];
+
+    if (_fnFailed)
+        return false;
 
     MTLVertexDescriptor *vd = [self generateVertexDescriptor];
 
     if (vd == nil)
         return false;
 
-    NSMutableString *key = [NSMutableString stringWithFormat: @"%u:%u", program->name, program->link_serial];
+    NSMutableString *key = [NSMutableString stringWithFormat: @"%u:%u:%llx", program->name, program->link_serial,
+                                                              (unsigned long long)[self drawSelectionKey: (1u << _VERTEX_SHADER) | (1u << _TESS_CONTROL_SHADER)]];
 
     appendLayoutKey(key, vd);
 
@@ -10997,12 +14209,14 @@ static const char *mgl_isoline_levels_msl =
         return false;
 
     [_currentRenderEncoder setRenderPipelineState: pipeline];
+    _encoderPipeline = nil;
     [self bindTessBuffersToRenderEncoder];
     [self bindTexturesForStageAsVertex: _TESS_EVALUATION_SHADER];
 
     [_currentRenderEncoder setVertexBuffer: ctl_out offset: 0 atIndex: MGL_TESS_CONTROL_OUT_INDEX];
     [_currentRenderEncoder setVertexBuffer: patch_out offset: 0 atIndex: MGL_TESS_PATCH_OUT_INDEX];
     [_currentRenderEncoder setVertexBuffer: levels offset: 0 atIndex: MGL_TESS_LEVEL_INDEX];
+    [self forgetTessSlots];
     [_currentRenderEncoder setTessellationFactorBuffer: levels offset: 0 instanceStride: 0];
     _tessLevelsUsed = levels;
 
@@ -11056,8 +14270,12 @@ static MTLWinding mtlWindingFor(const Program *p)
 
     if (mesh)
     {
-        fns[2] = (__bridge id<MTLFunction>)p->spirv[_TASK_SHADER].mtl_function;
-        fns[3] = [self clipVariant: &p->spirv[_MESH_SHADER]];
+        // task and mesh stages always take every selected macro
+        _fnFailed = false;
+        fns[2] = [self functionFor: &p->spirv[_TASK_SHADER] macros: fnMacros(ctx, false, MGL_FN_SELECTED)];
+        fns[3] = [self functionFor: &p->spirv[_MESH_SHADER] macros: fnMacros(ctx, true, MGL_FN_SELECTED)];
+        if (_fnFailed)
+            return nil;
         KEY(p->mesh.payload_size);
     }
     for (int i = 0; i < 4; i++)
@@ -11121,7 +14339,11 @@ static MTLWinding mtlWindingFor(const Program *p)
                 [entry addObject: fns[i]];
 
         if (_pipelineCache.count >= MGL_PIPELINE_CACHE_MAX)
+        {
             [_pipelineCache removeAllObjects];
+            if (_pipeMemo)
+                _pipeMemo->last_valid = false;
+        }
         _pipelineCache[key] = entry;
     }
 
@@ -11134,8 +14356,8 @@ static MTLWinding mtlWindingFor(const Program *p)
     MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
 
     d.label = @"GLSL Mesh Pipeline";
-    d.objectFunction = (__bridge id<MTLFunction>)p->spirv[_TASK_SHADER].mtl_function;
-    d.meshFunction = [self clipVariant: &p->spirv[_MESH_SHADER]];
+    d.objectFunction = [self functionFor: &p->spirv[_TASK_SHADER] macros: fnMacros(ctx, false, MGL_FN_SELECTED)];
+    d.meshFunction = [self functionFor: &p->spirv[_MESH_SHADER] macros: fnMacros(ctx, true, MGL_FN_SELECTED)];
     d.fragmentFunction = rp.fragmentFunction;
     d.rasterizationEnabled = rp.rasterizationEnabled;
     d.rasterSampleCount = rp.rasterSampleCount;
@@ -11194,6 +14416,9 @@ static MTLWinding mtlWindingFor(const Program *p)
         return NULL;
 
     Spirv *vsp = &program->spirv[_VERTEX_SHADER];
+    Spirv *fsp = &program->spirv[_FRAGMENT_SHADER];
+    // the selected macros are taken as selected on entry to the draw block
+    _fnFailed = false;
 
     vertexFunction = (__bridge id<MTLFunction>)(program->spirv[_VERTEX_SHADER].mtl_function);
     fragmentFunction = (__bridge id<MTLFunction>)(program->spirv[_FRAGMENT_SHADER].mtl_function);
@@ -11234,9 +14459,11 @@ static MTLWinding mtlWindingFor(const Program *p)
         ctx->state.var.min_sample_shading * (GLfloat)mglDrawFramebufferSamples(ctx) > 1.0f &&
         mglBuildSampleRateFragment(ctx, program) &&
         [self buildStageFunction: &program->fs_sample_rate] && program->fs_sample_rate.mtl_function)
-    {
-        fragmentFunction = (__bridge id<MTLFunction>)(program->fs_sample_rate.mtl_function);
-    }
+        fsp = &program->fs_sample_rate;
+    else if (fragmentFunction && !use_noraster)
+        fsp = [self fragmentFor: program plain: fsp];
+    if (fragmentFunction)
+        fragmentFunction = [self functionFor: fsp macros: fnMacros(ctx, false, [self selectedFor: _FRAGMENT_SHADER compute: false])];
 
     // a mesh program's first stage is its mesh function; the caller builds
     // the mesh pipeline from this descriptor
@@ -11244,6 +14471,14 @@ static MTLWinding mtlWindingFor(const Program *p)
 
     if (mesh)
         vertexFunction = (__bridge id<MTLFunction>)(program->spirv[_MESH_SHADER].mtl_function);
+    // a vertex stage built to return nothing is checked as the vertex stage
+    else if (vertexFunction && !program->tess.active)
+        vertexFunction = [self functionFor: vsp macros: fnMacros(ctx, true, [self selectedFor: _VERTEX_SHADER compute: false])];
+
+    // a variant that could not be made: no pipeline, so the draw is left out
+    // rather than drawn with the wrong form (functionFor:macros:)
+    if (_fnFailed)
+        return NULL;
 
     if (!vertexFunction || (!fragmentFunction && !raster_off && !no_fs))
     {
@@ -11260,7 +14495,7 @@ static MTLWinding mtlWindingFor(const Program *p)
     // tessellating, the vertex stage is a compute kernel and the evaluation
     // stage is set below
     if (!program->tess.active && !mesh)
-        pipelineStateDescriptor.vertexFunction = [self clipVariant: vsp];
+        pipelineStateDescriptor.vertexFunction = vertexFunction;
     pipelineStateDescriptor.fragmentFunction = fragmentFunction;
 
     if (!fragmentFunction && (!no_fs || raster_off))
@@ -11308,7 +14543,9 @@ static MTLWinding mtlWindingFor(const Program *p)
             return NULL;
         }
 
-        pipelineStateDescriptor.vertexFunction = [self clipVariant: &program->spirv[_TESS_EVALUATION_SHADER]];
+        pipelineStateDescriptor.vertexFunction = [self functionFor: &program->spirv[_TESS_EVALUATION_SHADER] macros: fnMacros(ctx, true, [self selectedFor: _TESS_EVALUATION_SHADER compute: false])];
+        if (_fnFailed)
+            return NULL;
     }
 
     // A vertex stage that writes nothing but images or buffers comes out of
@@ -11401,7 +14638,13 @@ static MTLWinding mtlWindingFor(const Program *p)
     }
     else
     {
-        pipelineStateDescriptor.colorAttachments[0].pixelFormat = ctx->pixel_format.mtl_pixel_format;
+        // glDrawBuffer(GL_NONE): the pass has no colour attachment
+        if (STATE(default_draw_buffer) != GL_NONE)
+            pipelineStateDescriptor.colorAttachments[0].pixelFormat = ctx->pixel_format.mtl_pixel_format;
+
+        // and FRONT second, when the draw writes both
+        if ([self drawsBothWindowBuffers])
+            pipelineStateDescriptor.colorAttachments[1].pixelFormat = ctx->pixel_format.mtl_pixel_format;
 
         // whatever the open pass has attached, which a clear can add
         if (_currentRenderEncoder)
@@ -11459,7 +14702,7 @@ static MTLWinding mtlWindingFor(const Program *p)
             if (is_double)
                 format = VAO_ATTRIB_STATE(i).size >= 2 ? MTLVertexFormatUInt4 : MTLVertexFormatUInt2;
             // the slot is fed a float4 copy, or an int4 one for an integer attribute
-            else if (attribNeedsConversion(ctx, i))
+            else if (mglAttribNeedsConversion(ctx, i))
             {
                 int sign = shaderIntSign(ctx, i);
 
@@ -11689,40 +14932,51 @@ static MTLWinding mtlWindingFor(const Program *p)
     return op;
 }
 
+// The blend factors, operations and write masks of every attachment; the
+// serial moves only when one of them does
 - (void) updateBlendStateCache
 {
+    bool changed = false;
+
+#define MGL_BLEND_SET(slot, v) do { __typeof__(slot) nv_ = (v); if (slot != nv_) { slot = nv_; changed = true; } } while (0)
+
     for(int i=0; i<MAX_COLOR_ATTACHMENTS; i++)
     {
-        _src_blend_rgb_factor[i] = [self blendFactorFromGL:ctx->state.var.blend_src_rgb[i]];
-        _src_blend_alpha_factor[i] = [self blendFactorFromGL:ctx->state.var.blend_src_alpha[i]];
+        MTLColorWriteMask mask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue | MTLColorWriteMaskAlpha;
 
-        _dst_blend_rgb_factor[i] = [self blendFactorFromGL:ctx->state.var.blend_dst_rgb[i]];
-        _dst_blend_alpha_factor[i] = [self blendFactorFromGL:ctx->state.var.blend_dst_alpha[i]];
+        MGL_BLEND_SET(_src_blend_rgb_factor[i], [self blendFactorFromGL:ctx->state.var.blend_src_rgb[i]]);
+        MGL_BLEND_SET(_src_blend_alpha_factor[i], [self blendFactorFromGL:ctx->state.var.blend_src_alpha[i]]);
 
-        _rgb_blend_operation[i] = [self blendOperationFromGL: ctx->state.var.blend_equation_rgb[i]];
-        _alpha_blend_operation[i] = [self blendOperationFromGL: ctx->state.var.blend_equation_alpha[i]];
+        MGL_BLEND_SET(_dst_blend_rgb_factor[i], [self blendFactorFromGL:ctx->state.var.blend_dst_rgb[i]]);
+        MGL_BLEND_SET(_dst_blend_alpha_factor[i], [self blendFactorFromGL:ctx->state.var.blend_dst_alpha[i]]);
+
+        MGL_BLEND_SET(_rgb_blend_operation[i], [self blendOperationFromGL: ctx->state.var.blend_equation_rgb[i]]);
+        MGL_BLEND_SET(_alpha_blend_operation[i], [self blendOperationFromGL: ctx->state.var.blend_equation_alpha[i]]);
 
         if (ctx->state.caps.use_color_mask[i])
         {
-            _color_mask[i] = MTLColorWriteMaskNone;
+            mask = MTLColorWriteMaskNone;
 
             if (ctx->state.var.color_writemask[i][0])
-                _color_mask[i] |= MTLColorWriteMaskRed;
+                mask |= MTLColorWriteMaskRed;
 
             if (ctx->state.var.color_writemask[i][1])
-                _color_mask[i] |= MTLColorWriteMaskGreen;
+                mask |= MTLColorWriteMaskGreen;
 
             if (ctx->state.var.color_writemask[i][2])
-                _color_mask[i] |= MTLColorWriteMaskBlue;
+                mask |= MTLColorWriteMaskBlue;
 
             if (ctx->state.var.color_writemask[i][3])
-                _color_mask[i] |= MTLColorWriteMaskAlpha;
+                mask |= MTLColorWriteMaskAlpha;
         }
-        else
-        {
-            _color_mask[i] = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue | MTLColorWriteMaskAlpha;
-        }
+
+        MGL_BLEND_SET(_color_mask[i], mask);
     }
+
+#undef MGL_BLEND_SET
+
+    if (changed)
+        _blendSerial++;
 }
 
 -(void)bindBlendStateToPipelineStateDescriptor:(MTLRenderPipelineDescriptor *)pipelineStateDescriptor
@@ -11731,9 +14985,12 @@ static MTLWinding mtlWindingFor(const Program *p)
     {
         if (pipelineStateDescriptor.colorAttachments[i].pixelFormat != MTLPixelFormatInvalid)
         {
+            // an integer colour buffer is not blended, GL 4.6 17.3.6, and
+            // Metal aborts on a pipeline that asks for it
             pipelineStateDescriptor.colorAttachments[i].blendingEnabled =
-                ctx->state.caps.use_blend_i ? ctx->state.caps.blend_i[i]
-                                            : ctx->state.caps.blend;
+                !blitIntegerKind(pipelineStateDescriptor.colorAttachments[i].pixelFormat) &&
+                (ctx->state.caps.use_blend_i ? ctx->state.caps.blend_i[i]
+                                             : ctx->state.caps.blend);
 
             pipelineStateDescriptor.colorAttachments[i].sourceRGBBlendFactor = _src_blend_rgb_factor[i];
             pipelineStateDescriptor.colorAttachments[i].destinationRGBBlendFactor = _dst_blend_rgb_factor[i];
@@ -11752,6 +15009,27 @@ static MTLWinding mtlWindingFor(const Program *p)
                 writeMaskFor(pipelineStateDescriptor.colorAttachments[i].pixelFormat,
                              pipelineStateDescriptor.colorAttachments[i].writeMask);
         }
+    }
+
+    // FRONT, written with BACK, is draw buffer 0 too: its blending and mask;
+    // with no variant writing it (a shader with no colour), nothing
+    if (ctx->state.framebuffer == NULL &&
+        pipelineStateDescriptor.colorAttachments[1].pixelFormat != MTLPixelFormatInvalid)
+    {
+        MTLRenderPipelineColorAttachmentDescriptor *a = pipelineStateDescriptor.colorAttachments[0];
+        MTLRenderPipelineColorAttachmentDescriptor *b = pipelineStateDescriptor.colorAttachments[1];
+        Program *p = ctx->state.program;
+        bool copies = p && p->fs_both.mtl_function &&
+                      [self function: pipelineStateDescriptor.fragmentFunction isOf: &p->fs_both];
+
+        b.blendingEnabled = copies && a.blendingEnabled;
+        b.sourceRGBBlendFactor = a.sourceRGBBlendFactor;
+        b.destinationRGBBlendFactor = a.destinationRGBBlendFactor;
+        b.sourceAlphaBlendFactor = a.sourceAlphaBlendFactor;
+        b.destinationAlphaBlendFactor = a.destinationAlphaBlendFactor;
+        b.rgbBlendOperation = a.rgbBlendOperation;
+        b.alphaBlendOperation = a.alphaBlendOperation;
+        b.writeMask = copies ? a.writeMask : MTLColorWriteMaskNone;
     }
 }
 
@@ -11989,10 +15267,7 @@ static MTLTextureType sparseTextureType(GLenum target)
     tile = [_device sparseTileSizeWithTextureType: texture.textureType pixelFormat: texture.pixelFormat
                                       sampleCount: texture.sampleCount];
 
-    [self endComputeEncoding];
-    [self endRenderEncoding];
-
-    id<MTLResourceStateCommandEncoder> enc = [[self liveCommandBuffer] resourceStateCommandEncoder];
+    id<MTLResourceStateCommandEncoder> enc = [[self idleCommandBuffer] resourceStateCommandEncoder];
 
     if (enc == nil)
         return false;
@@ -12052,10 +15327,7 @@ static MTLTextureType sparseTextureType(GLenum target)
     bool cube = texture.textureType == MTLTextureTypeCube || texture.textureType == MTLTextureTypeCubeArray;
     NSUInteger slices = is_3d ? 1 : texture.arrayLength * (cube ? 6 : 1);
 
-    [self endComputeEncoding];
-    [self endRenderEncoding];
-
-    id<MTLResourceStateCommandEncoder> enc = [[self liveCommandBuffer] resourceStateCommandEncoder];
+    id<MTLResourceStateCommandEncoder> enc = [[self idleCommandBuffer] resourceStateCommandEncoder];
 
     for (NSUInteger l = 0; l < texture.mipmapLevelCount && l <= texture.firstMipmapInTail; l++)
         for (NSUInteger s = 0; s < slices; s++)
@@ -12074,14 +15346,127 @@ static MTLTextureType sparseTextureType(GLenum target)
     [enc endEncoding];
 }
 
+// The live command buffer with nothing encoding to it. Metal lets one encoder
+// at a time encode to a command buffer and aborts the process on a second, so
+// every encoder on the live command buffer is made on what this returns, and
+// so is every event encoded on it. Ending the render encoder forgets what was
+// bound on it (forgetEndedEncoder); clears still waiting stay waiting, for the
+// caller to apply first if its work reads or writes their images.
+- (id<MTLCommandBuffer>) idleCommandBuffer
+{
+    [self endComputeEncoding];
+    [self endRenderEncoding];
+    return [self liveCommandBuffer];
+}
+
+// The encoders below are labelled with the method that asked for them
+// (mglEncoderLabel), unless MGL_LABEL_ENCODERS=0.
+- (id<MTLBlitCommandEncoder>) blitEncoderFor: (const void *) caller
+{
+    id<MTLCommandBuffer> cb = [self idleCommandBuffer];
+    id<MTLBlitCommandEncoder> enc;
+
+    // the blit may write an invalidated attachment, which the next GL pass
+    // must then load
+    _invalidPending = false;
+
+    enc = [cb blitCommandEncoder];
+    if (enc && mglLabelEncoders())
+        enc.label = mglEncoderLabel(caller, "blit");
+    return enc;
+}
+
 - (id<MTLBlitCommandEncoder>) newBlitEncoder
 {
     [self applyPendingClears];
-    _invalidFbo = NULL;
-    [self endComputeEncoding];
-    [self endRenderEncoding];
+    return [self blitEncoderFor: __builtin_return_address(0)];
+}
 
-    return [[self liveCommandBuffer] blitCommandEncoder];
+// For a blit that touches no image a waiting clear is for: it can go ahead of
+// the clear, which still loads with the next pass on its framebuffer
+- (id<MTLBlitCommandEncoder>) newBlitEncoderLeavingClears
+{
+    return [self blitEncoderFor: __builtin_return_address(0)];
+}
+
+// A render pass of MGL's own -- a copy, a resolve, a conversion drawn across --
+// on the live command buffer. Waiting clears stay waiting, as for
+// newBlitEncoderLeavingClears; the caller applies them if the pass needs them.
+- (id<MTLRenderCommandEncoder>) newPassEncoder: (MTLRenderPassDescriptor *) pass
+{
+    id<MTLCommandBuffer> cb = [self idleCommandBuffer];
+    id<MTLRenderCommandEncoder> enc;
+
+    // the pass may write an invalidated attachment, which the next GL pass
+    // must then load
+    _invalidPending = false;
+
+    enc = [cb renderCommandEncoderWithDescriptor: pass];
+    if (enc && mglLabelEncoders())
+        enc.label = mglEncoderLabel(__builtin_return_address(0), "pass");
+    return enc;
+}
+
+// A compute encoder of MGL's own, ended by the caller, unlike the one
+// liveComputeEncoder keeps open for dispatches. Waiting clears stay waiting.
+- (id<MTLComputeCommandEncoder>) newComputeEncoderLeavingClears
+{
+    id<MTLCommandBuffer> cb = [self idleCommandBuffer];
+    id<MTLComputeCommandEncoder> enc;
+
+    // the dispatch may write an invalidated attachment, which the next GL
+    // pass must then load
+    _invalidPending = false;
+
+    enc = [cb computeCommandEncoder];
+    if (enc && mglLabelEncoders())
+        enc.label = mglEncoderLabel(__builtin_return_address(0), "compute");
+    return enc;
+}
+
+static Texture *storageOf(Texture *t)
+{
+    while (t && t->view_of)
+        t = t->view_of;
+    return t;
+}
+
+// The storage is matched by its Metal texture too: a view's write into its
+// original is made through a copy of the original's Texture (it carries the
+// view's format), which no attachment names but which holds the same texture.
+static bool attachmentShares(FBOAttachment *a, Texture *root)
+{
+    Texture *tex = a->textarget == GL_RENDERBUFFER ? (a->buf.rbo ? a->buf.rbo->tex : NULL) : a->buf.tex;
+    Texture *held = storageOf(tex);
+
+    return held && (held == root || (root->mtl_data && held->mtl_data == root->mtl_data));
+}
+
+// True when tex shares storage with an image a clear is waiting for, so a
+// copy into or out of it has to come after that clear
+- (bool) pendingClearTouches: (Texture *) tex
+{
+    Texture *root = storageOf(tex);
+    Framebuffer *fbs[2] = { ctx->state.clear_bitmask ? ctx->state.clear_framebuffer : NULL,
+                            [self attachmentClearBits: ctx->state.framebuffer] ? ctx->state.framebuffer : NULL };
+
+    if (root == NULL)
+        return true;
+
+    for (int f = 0; f < 2; f++)
+    {
+        Framebuffer *fb = fbs[f];
+
+        if (fb == NULL)
+            continue;
+        for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+            if (attachmentShares(&fb->color_attachments[i], root))
+                return true;
+        if (attachmentShares(&fb->depth, root) || attachmentShares(&fb->stencil, root))
+            return true;
+    }
+
+    return false;
 }
 
 - (void) endComputeEncoding
@@ -12096,6 +15481,7 @@ static MTLTextureType sparseTextureType(GLenum target)
 
         _currentComputeEncoder = NULL;
         [self copyBackImageShadows];
+        [self copyBackShortStorage];
     }
 }
 
@@ -12167,8 +15553,6 @@ static int formatKind(MTLPixelFormat f)
         _msLayersPipelines[key] = pso;
     }
 
-    id<MTLCommandBuffer> cmd = [self liveCommandBuffer];
-
     for (NSUInteger l = 0; l < count; l++)
     {
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -12179,7 +15563,7 @@ static int formatKind(MTLPixelFormat f)
         pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor: pass];
+        id<MTLRenderCommandEncoder> enc = [self newPassEncoder: pass];
 
         if (enc == nil)
             return false;
@@ -12361,6 +15745,14 @@ static int formatKind(MTLPixelFormat f)
     return s;
 }
 
+// Whether any stage of the program does image atomics: the one test a draw or
+// dispatch pays for atomicsWereDone. The link worked it out (noteImageAtomics,
+// program.c) and nothing writes it after, so any context may read it.
+static inline bool programImageAtomics(const Program *program)
+{
+    return program->image_atomics;
+}
+
 // whether the current program does atomics on an image unit
 static bool unitTakesAtomics(GLMContext ctx, int unit)
 {
@@ -12423,13 +15815,21 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         // a read-only unit reads the sparse texture itself, so it still learns
         // which texels are resident
         if (base && base.sampleCount == 1 &&
-            ((iu->tex->sparse && (iu->access != GL_READ_ONLY || unitTakesAtomics(ctx, i))) ||
+            ((mglTexIsSparse(iu->tex) && (iu->access != GL_READ_ONLY || unitTakesAtomics(ctx, i))) ||
              isDepthFormat(base.pixelFormat)))
         {
             NSMutableDictionary *s = [self sparseShadowFor: base create: true];
 
             if (s == nil || [s[@"pending"] boolValue])
                 continue;
+
+            // the copy in reads the texture, which image atomics may have written
+            if ([self atomicsPendingOn: iu->tex])
+            {
+                [blit endEncoding];
+                blit = nil;
+                [self settleAtomicsOf: iu->tex];
+            }
 
             if (blit == nil)
                 blit = [self newBlitEncoder];
@@ -12474,18 +15874,24 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
             if (s == nil || [s[@"pending"] boolValue])
                 continue;
 
+            // the copy in reads the texture, which image atomics may have written
+            if ([self atomicsPendingOn: iu->tex])
+            {
+                [blit endEncoding];
+                blit = nil;
+                [self settleAtomicsOf: iu->tex];
+            }
+
             // closing an open encoder puts back what the last draw wrote; this
             // encoder is its own, so closing it puts back nothing
             [blit endEncoding];
             blit = nil;
-            [self endRenderEncoding];
-            [self endComputeEncoding];
 
             id<MTLTexture> from = [base newTextureViewWithPixelFormat: base.pixelFormat
                                                           textureType: MTLTextureType2DMultisampleArray
                                                                levels: NSMakeRange(0, 1)
                                                                slices: NSMakeRange(0, base.arrayLength)];
-            id<MTLComputeCommandEncoder> enc = from ? [[self liveCommandBuffer] computeCommandEncoder] : nil;
+            id<MTLComputeCommandEncoder> enc = from ? [self newComputeEncoderLeavingClears] : nil;
 
             if (enc && [_kernels encodeSamplesToLayers: enc from: from firstLayer: [s[@"layer"] unsignedIntegerValue]
                                                    to: s[@"shadow"] layers: [s[@"count"] unsignedIntegerValue]
@@ -12507,6 +15913,14 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         if (s == nil)
             continue;
 
+        // the copy in reads the texture, which image atomics may have written
+        if ([self atomicsPendingOn: iu->tex])
+        {
+            [blit endEncoding];
+            blit = nil;
+            [self settleAtomicsOf: iu->tex];
+        }
+
         if (blit == nil)
             blit = [self newBlitEncoder];
 
@@ -12526,6 +15940,16 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
 {
     id<MTLBlitCommandEncoder> blit = nil;
 
+    // image atomics on a shadow: the copy back, a blit or a draw reading it,
+    // would miss them, and they would be lost for good
+    if (_atomicsUnsignalled)
+        for (NSMutableDictionary *s in _imageShadows)
+            if ([s[@"pending"] boolValue])
+            {
+                [self orderAfterAtomics: true];
+                break;
+            }
+
     for (NSMutableDictionary *s in _imageShadows)
     {
         if (![s[@"pending"] boolValue])
@@ -12536,7 +15960,10 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
             id<MTLTexture> shadow = s[@"shadow"];
 
             if (blit == nil)
-                blit = [[self liveCommandBuffer] blitCommandEncoder];
+            {
+                blit = [[self idleCommandBuffer] blitCommandEncoder];
+                mglLabel(blit, @"MGL image shadow copy-back");
+            }
 
             [self copyWholeTexture: shadow to: s[@"base"] blit: blit];
             s[@"pending"] = @NO;
@@ -12554,7 +15981,10 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         }
 
         if (blit == nil)
-            blit = [[self liveCommandBuffer] blitCommandEncoder];
+        {
+            blit = [[self idleCommandBuffer] blitCommandEncoder];
+            mglLabel(blit, @"MGL image shadow copy-back");
+        }
 
         id<MTLTexture> shadow = s[@"shadow"];
 
@@ -12573,19 +16003,26 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
 // Opening it closes the render encoder, because Metal only allows one.
 - (id<MTLComputeCommandEncoder>) liveComputeEncoder
 {
-    id<MTLCommandBuffer> cmd = [self liveCommandBuffer];
-
-    if (!cmd)
+    if (![self liveCommandBuffer])
         return nil;
 
+    // an open encoder serves only while no clear is waiting: the dispatch may
+    // touch what it clears
     if (_currentComputeEncoder)
-        return _currentComputeEncoder;
+    {
+        if (!_snapMask && !ctx->state.clear_bitmask)
+            return _currentComputeEncoder;
+        [self endComputeEncoding];
+    }
 
+    // the command buffer is asked for again after the clears' pass, which
+    // may have committed the one above
     [self applyPendingClears];
-    [self endRenderEncoding];
 
-    _invalidFbo = NULL;
-    _currentComputeEncoder = [cmd computeCommandEncoder];
+    _currentComputeEncoder = [[self idleCommandBuffer] computeCommandEncoder];
+    if (_currentComputeEncoder && mglLabelEncoders())
+        _currentComputeEncoder.label = @"GL dispatches";
+    _invalidPending = false;
     _computeWaited = [self waitForBarrier: _currentComputeEncoder render: nil];
 
     if (mglDebugCompute())
@@ -12597,26 +16034,274 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
     return _currentComputeEncoder;
 }
 
+// Everything bound on the encoder is to be bound again by the next draw: after
+// the encoder ends, or after a clear drawn into it replaced the pipeline,
+// depth-stencil state, viewports and vertex and fragment buffer 0.
+- (void) invalidateEncoderBindings
+{
+    if (ctx)
+        ctx->state.dirty_bits = DIRTY_ALL;
+
+    // the draw fast path in processGLState drops DIRTY_VAO and DIRTY_PROGRAM
+    // when the encoder is the one it last saw
+    _seenEncoder = nil;
+
+    // a clear drawn into the encoder replaced buffer 0 of both stages; an
+    // ended encoder holds nothing
+    [self forgetBufferShadow];
+    texShadowForget(_texShadow);
+
+    // with DIRTY_PROGRAM and DIRTY_VAO set the next draw sends every buffer
+    // and texture slot onto the open encoder itself
+    if (_currentRenderEncoder)
+        _encoderBound = true;
+}
+
+// What lived on an ended encoder is gone with it: render state, the pipeline
+// binding, buffer and texture slots. The maps (program, vertex array, buffer
+// bindings) describe GL state and are still right; the next encoder is sent
+// every slot from them, by newRenderEncoder or, if that could not, by the
+// next draw (_encoderBound), so nothing is mapped again.
+- (void) forgetEndedEncoder
+{
+    if (ctx)
+        ctx->state.dirty_bits |= DIRTY_ALL & ~(DIRTY_PROGRAM | DIRTY_VAO | DIRTY_BUFFER | DIRTY_BUFFER_BASE_STATE);
+
+    _seenEncoder = nil;
+    _encoderBound = false;
+    [self forgetBufferShadow];
+    texShadowForget(_texShadow);
+}
+
+// The label of the render pass now ending, and its MGL_DEBUG_PASSES line:
+//   fbo77 2560x1600 c[CCCC/SSSS] z[C/S] s[C/S] n301
+// framebuffer ("win" for the window's), size, then per attachment its load
+// (L load, C clear, D don't care) and store (S store, D don't care, R resolve,
+// B store and resolve, U not yet decided) actions as the pass descriptor has
+// them now, colour attachments by index ('-' for none), z depth, s stencil
+// (z~ for MGL's scratch depth), and n the draws in the pass (counted at the
+// end of processGLState, once the draw's encoder is settled: the draw that
+// opens a pass has already started when the pass is made). Built once per
+// pass with snprintf; a label can be set until endEncoding.
+- (void) describePassEnding
+{
+    FILE *log = mglPassLog();
+    bool label = mglLabelEncoders();
+    MTLRenderPassDescriptor *d = _renderPassDescriptor;
+    id<MTLTexture> col[MAX_COLOR_ATTACHMENTS], depth, stencil, any = nil;
+    MTLLoadAction cl[MAX_COLOR_ATTACHMENTS];
+    MTLStoreAction cs[MAX_COLOR_ATTACHMENTS];
+    char buf[256], line[768];
+    int n, last = -1;
+    uint32_t draws = _passDraws;
+    unsigned w = 0, h = 0;
+
+    if (!label && !log)
+    {
+        _currentRenderEncoder.label = @"GL Render Encoder";
+        return;
+    }
+
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+    {
+        MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[i];
+
+        col[i] = a.texture;
+        if (col[i])
+        {
+            cl[i] = a.loadAction;
+            cs[i] = a.storeAction;
+            last = i;
+            if (any == nil)
+            {
+                any = col[i];
+                w = (unsigned) MAX(col[i].width >> a.level, 1u);
+                h = (unsigned) MAX(col[i].height >> a.level, 1u);
+            }
+        }
+    }
+    depth = d.depthAttachment.texture;
+    stencil = d.stencilAttachment.texture;
+    if (any == nil && (depth || stencil))
+    {
+        id<MTLTexture> t = depth ? depth : stencil;
+        NSUInteger lvl = depth ? d.depthAttachment.level : d.stencilAttachment.level;
+
+        w = (unsigned) MAX(t.width >> lvl, 1u);
+        h = (unsigned) MAX(t.height >> lvl, 1u);
+    }
+    if (any == nil && depth == nil && stencil == nil)
+    {
+        w = (unsigned) d.renderTargetWidth;
+        h = (unsigned) d.renderTargetHeight;
+    }
+
+    // nothing here reads a GL object: glDeleteFramebuffers frees a framebuffer
+    // without ending its pass, so the pass can end after it is gone. The
+    // attachments are the descriptor's textures, which it holds.
+    if (_passFboName)
+        n = snprintf(buf, sizeof buf, "fbo%u %ux%u", _passFboName, w, h);
+    else
+        n = snprintf(buf, sizeof buf, "win %ux%u", w, h);
+    if (last >= 0 && n < (int) sizeof buf - 32)
+    {
+        buf[n++] = ' ';
+        buf[n++] = 'c';
+        buf[n++] = '[';
+        for (int i = 0; i <= last; i++)
+            buf[n++] = col[i] ? mglLoadLetter(cl[i]) : '-';
+        buf[n++] = '/';
+        for (int i = 0; i <= last; i++)
+            buf[n++] = col[i] ? mglStoreLetter(cs[i]) : '-';
+        buf[n++] = ']';
+        buf[n] = 0;
+    }
+    if (depth && n < (int) sizeof buf - 16)
+        n += snprintf(buf + n, sizeof buf - n, " z%s[%c/%c]", _encoderScratchDepth ? "~" : "",
+                      mglLoadLetter(d.depthAttachment.loadAction), mglStoreLetter(d.depthAttachment.storeAction));
+    if (stencil && n < (int) sizeof buf - 16)
+        n += snprintf(buf + n, sizeof buf - n, " s[%c/%c]",
+                      mglLoadLetter(d.stencilAttachment.loadAction), mglStoreLetter(d.stencilAttachment.storeAction));
+    if (n < (int) sizeof buf - 16)
+        snprintf(buf + n, sizeof buf - n, " n%u", draws);
+
+    if (label)
+        _currentRenderEncoder.label = [NSString stringWithUTF8String: buf];
+
+    if (log)
+    {
+        int m = snprintf(line, sizeof line, "MGL pass %s |", buf);
+
+        for (int i = 0; i <= last && m < (int) sizeof line - 48; i++)
+            if (col[i])
+            {
+                const char *f = mglFormatName(col[i].pixelFormat);
+
+                m += f ? snprintf(line + m, sizeof line - m, " c%d=%s", i, f)
+                       : snprintf(line + m, sizeof line - m, " c%d=fmt%lu", i, (unsigned long) col[i].pixelFormat);
+                if (col[i].sampleCount > 1)
+                    m += snprintf(line + m, sizeof line - m, "x%lu", (unsigned long) col[i].sampleCount);
+            }
+        if (depth && m < (int) sizeof line - 48)
+        {
+            const char *f = mglFormatName(depth.pixelFormat);
+
+            m += f ? snprintf(line + m, sizeof line - m, " z=%s", f)
+                   : snprintf(line + m, sizeof line - m, " z=fmt%lu", (unsigned long) depth.pixelFormat);
+        }
+        if (stencil && m < (int) sizeof line - 48)
+            m += snprintf(line + m, sizeof line - m, stencil == depth ? " s=same" : " s=%s",
+                          mglFormatName(stencil.pixelFormat) ? mglFormatName(stencil.pixelFormat) : "?");
+        fprintf(log, "%s\n", line);
+        if (log != stderr)
+            fflush(log);
+    }
+}
+
+// The attachments of the pass _renderPassDescriptor describes on fb that an
+// invalidation mask (MGL_INVALIDATE_*) names. A framebuffer object's colour
+// attachment n is whichever draw buffer selects it; the window's buffers are
+// matched by texture, COLOR being BACK, or FRONT single-buffered (17.4.4).
+- (uint32_t) passBitsNamedBy: (GLuint) mask framebuffer: (Framebuffer *) fb
+{
+    uint32_t bits = 0;
+    GLuint m = mask;
+
+    if (fb == NULL && (m & MGL_INVALIDATE_COLOR))
+        m |= ctx->present_on_flush ? MGL_INVALIDATE_FRONT : MGL_INVALIDATE_BACK;
+
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+    {
+        id<MTLTexture> t = _renderPassDescriptor.colorAttachments[i].texture;
+
+        if (t == nil)
+            continue;
+
+        if (fb)
+        {
+            FBOAttachment *a = i < STATE(max_color_attachments) ? drawSlot(fb, i) : NULL;
+
+            if (a && (m & (1u << (a - fb->color_attachments))))
+                bits |= 1u << i;
+        }
+        else if (((m & MGL_INVALIDATE_BACK) && t == _drawBuffers[_BACK].drawbuffer) ||
+                 ((m & MGL_INVALIDATE_FRONT) && t == _drawBuffers[_FRONT].drawbuffer))
+            bits |= 1u << i;
+    }
+
+    if ((m & MGL_INVALIDATE_DEPTH) && _renderPassDescriptor.depthAttachment.texture)
+        bits |= MGL_PASS_DEPTH;
+    if ((m & MGL_INVALIDATE_STENCIL) && _renderPassDescriptor.stencilAttachment.texture)
+        bits |= MGL_PASS_STENCIL;
+
+    return bits;
+}
+
+// Whether an attachment's image was bound since a bind-clock time
+static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
+{
+    if (a->textarget == GL_RENDERBUFFER)
+        return a->buf.rbo && (mglBoundAt(&a->buf.rbo->bound_at) > since ||
+                              (a->buf.rbo->tex && mglBoundAt(&a->buf.rbo->tex->bound_at) > since));
+
+    return a->buf.tex && mglBoundAt(&a->buf.tex->bound_at) > since;
+}
+
+// The attachments of the pass _renderPassDescriptor describes on fb whose
+// image, or fb itself, was bound since a bind-clock time (5.3.3 rule 4)
+- (uint32_t) passBitsBoundSince: (GLuint64) since framebuffer: (Framebuffer *) fb
+{
+    uint32_t bits = 0;
+
+    if (mglBoundAt(&fb->bound_at) > since)
+        return ~0u;
+
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+    {
+        FBOAttachment *a;
+
+        if (_renderPassDescriptor.colorAttachments[i].texture == nil)
+            continue;
+
+        a = i < STATE(max_color_attachments) ? drawSlot(fb, i) : NULL;
+
+        if (a && attachmentBoundSince(a, since))
+            bits |= 1u << i;
+    }
+
+    if (attachmentBoundSince(&fb->depth, since))
+        bits |= MGL_PASS_DEPTH;
+    if (attachmentBoundSince(&fb->stencil, since))
+        bits |= MGL_PASS_STENCIL;
+
+    return bits;
+}
+
 - (void) endRenderEncoding
 {
     if (_currentRenderEncoder)
     {
         @try {
             MGL_NSDEBUG(@"MGL DEBUG: Ending render encoder");
+            [self describePassEnding];
             [_currentRenderEncoder endEncoding];
             _currentRenderEncoder = NULL;
+            [self forgetBufferShadow];
+            [self forgetRenderStateShadow];
             [self copyBackImageShadows];
+            [self copyBackShortStorage];
 
             // pipeline, buffers, textures and viewport all lived on that
             // encoder and are gone with it
-            if (ctx)
-                ctx->state.dirty_bits = DIRTY_ALL;
+            [self forgetEndedEncoder];
 
             MGL_NSDEBUG(@"MGL DEBUG: Render encoder ended successfully");
         } @catch (NSException *exception) {
             MGL_NSERR(@"MGL ERROR: Exception ending render encoder: %@ - ignoring", exception.reason);
             // Force clear the encoder even if ending failed
             _currentRenderEncoder = NULL;
+            [self forgetRenderStateShadow];
+            [self forgetEndedEncoder];
         }
     }
 }
@@ -12631,12 +16316,17 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         [self cleanupCommandBuffer];
 
         _currentRenderEncoder = NULL;
+        [self forgetBufferShadow];
+        texShadowForget(_texShadow);
+        [self forgetRenderStateShadow];
+        _arenaChunk = nil;
+        _arenaCommandBuffer = nil;
         _drawable = NULL;
 
         // Re-initialize basic Metal objects
         if (_device && _commandQueue) {
             MGL_NSERR(@"MGL CRITICAL: Re-creating Metal command buffer");
-            _currentCommandBuffer = [_commandQueue commandBuffer];
+            _currentCommandBuffer = [[self workQueue] commandBuffer];
 
             if (!_currentCommandBuffer) {
                 MGL_NSERR(@"MGL CRITICAL: Failed to create new command buffer during recovery");
@@ -12674,7 +16364,7 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
     {
         uint32_t flip = [self renderTargetIsFlipped] == (ctx->state.var.point_sprite_coord_origin != GL_LOWER_LEFT);
 
-        [_currentRenderEncoder setFragmentBytes: &flip length: sizeof flip atIndex: MGL_POINT_COORD_FLIP_MSL_SLOT];
+        [self sendWord: flip stage: 1 index: MGL_POINT_COORD_FLIP_MSL_SLOT];
     }
 }
 
@@ -12682,19 +16372,9 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
 {
     Program *p = ctx->state.program;
 
-    if (_currentRenderEncoder == nil || p == NULL)
-        return;
+    _boundDrawID = draw_id;
 
-    if (p->uses_draw_id < 0)
-    {
-        const char *msl = p->spirv[_VERTEX_SHADER].msl_str;
-        const char *mesh = p->spirv[_MESH_SHADER].msl_str, *task = p->spirv[_TASK_SHADER].msl_str;
-
-        p->uses_draw_id = (msl && strstr(msl, "spvDrawIndex")) || (mesh && strstr(mesh, "spvDrawIndex")) ||
-                          (task && strstr(task, "spvDrawIndex")) ? 1 : 0;
-    }
-
-    if (!p->uses_draw_id)
+    if (_currentRenderEncoder == nil || !programUsesDrawID(p))
         return;
 
     if (mglProgramIsMesh(p))
@@ -12703,54 +16383,880 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         [_currentRenderEncoder setObjectBytes: &draw_id length: sizeof draw_id atIndex: MGL_DRAW_ID_MSL_SLOT];
     }
     else
-        [_currentRenderEncoder setVertexBytes: &draw_id length: sizeof draw_id atIndex: MGL_DRAW_ID_MSL_SLOT];
+        [self sendWord: draw_id stage: 0 index: MGL_DRAW_ID_MSL_SLOT];
 }
 
-// glClipControl's zero-to-one depth: the same vertex stage compiled again
-// with its depth fix-up left out, made the first time a draw needs it and kept
-// for as long as the plain one lives
-- (id<MTLFunction>) clipVariant: (Spirv *) sp
+// ---- Function variants ---------------------------------------------------
+//
+// What a variant is. A stage's plain function is its MSL compiled with no
+// macros, at link. Some code in that MSL is fenced under a macro: the
+// sparse-page checks of storage images (gl_MGLPageChecks), SPIRV-Cross's
+// depth fix-up (gl_MGLClipZeroToOne), both put in place by mglFenceMsl
+// (program.c). A variant is the same MSL compiled with a macro set (MGL_FN_*,
+// glm_context.h) defined. The set is cut to the macros the MSL fences
+// (msl_flags), so a stage with nothing fenced under a macro has no variant for
+// it: the empty set is the plain function itself.
+//
+// Names: every macro name in MGL_FN_MACRO_NAMES, and every other macro a fence
+// defines or tests, starts with gl_MGL (MGL_FN_MACRO_PREFIX). The MSL keeps
+// the application's identifiers under their own names, so a macro it could
+// also name turns its uniform, function or local into the macro's value and
+// the stage stops compiling. GLSL 4.60 section 3.7 makes declaring an
+// identifier that starts with "gl_" a compile-time error; one containing "__"
+// is only reserved and may still be declared, so that is no protection.
+// SPIRV-Cross's own gl_ names are its fixed built-in names, none gl_MGL....
+//
+// Which set a draw asks for. A macro is one of three kinds:
+//
+// 1. On outright, by GL state, for every stage it applies to (clip depth):
+//    its condition in fnMacros.
+// 2. Selected per stage, from the program and the units (page checks, the
+//    texture wrapper): a kFnSelectors entry ("Selected macros", above
+//    pageCheckScan) gives its dirty set, its scan and its on_change bits, and
+//    selectForDraw: / selectForCompute: keep the selections. A selection must
+//    be derived only from state its dirty set covers; where that state can
+//    change without raising one of those bits, raise one there.
+// 3. Per draw, outside the key (alpha-test coverage): in one stage's ask
+//    only, added at that stage's functionFor: call sites through one function
+//    of its own (fragmentDrawMacros for coverage), never in fnMacros,
+//    drawMacroWord, fn_macros, drawSelectionKey or kFnSelectors, and with no
+//    selector index.
+//
+// Kinds 1 and 2 come from fnMacros, the one place their set is put together,
+// and drawMacroWord packs them into the pipeline inputs (fn_macros), so the
+// functions a pipeline was built from and the key that says when to build
+// again come from the same sets. Kind 3 is in the function but not in the key,
+// so whoever keys pipelines owes what the key no longer says:
+// - a cache keyed on the function objects needs nothing more (the plain and
+//   the variant pipelines are two entries);
+// - a key that does not hold the functions adds the macro itself if the
+//   pipeline it caches holds that macro's stage (the geometry key adds
+//   coverage; the tessellation compute key holds no fragment stage, and the
+//   tessellation draw's render pipeline is keyed by its functions);
+// - whoever keys on fn_macros serves every value of the macro itself (the
+//   pipeline memo holds both pipelines in one entry and flips between them
+//   with no lookup.
+// Mesh, task and the geometry pass-through are vertex-side and never take a
+// fragment-only kind-3 macro.
+//
+// Failure is this helper's, for every kind: remembered, retried or reported
+// as below, and any run left out for a failed variant re-raises what makes
+// the next run look again (stateFailedIn:line:, the one place), or the next
+// draw in a row would run the plain form.
+//
+// Which kind a new macro is: if one value of it for all stages follows GL
+// state the pipeline key already holds or should hold, kind 1. If it depends
+// on what each stage of the program uses and the state behind that (units,
+// textures), and changes rarely next to draws, kind 2. If it changes for one
+// stage only, with state that flips between draws often enough that an entry
+// per value in the key would cost more than one entry holding every value
+// (coverage: +76 to +98% CPU in alpha-test toggle shapes as a key bit), kind
+// 3. When unsure, measure the toggle shape with it as kind 2 first: kind 3
+// moves work onto every key's owner.
+//
+// Work other than choosing functions may key off a selection: what a stage is
+// sent can depend on which form runs (the texture-parameter records are read
+// only by the wrapped form). Such work reads the selection through
+// selectedFor:compute:, never works it out again, and is re-done when the
+// selection flips through the selector's on_change bits: selectForDraw: and
+// selectForCompute: raise them whenever a selection changes, also when the
+// change comes from a stale note rather than a dirty bit. That is the one
+// sanctioned way to force it.
+//
+// Policy: the mesh and task stages, and the driver's own stages that stand in
+// for a GL stage (the geometry pass-through), always take every selected
+// macro (MGL_FN_SELECTED), as page checks always did; the set is still cut to
+// what each MSL fences.
+//
+// When it is compiled: the first time a draw or a dispatch on this context
+// asks for that set of that function, synchronously on the GL thread, from
+// the MSL the Spirv holds. Never at link.
+//
+// Who owns it: the context that compiled it. Its variants of a plain function
+// are one MGLFnVariants (set to variant), associated with that function under
+// the context's own key. Each context of a share group compiles and keeps its
+// own; nothing is written to the Program or the Spirv, which the group shares
+// (rule 9), and a variant holds no application object. Two contexts on two
+// threads touch the same function only through the runtime's associated-object
+// calls, which lock, and each touches only its own MGLFnVariants. A second
+// context that asks for a set the first already compiled compiles it again;
+// Metal's own shader cache keyed by source and options usually makes that
+// compile cheap (not measured here). A compute variant's pipeline is kept the
+// same way, associated with the variant under the context's key.
+//
+// Lifetime: they hang on the plain function itself, as an associated object
+// (MGLFnVariants) under a key unique to this renderer (_fnVariantKey), so they
+// are released the moment the plain function is, never later. A function at
+// a reused address is a new object with no associations. A context that goes
+// away leaves its variants on functions that outlive it, until those go.
+//
+// When that is: the Spirv's reference goes with its program struct, which a
+// relink or deletion in any context leaves whole until the last context
+// drawing with it lets go (p1-relink-across-contexts.md); so sp, its MSL and
+// its entry point, read here without copying, outlive every call. The
+// plain function lives on while the context's library cache holds its library
+// (compileShader: until it passes 512 sources; Metal hands back the same
+// function for the same library) and while a pipeline cache entry or the last
+// pipeline memo holds it (cachedPipelineFor:, 1024 pipelines; those entries
+// hold the variants they were built from too, which keeps the keys' pointers
+// unique). A program built again from the same source gets the same plain
+// function back, and with it the variants already compiled.
+//
+// A failed compile answers nil and sets _fnFailed: the plain function would
+// draw in the wrong form (page checks dropped for a sparse unit, the wrong
+// clip depth), so the builder that asked (generatePipelineDescriptor, the
+// geometry, tessellation and mesh builders, processCompute) gives up and the
+// draw or dispatch is left out, with no GL error, since GL has none for it.
+// Each builder clears _fnFailed before its first ask. A compiler error
+// (MTLLibraryErrorCompileFailure, Unsupported, FunctionNotFound, or a library
+// without the entry point) comes from the MSL and the macros, so it is
+// remembered: the set maps to NSNull, and later asks are answered at once.
+// Any other failure (MTLLibraryErrorInternal, another error domain such as
+// the compiler service going away, no error) is tried again on a later ask,
+// the count kept as an NSNumber, until MGL_FN_VARIANT_TRIES compiles have
+// failed; then it is remembered too.
+//
+// Told once per function and macro set, at its first failure: on stderr and
+// as a debug message (KHR_debug: source SHADER_COMPILER, type ERROR, severity
+// HIGH, id MGL_FN_VARIANT_FAILED), which reaches the callback or the log if
+// debug output is on. A draw or dispatch left out for it prints nothing more
+// (_leftOut keeps the draw calls' generic failure line quiet), but a line at
+// the debug log level. A failure needs a Metal compiler error on MSL the
+// plain compile took: a macro an application identifier could name did that
+// (see Names); MGL_TEST_FAIL_FN_VARIANTS makes one (1: a compiler error; 2:
+// an internal one).
+//
+// Counted: MGL_STAT_FN_VARIANT_COMPILES (per context, failures included) and
+// MGL_STAT_FN_VARIANTS_LIVE (process-wide).
+//
+// On disk: the MSL cache (mslCacheKey, program.c) stores one MSL per function,
+// holding every fence, and hashes the fenced macro names, so all of a
+// function's variants are compiled from one cached entry. Compiled functions
+// are not stored by MooGL; Metal's cache holds them.
+//
+// A new macro: a bit (the free ones are reserved in glm_context.h), its name
+// (gl_MGL..., see Names) and its MGL_MSL_FENCES flag in glm_context.h
+// (MGL_FN_MACRO_COUNT, MGL_FN_MACRO_NAMES) and the scan in scanMsl
+// (program.c). Then, by its kind (above): its condition in fnMacros; or a
+// kFnSelectors entry (macro, dirty set, on_change, scan), MGL_FN_SELECTORS and
+// MGL_FN_SELECTED; or its own per-draw function added at its stage's call
+// sites, with what the key's owners owe. Nothing here changes.
+
+- (id<MTLFunction>) functionFor: (Spirv *) sp macros: (uint32_t) want
 {
     id<MTLFunction> f = (__bridge id<MTLFunction>)(sp ? sp->mtl_function : NULL);
 
-    if (f == nil || sp->msl_str == NULL || sp->entry_point == NULL ||
-        ctx->state.var.clip_depth != GL_ZERO_TO_ONE || !strstr(sp->msl_str, "SPV_CLIP_ZERO_TO_ONE"))
+    if (f == nil || sp->msl_str == NULL || sp->entry_point == NULL)
+        return f;
+    want &= (sp->msl_flags >> MGL_MSL_FENCES_SHIFT) & MGL_FN_MACROS;
+    if (want == 0)
         return f;
 
-    if (_clipVariants == nil)
-        _clipVariants = [NSMapTable weakToStrongObjectsMapTable];
-
-    id<MTLFunction> v = [_clipVariants objectForKey: f];
-
-    if (v == nil)
+    if (_fnVariantKey == 0)
     {
+        static uintptr_t next;
+
+        _fnVariantKey = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
+    }
+
+    MGLFnVariants *made = objc_getAssociatedObject(f, (const void *)_fnVariantKey);
+    id v = made ? made->bySet[@(want)] : nil;
+    // an NSNumber: the compiles so far that failed without a compiler error
+    unsigned tries = [v isKindOfClass: [NSNumber class]] ? [v unsignedIntValue] : 0;
+
+    if (v == [NSNull null])
+    {
+        _fnFailed = true;
+        return nil;
+    }
+
+    if (v == nil || tries)
+    {
+        static const char *const names[MGL_FN_MACRO_COUNT] = MGL_FN_MACRO_NAMES;
         MTLCompileOptions *opts = shaderCompileOptions(sp->msl_str);
+        NSMutableDictionary *macros = [NSMutableDictionary dictionary];
         NSError *err = nil;
 
-        opts.preprocessorMacros = @{ @"SPV_CLIP_ZERO_TO_ONE": @1 };
+        for (int i = 0; i < MGL_FN_MACRO_COUNT; i++)
+            if (want & (1u << i))
+                macros[@(names[i])] = @1;
+        opts.preprocessorMacros = macros;
 
-        id<MTLLibrary> lib = [_device newLibraryWithSource: [NSString stringWithUTF8String: sp->msl_str]
-                                                   options: opts error: &err];
+        unsigned long long start = mglBuildTimeStart();
+        id<MTLLibrary> lib = nil;
+
+        if (ctx->test_fail_fn_variants)
+            err = [NSError errorWithDomain: MTLLibraryErrorDomain
+                                      code: ctx->test_fail_fn_variants == 2 ? MTLLibraryErrorInternal
+                                                                            : MTLLibraryErrorCompileFailure
+                                  userInfo: nil];
+        else
+            lib = [_device newLibraryWithSource: [NSString stringWithUTF8String: sp->msl_str] options: opts error: &err];
         v = lib ? stageFunction(lib, sp->entry_point) : nil;
+        mglBuildTimeAdd(MGL_BUILD_METAL_COMPILE, start);
+        ctx->stats.fn_variant_compiles++;
+
+        if (made == nil)
+        {
+            made = [MGLFnVariants new];
+            objc_setAssociatedObject(f, (const void *)_fnVariantKey, made, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
 
         if (v == nil)
         {
-            MGL_NSERR(@"MGL ERROR: zero-to-one clip depth variant failed: %@", err);
-            return f;
-        }
+            // The plain function would draw in the wrong form (page checks
+            // dropped for a sparse unit, the wrong clip depth): the draw is
+            // left out instead. A compiler error, or a library without the
+            // entry point, comes from the MSL and the macros, so it comes
+            // again: remembered. Anything else (the compiler service
+            // interrupted, an internal error, no error at all) may not:
+            // tried again on a later use, up to MGL_FN_VARIANT_TRIES compiles
+            // in all, so a persistent odd error cannot recompile per draw.
+            bool final = lib != nil ||
+                ([err.domain isEqualToString: MTLLibraryErrorDomain] &&
+                 (err.code == MTLLibraryErrorCompileFailure || err.code == MTLLibraryErrorUnsupported ||
+                  err.code == MTLLibraryErrorFunctionNotFound)) ||
+                tries + 1 >= MGL_FN_VARIANT_TRIES;
 
-        [_clipVariants setObject: v forKey: f];
+            // told once per function and set, at its first failure
+            if (tries == 0)
+            {
+                NSString *what = [NSString stringWithFormat:
+                    @"MGL: variant %@ of shader function '%s' could not be compiled%@; draws and dispatches that need it are left out: %@",
+                    [macros.allKeys componentsJoinedByString: @"+"], sp->entry_point,
+                    final ? @"" : @" (tried again on a later use)",
+                    err ? err.localizedDescription : @"no library"];
+
+                MGL_NSERR(@"%@", what);
+                mglDebugEmit(ctx, GL_DEBUG_SOURCE_SHADER_COMPILER, GL_DEBUG_TYPE_ERROR, MGL_FN_VARIANT_FAILED,
+                             GL_DEBUG_SEVERITY_HIGH, what.UTF8String);
+            }
+            else
+                MGL_NSINFO(@"MGL: variant of '%s' failed again (%u): %@", sp->entry_point, tries + 1, err);
+            made->bySet[@(want)] = final ? (id)[NSNull null] : @(tries + 1);
+            _fnFailed = true;
+            return nil;
+        }
+        if (tries)
+            MGL_NSINFO(@"MGL: variant of '%s' compiled after %u failures", sp->entry_point, tries);
+
+        made->bySet[@(want)] = v;
+        __atomic_add_fetch(&mgl_fn_variants_live, 1, __ATOMIC_RELAXED);
     }
 
     return v;
 }
 
+// f is sp's function or one of its variants
+- (bool) function: (id<MTLFunction>) f isOf: (Spirv *) sp
+{
+    id<MTLFunction> plain = (__bridge id<MTLFunction>)(sp ? sp->mtl_function : NULL);
+
+    if (f == nil || plain == nil)
+        return false;
+    if (f == plain)
+        return true;
+
+    MGLFnVariants *made = _fnVariantKey ? objc_getAssociatedObject(plain, (const void *)_fnVariantKey) : nil;
+
+    for (id v in [made->bySet objectEnumerator])
+        if (v == f)
+            return true;
+    return false;
+}
+
+// Whether a storage image access through iu must go through the page checks:
+// nothing valid is bound, so GL wants loads to read zero and stores to do
+// nothing (GL 4.6 core 8.26) and the unit gets a page map with every page
+// missing; or the texture is sparse, or a view of one, which ARB_sparse_texture
+// (8.18) makes sparse too, and pages may be missing. This is when
+// bindTexturesForStage sends a page map, taken wide: commitment is left out,
+// since the map is sent with every draw anyway.
+static bool unitNeedsPageChecks(const ImageUnit *iu)
+{
+    const Texture *t = iu->tex;
+
+    if (t == NULL || !mglImageUnitValid(iu))
+        return true;
+    return mglTexIsSparse(t);
+}
+
+// The stages of p whose image units need their page-checked function now: a
+// stage of fenced (whose MSL fences the checks) with a storage image on a unit
+// that unitNeedsPageChecks. Reads the program, what the image units hold, and
+// a texture's storage or sparseness: kFnSelectors gives the dirty bits.
+__attribute__((noinline)) static uint32_t pageCheckScan(GLMContext ctx, Program *p, uint32_t fenced)
+{
+    uint32_t need = 0;
+
+    if (__builtin_expect(ctx->test_page_checks_off, 0))
+        return 0;
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+    {
+        if (!(fenced & (1u << s)))
+            continue;
+
+        SpirvResourceList *images = &p->spirv_resources_list[s][SPVC_RESOURCE_TYPE_STORAGE_IMAGE];
+
+        for (GLuint i = 0; i < images->count && !(need & (1u << s)); i++)
+        {
+            SpirvResource *res = &images->list[i];
+
+            if (res->msl_index == (GLuint)-1)
+                continue;
+
+            for (GLint e = 0; e < (res->array_size > 1 ? res->array_size : 1); e++)
+            {
+                GLint binding = mglResourceUnit(res, e);
+
+                // as bindTexturesForStage reads it
+                if (binding < 0 || binding >= TEXTURE_UNITS)
+                    binding = 0;
+
+                if (unitNeedsPageChecks(&STATE(image_units[binding])))
+                {
+                    need |= 1u << s;
+                    break;
+                }
+            }
+        }
+    }
+
+    return need;
+}
+
+// The stages of p that sample through a slot needing the texture wrapper
+// now (texWrapNeeded): a stage of fenced (whose MSL fences the wrapper) with a
+// sampled slot whose texture, sampler object or unit asks for a LOD bias, a
+// border colour Metal cannot hold, or a non-seamless cube map. Reads the
+// program, the textures' parameters (and the seamless-cube enable and a
+// compatibility unit's bias, which raise DIRTY_TEX), what each unit holds and
+// which unit a sampler uniform names, and the sampler objects and their
+// parameters: kFnSelectors gives the dirty bits. Out of line, as selectStages
+// expects of a scan.
+__attribute__((noinline)) static uint32_t texWrapScan(GLMContext ctx, Program *p, uint32_t fenced)
+{
+    uint32_t need = 0;
+
+    if (__builtin_expect(ctx->test_tex_wrap_off, 0))
+        return 0;
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+    {
+        if (!(fenced & (1u << s)))
+            continue;
+
+        SpirvResourceList *samplers = &p->spirv_resources_list[s][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE];
+
+        for (GLuint i = 0; i < samplers->count && !(need & (1u << s)); i++)
+        {
+            SpirvResource *res = &samplers->list[i];
+
+            if (res->msl_index == (GLuint)-1)
+                continue;
+
+            // as bindTexturesForStage finds the texture and sampler
+            for (GLint e = 0; e < (res->array_size > 1 ? res->array_size : 1); e++)
+            {
+                GLint unit = mglResourceUnit(res, e);
+
+                if (unit < 0 || unit >= TEXTURE_UNITS)
+                    unit = 0;
+
+                GLenum target = targetForSampler(res->gl_type);
+                Texture *ptr = target ? STATE(texture_units[unit].textures[textureIndexFromTarget(ctx, target)])
+                                      : STATE(active_textures[unit]);
+
+                if (texWrapNeeded(ctx, ptr, STATE(texture_samplers[unit]), res->gl_type, (GLuint)unit))
+                {
+                    need |= 1u << s;
+                    break;
+                }
+            }
+        }
+    }
+
+    return need;
+}
+
+// ---- Selected macros ------------------------------------------------------
+//
+// A selected macro is one the GL state turns on per stage, as against one it
+// turns on outright (clip depth, fnMacros). Each supplies three things, and
+// the rest is written once below: the selection kept for draws and for
+// dispatches, worked out again only when its dirty bits say so, and the note
+// each leaves the other when it takes those bits.
+// - fenced: which stages could ever need it, once per link: the stages whose
+//   MSL fences it (MGL_MSL_FENCES of its bit), kept in Program.fn_stages;
+// - dirty: every dirty bit of state its scan reads. Its selection must be
+//   derived from that state only. State that can change it without raising
+//   one of those bits has to raise one where it changes (or the macro adds
+//   the bit that is raised there); otherwise draws keep the old selection;
+// - scan: the stages of a program, of those fenced, that need it now;
+// - on_change: dirty bits raised when a selection (draw or dispatch) flips,
+//   for per-draw work keyed off it (selectedFor:, below); 0 when none is.
+typedef uint32_t (*MGLFnScan)(GLMContext ctx, Program *p, uint32_t fenced);
+
+typedef struct {
+    uint32_t    macro;          // its MGL_FN_* bit
+    GLuint      dirty;
+    GLuint      on_change;
+    MGLFnScan   scan;
+} MGLFnSelector;
+
+static const MGLFnSelector kFnSelectors[MGL_FN_SELECTORS] = {
+    // a storage image on a unit with nothing valid bound, or a sparse texture;
+    // the page maps are sent with every draw whatever the selection, so
+    // nothing keys off it. DIRTY_TEX: a texture parameter (its base level,
+    // say) or new storage makes the texture on a unit complete or not, and
+    // raises DIRTY_TEX alone (image_store.one_program_follows_a_texture_made_
+    // incomplete_between_draws fails without it)
+    { MGL_FN_PAGE_CHECKS, DIRTY_PROGRAM | DIRTY_TEX | DIRTY_IMAGE_UNIT_STATE, 0, pageCheckScan },
+    // a sampled slot needing a LOD bias, a border colour Metal cannot hold or
+    // a non-seamless cube map; bindTexturesForStage sends the parameter
+    // records only to a stage that takes it, so a flip binds them again.
+    // on_change is a guard: today every bit of the dirty set rebinds the
+    // textures anyway, and a flip from a stale note follows a dispatch, which
+    // ends the render encoder, so no test fails without it.
+    { MGL_FN_TEX_WRAP, DIRTY_PROGRAM | DIRTY_TEX | DIRTY_TEX_BINDING | DIRTY_SAMPLER, DIRTY_TEX_BINDING, texWrapScan },
+};
+
+// The stages of p whose MSL fences selector i's macro, once per link. Two
+// contexts of a share group may work it out at once; both write the same
+// word, and neither can see the mask of one link with the serial of another.
+// Worked out out of line, once per link; the word is read inline.
+__attribute__((noinline)) static uint32_t programFencedStagesOfLink(Program *p, int i)
+{
+    uint64_t key = (uint64_t)p->link_serial + 1;
+    uint32_t m = 0;
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+        if (p->spirv[s].msl_flags & MGL_MSL_FENCES(kFnSelectors[i].macro))
+            m |= 1u << s;
+    __atomic_store_n(&p->fn_stages[i], (key << 32) | m, __ATOMIC_RELAXED);
+    return m;
+}
+
+static inline uint32_t programFencedStages(Program *p, int i)
+{
+    uint64_t w = __atomic_load_n(&p->fn_stages[i], __ATOMIC_RELAXED);
+
+    if (__builtin_expect((w >> 32) != (uint64_t)p->link_serial + 1, 0))
+        return programFencedStagesOfLink(p, i);
+    return (uint32_t)w;
+}
+
+// the selected macros stage takes, of the selections sel (a draw's or a
+// dispatch's, by selector)
+static inline uint32_t selectedIn(const uint32_t *sel, int stage)
+{
+    uint32_t m = 0;
+
+    if (stage == _MESH_SHADER || stage == _TASK_SHADER)
+        return MGL_FN_SELECTED;
+    for (int i = 0; i < MGL_FN_SELECTORS; i++)
+        if ((sel[i] >> stage) & 1)
+            m |= kFnSelectors[i].macro;
+    return m;
+}
+
+// Inline, so a program that fences nothing (an ordinary one) at a state
+// change costs a load and a test here, and no call; the scan, for a program
+// that fences something, is a call (pageCheckScan is kept out of line)
+__attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ctx, Program *p, int i)
+{
+    uint32_t fenced = p ? programFencedStages(p, i) : 0;
+
+    return fenced ? kFnSelectors[i].scan(ctx, p, fenced) : 0;
+}
+
+// The selections for a draw, worked out again for each selector whose dirty
+// bits are in dirty (the bits on entry to the draw) or which a dispatch left
+// stale. Called on entry to the draw block, before any branch can clear those
+// bits, and by the geometry and tessellation builders; never per draw for a
+// program with nothing fenced (one test of dirty bits, and only then).
+- (void) selectForDraw: (GLuint) dirty
+{
+    for (int i = 0; i < MGL_FN_SELECTORS; i++)
+    {
+        const MGLFnSelector *sel = &kFnSelectors[i];
+        uint32_t was = _fnDraw[i];
+
+        if (!(dirty & sel->dirty) && !(_fnDrawStale & (1u << i)))
+            continue;
+
+        _fnDraw[i] = selectStages(ctx, ctx->state.program, i);
+        _fnDrawStale &= ~(1u << i);
+        if (_fnDraw[i] != was)
+            ctx->state.dirty_bits |= sel->on_change;
+        // the draw clears those bits, which the next dispatch then misses
+        if (dirty & sel->dirty)
+            _fnComputeStale |= 1u << i;
+    }
+}
+
+// The same for a dispatch, on entry to processCompute
+- (void) selectForCompute: (GLuint) dirty
+{
+    for (int i = 0; i < MGL_FN_SELECTORS; i++)
+    {
+        const MGLFnSelector *sel = &kFnSelectors[i];
+        uint32_t was = _fnCompute[i];
+
+        if (!(dirty & sel->dirty) && !(_fnComputeStale & (1u << i)))
+            continue;
+
+        _fnCompute[i] = selectStages(ctx, ctx->state.program, i);
+        _fnComputeStale &= ~(1u << i);
+        if (_fnCompute[i] != was)
+            ctx->state.dirty_bits |= sel->on_change;
+        // this dispatch clears those bits, which the next draw then misses
+        if (dirty & sel->dirty)
+            _fnDrawStale |= 1u << i;
+    }
+}
+
+// The selected macros stage takes, as selected for a draw or for a dispatch:
+// what functions are chosen by, and what per-draw work keyed off a selection
+// reads (with on_change, which re-does it when the selection flips)
+- (uint32_t) selectedFor: (int) stage compute: (bool) compute
+{
+    return selectedIn(compute ? _fnCompute : _fnDraw, stage);
+}
+
+// The macro sets a plain program's pipeline takes, four bits a stage: the
+// pipeline inputs' key for them
+- (uint32_t) drawMacroWord
+{
+    uint32_t w = 0, any = 0;
+
+    for (int i = 0; i < MGL_FN_SELECTORS; i++)
+        any |= _fnDraw[i];
+    // nothing selected, the usual case: what the loop below gives then
+    if (any == 0)
+        return (ctx->state.var.clip_depth == GL_ZERO_TO_ONE ?
+                    (MGL_FN_CLIP_ZERO_TO_ONE << (4 * _VERTEX_SHADER)) | (MGL_FN_CLIP_ZERO_TO_ONE << (4 * _TESS_EVALUATION_SHADER)) : 0) |
+               (MGL_FN_SELECTED << (4 * _TASK_SHADER)) | (MGL_FN_SELECTED << (4 * _MESH_SHADER));
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+        w |= fnMacros(ctx, s == _VERTEX_SHADER || s == _TESS_EVALUATION_SHADER, selectedIn(_fnDraw, s)) << (4 * s);
+    return w;
+}
+
+// The draw selections as one key, for the geometry and tessellation pipeline
+// keys, which do not hold the functions: _MAX_SHADER_TYPES bits a selector
+- (uint64_t) drawSelectionKey: (uint32_t) stages
+{
+    uint64_t k = 0;
+
+    for (int i = 0; i < MGL_FN_SELECTORS; i++)
+        k |= (uint64_t)(_fnDraw[i] & stages) << (i * _MAX_SHADER_TYPES);
+    return k;
+}
+
+// the draw selections are those the last pipeline was built or reused with
+#define MGL_FN_DRAW_IS_PIPELINES (memcmp(_fnDraw, _fnPipeline, sizeof _fnDraw) == 0)
+
+// MGL_DEBUG_FRAMES: what a draw is made with
+- (void) traceDraw
+{
+    char tex[1024] = "";
+    size_t n = 0;
+    Program *p = ctx->state.program;
+    VertexArray *vao = ctx->state.vao;
+#ifdef MGL_COMPAT_CONTEXTS
+    const GLfloat *col = STATE(attrib_constant[MGL_ATTR_COLOR]).v.f;
+#else
+    static const GLfloat col[4] = { 0 };
+#endif
+
+    // every stage that samples, its slots after its letter: vertex, control,
+    // evaluation, geometry, fragment
+    for (int stage = 0; p && stage <= _FRAGMENT_SHADER; stage++)
+    {
+        static const char letter[] = "vcegf";
+        SpirvResourceList *samplers = &p->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE];
+
+        if (samplers->count && n + 8 < sizeof tex)
+            n += snprintf(tex + n, sizeof tex - n, " %c:", letter[stage]);
+
+        for (GLuint i = 0; i < samplers->count && n + 128 < sizeof tex; i++)
+        {
+            SpirvResource *res = &samplers->list[i];
+            GLint unit = mglResourceUnit(res, 0);
+
+            if (unit < 0 || unit >= TEXTURE_UNITS)
+                unit = 0;
+
+            GLenum target = targetForSampler(res->gl_type);
+            Texture *t = target ? STATE(texture_units[unit].textures[textureIndexFromTarget(ctx, target)])
+                                : STATE(active_textures[unit]);
+
+            Sampler *so = STATE(texture_samplers[unit]);
+            bool usable = t && mglTextureSamplingComplete(t, so ? &so->params : NULL);
+
+            const TextureParameter *tp = so ? &so->params : t ? &t->params : NULL;
+
+            // name/format/size, the sampler object on the unit, the wrap modes
+            // and LOD bias it samples with (a compatibility unit's included),
+            // the border colour when an axis clamps to it, "+w" when the slot
+            // needs the texture wrapper, and "!" for a texture that samples as
+            // black
+            n += snprintf(tex + n, sizeof tex - n, " %s@%d=%u/%x/%ux%u/s%u/w%x,%x,%x/b%g", res->name ? res->name : "?",
+                          unit, t ? t->name : 0, t ? t->internalformat : 0, t ? t->width : 0, t ? t->height : 0,
+                          so ? so->name : 0, tp ? tp->wrap_s : 0, tp ? tp->wrap_t : 0, tp ? tp->wrap_r : 0,
+                          tp ? lodBiasFor(ctx, tp, (GLuint)unit) : 0.0f);
+            if (tp && n + 48 < sizeof tex &&
+                (tp->wrap_s == GL_CLAMP_TO_BORDER || tp->wrap_t == GL_CLAMP_TO_BORDER || tp->wrap_r == GL_CLAMP_TO_BORDER))
+                n += snprintf(tex + n, sizeof tex - n, "/c%g,%g,%g,%g", tp->border_color[0], tp->border_color[1],
+                              tp->border_color[2], tp->border_color[3]);
+            if (n + 4 < sizeof tex && texWrapNeeded(ctx, t, so, res->gl_type, (GLuint)unit))
+                n += snprintf(tex + n, sizeof tex - n, "+w");
+            if (n + 2 < sizeof tex && !usable)
+                n += snprintf(tex + n, sizeof tex - n, "!");
+        }
+    }
+
+    mglFrameTrace("draw fbo=%u vp=%.0f,%.0f %.0fx%.0f prog=%u(bound %u) blend=%d %x/%x scissor=%d depth=%d "
+                  "vao=%u arrays=%x colour=%.2f %.2f %.2f %.2f alpha-test=%d ff-tex=%x mask=%d%d%d%d seamless=%d |%s",
+                  ctx->state.framebuffer ? ctx->state.framebuffer->name : 0,
+                  STATE(viewport[0]).x, STATE(viewport[0]).y, STATE(viewport[0]).w, STATE(viewport[0]).h,
+                  p ? p->name : 0, STATE(var.current_program),
+                  ctx->state.caps.blend, STATE(var.blend_src_rgb[0]), STATE(var.blend_dst_rgb[0]),
+                  ctx->state.caps.scissor_test, ctx->state.caps.depth_test,
+                  vao ? vao->name : 0, vao ? vao->enabled_attribs : 0, col[0], col[1], col[2], col[3],
+                  ctx->state.caps.alpha_test,
+#ifdef MGL_COMPAT_CONTEXTS
+                  mglCompatTexturesOn(ctx),
+#else
+                  0u,
+#endif
+                  STATE(var.color_writemask[0][0]), STATE(var.color_writemask[0][1]),
+                  STATE(var.color_writemask[0][2]), STATE(var.color_writemask[0][3]),
+                  ctx->state.caps.texture_cube_map_seamless, tex);
+}
+
+// The attachments of the pass just opened, which every pipeline drawn in it
+// has to name
+- (void) recordPassSignature
+{
+    MGLPipelineMemo *m = _pipeMemo;
+    MTLRenderPassDescriptor *d = _renderPassDescriptor;
+    NSUInteger samples = 0;
+
+    if (m == NULL)
+        return;
+
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+    {
+        id<MTLTexture> t = d.colorAttachments[i].texture;
+
+        m->color_formats[i] = t ? (uint32_t)t.pixelFormat : (uint32_t)MTLPixelFormatInvalid;
+        if (t && samples == 0)
+            samples = t.sampleCount;
+    }
+
+    id<MTLTexture> dt = d.depthAttachment.texture, st = d.stencilAttachment.texture;
+
+    m->depth_format = dt ? (uint32_t)dt.pixelFormat : (uint32_t)MTLPixelFormatInvalid;
+    m->stencil_format = st ? (uint32_t)st.pixelFormat : (uint32_t)MTLPixelFormatInvalid;
+    if (samples == 0)
+        samples = dt ? dt.sampleCount : st ? st.sampleCount : d.defaultRasterSampleCount;
+    m->samples = (uint32_t)samples;
+}
+
+// What generatePipelineDescriptor and bindBlendStateToPipelineStateDescriptor
+// read to make a plain program's pipeline, with the open pass's attachments
+// standing in for the formats the descriptor works out
+- (void) fillPipelineInputs: (MGLPipelineInputs *) in program: (Program *) p
+{
+    MGLPipelineMemo *m = _pipeMemo;
+    uint32_t f = 0;
+
+    memset(in, 0, sizeof *in);
+
+    in->program = p;
+    in->link_serial = p->link_serial;
+    in->fn[0] = p->spirv[_VERTEX_SHADER].mtl_function;
+    in->fn[1] = p->spirv[_FRAGMENT_SHADER].mtl_function;
+    in->fn[2] = p->vs_raster.mtl_function;
+    in->fn[3] = p->vs_noraster.mtl_function;
+    in->fn[4] = p->fs_sample_rate.mtl_function;
+    in->fn[5] = p->fs_both.mtl_function;
+    in->fn_macros = [self drawMacroWord];
+
+    if (ctx->state.caps.rasterizer_discard)         f |= MGL_PIN_RASTER_DISCARD;
+    if (ctx->state.caps.sample_shading)             f |= MGL_PIN_SAMPLE_SHADING;
+    if (ctx->state.caps.sample_alpha_to_coverage)   f |= MGL_PIN_ALPHA_TO_COVER;
+    if (ctx->state.caps.sample_alpha_to_one)        f |= MGL_PIN_ALPHA_TO_ONE;
+    if (ctx->state.caps.framebuffer_srgb)           f |= MGL_PIN_FRAMEBUFFER_SRGB;
+    if (ctx->state.caps.blend)                      f |= MGL_PIN_BLEND;
+    if (ctx->state.caps.use_blend_i)                f |= MGL_PIN_USE_BLEND_I;
+    if (ctx->state.caps.depth_test)                 f |= MGL_PIN_DEPTH_TEST;
+    if (ctx->state.caps.stencil_test)               f |= MGL_PIN_STENCIL_TEST;
+    if (ctx->state.framebuffer == NULL)             f |= MGL_PIN_DEFAULT_FB;
+    in->flags = f;
+
+    in->min_sample_shading = ctx->state.var.min_sample_shading;
+    in->clip_depth = ctx->state.var.clip_depth;
+    in->topology = (uint32_t)_drawTopology;
+    in->fb_samples = mglDrawFramebufferSamples(ctx);
+
+    memcpy(in->color_formats, m->color_formats, sizeof in->color_formats);
+    in->depth_format = m->depth_format;
+    in->stencil_format = m->stencil_format;
+    in->pass_samples = m->samples;
+
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+    {
+        if (ctx->state.caps.blend_i[i])
+            in->blend_i |= 1u << i;
+        if (m->color_formats[i] != MTLPixelFormatInvalid && hidesAlpha(ctx, i))
+            in->hides_alpha |= 1u << i;
+    }
+    in->blend_serial = _blendSerial;
+}
+
+// The last lookup's pipeline, when nothing it was made from has changed since.
+// Leaves the blend cache current either way.
+- (bool) reuseLastPipeline: (Program *) p layout: (const MGLVertexLayout *) layout
+{
+    MGLPipelineMemo *m = _pipeMemo;
+    MGLPipelineInputs in;
+
+    // write masks apply even with blending off
+    if (ctx->state.dirty_bits & DIRTY_ALPHA_STATE)
+    {
+        [self updateBlendStateCache];
+        ctx->state.dirty_bits &= ~DIRTY_ALPHA_STATE;
+    }
+
+    if (m == NULL || !m->last_valid || _pipelineState == nil || _currentRenderEncoder == nil ||
+        _builtPipeline != _pipelineState ||
+        p == NULL || ctx->state.program_pipeline != NULL ||
+        mglProgramIsMesh(p) || p->tess.active || mglProgramHasGeometry(p) ||
+        (p->dirty_bits & DIRTY_PROGRAM) ||
+        (ctx->state.framebuffer && (ctx->state.framebuffer->dirty_bits & DIRTY_FBO_BINDING)))
+        return false;
+
+    // another program, the commonest change, is turned away before the rest is filled
+    if (p != m->last.program || p->link_serial != m->last.link_serial)
+        return false;
+
+    [self fillPipelineInputs: &in program: p];
+
+    if (memcmp(&in, &m->last, sizeof in) || memcmp(layout, &_builtLayout, sizeof *layout))
+        return false;
+
+    ctx->stats.pipeline_reuses++;
+    ctx->state.dirty_bits &= ~(DIRTY_PROGRAM | DIRTY_VAO | DIRTY_FBO | DIRTY_ALPHA_STATE);
+
+    _builtPipeline = _pipelineState;
+    _builtProgram = p;
+    _builtVS = (__bridge id)p->spirv[_VERTEX_SHADER].mtl_function;
+    _builtFS = (__bridge id)p->spirv[_FRAGMENT_SHADER].mtl_function;
+    return true;
+}
+
+// After a lookup: what it was made from, for reuseLastPipeline; nothing when
+// it did not come from the cache, or there is no pass to stand for the formats
+- (void) recordPipelineInputs: (Program *) p plain: (bool) plain
+                   descriptor: (MTLRenderPipelineDescriptor *) d built: (bool) built
+{
+    MGLPipelineMemo *m = _pipeMemo;
+
+    if (m == NULL)
+        return;
+
+    m->last_valid = false;
+
+    if (p == NULL || !plain || _currentRenderEncoder == nil || _builtPipeline == nil ||
+        _builtPipeline != _pipelineState || ctx->state.program_pipeline != NULL)
+        return;
+
+#ifndef NDEBUG
+    // a pipeline has the formats of the pass it draws in; Metal refuses
+    // others. Checked as each pipeline is made: a lookup costs too much.
+    if (built)
+    {
+        for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+            assert((uint32_t)d.colorAttachments[i].pixelFormat == m->color_formats[i]);
+        assert((uint32_t)d.depthAttachmentPixelFormat == m->depth_format);
+        assert((uint32_t)d.stencilAttachmentPixelFormat == m->stencil_format);
+        assert(d.rasterSampleCount == MAX(m->samples, 1u));
+    }
+#endif
+
+    [self fillPipelineInputs: &m->last program: p];
+    for (int i = 0; i < 5; i++)
+        if ((__bridge void *)_lastFns[i] != m->last.fn[i])
+            _lastFns[i] = (__bridge id)m->last.fn[i];
+    m->last_valid = true;
+}
+
+// A draw or dispatch whose state processing failed: the generic failure line,
+// unless it was left out for a variant that could not be made, which is told
+// once where it failed (functionFor:macros:); then only at the debug level.
+// A run left out re-raises DIRTY_STATE, so the next one goes back through the
+// selections and the pipeline lookup and is left out too: by the time a
+// variant fails, processGLState has cleared the bits that brought it there,
+// and a next draw that raises none (no GL call between, or only the viewport)
+// ran with the plain pipeline still bound. Only on the failure path. True
+// when the line was printed.
+- (bool) stateFailedIn: (const char *) func line: (int) line
+{
+    if (_leftOut)
+    {
+        _leftOut = false;
+        ctx->state.dirty_bits |= DIRTY_STATE;
+        MGL_NSINFO(@"MGL: %s left out: a shader variant it needs could not be compiled", func);
+        return false;
+    }
+    printf("failure %s:%d\n", func, line);
+    return true;
+}
+
+#define RETURN_ON_STATE_FAILURE(_expr_) \
+    if ((_expr_) == false) { [self stateFailedIn: __FUNCTION__ line: __LINE__]; return; }
+
 - (bool) processGLState: (bool) draw_command
 {
+    // mesh, tessellation and geometry draws write vertex and fragment slots
+    // outside the shadowed senders
+    _shadowOn = bufferShadowable(ctx->state.program);
+    if (draw_command && !_shadowOn)
+        [self forgetBufferShadow];
+
     if (draw_command)
     {
+        // a buffer an RGB32 buffer texture copies from has new contents, in
+        // this context or another of the group: bind textures again, which
+        // makes the copies again. A context that never made a copy has none
+        // to make again, and pays only the flag test.
+        if (__builtin_expect(ctx->rgb32_copy_live, 0))
+        {
+            MGLShareGroup *g = ctx->state.share;
+
+            if (__builtin_expect(g && __atomic_load_n(&g->copied_epoch, __ATOMIC_ACQUIRE) != _copiedEpochSeen, 0))
+            {
+                _copiedEpochSeen = __atomic_load_n(&g->copied_epoch, __ATOMIC_ACQUIRE);
+                ctx->state.dirty_bits |= DIRTY_TEX;
+            }
+        }
+
+        if (mglFrameTraceOn())
+            [self traceDraw];
+
         ctx->gpu_epoch++;
+        ctx->work_since_commit++;
+        // stamped after the shadows' copy in, which would otherwise order
+        // after this draw's own stamp: one GPU event pair per such draw, no
+        // data or CPU wait at stake, so nothing a test can see
         [self prepareImageShadows];
+        if (__builtin_expect(ctx->state.program && programImageAtomics(ctx->state.program), 0))
+            [self atomicsWereDone];
+        [self prepareShortStorage: false];
     }
 
     // REMOVED: Thread synchronization was causing deadlocks
@@ -12844,9 +17350,8 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
             // end encoding on current render encoder
             [self endRenderEncoding];
 
-            // Use GPU throttling to prevent crashes when creating new render encoder
             if (![self validateMetalObjects]) {
-                MGL_NSERR(@"MGL WARNING: GPU throttling active - deferring render encoder creation");
+                MGL_NSERR(@"MGL WARNING: no Metal device or queue - deferring render encoder creation");
                 ctx->state.dirty_bits &= ~DIRTY_STATE;
                 return true;
             }
@@ -12896,6 +17401,14 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
     if (draw_command && usesBindless(ctx->state.program, _VERTEX_SHADER, _MAX_SHADER_TYPES - 1))
         [self refreshBindless];
 
+    // The current program linked again, or had a block binding changed, by
+    // another context of the share group (this one's calls set the dirty bits
+    // themselves). One compare: a new link leaves the maps, slots and pipeline
+    // the old link's; new bindings need the buffers mapped to them again.
+    if (ctx->state.program && ctx->state.program->maps_serial != _mapsSerial)
+        ctx->state.dirty_bits |= ctx->state.program->link_serial != _mapsLink ? DIRTY_PROGRAM
+                                                                                : DIRTY_BUFFER_BASE_STATE;
+
     // A program or vertex array bound away and back again before this draw is
     // no change; glBegin and glEnd do that on every draw.
     if (draw_command && _currentRenderEncoder && _currentRenderEncoder == _seenEncoder)
@@ -12903,7 +17416,7 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         Program *p = ctx->state.program;
         VertexArray *vao = ctx->state.vao;
 
-        if ((ctx->state.dirty_bits & DIRTY_PROGRAM) && p && p == _seenProgram &&
+        if ((ctx->state.dirty_bits & DIRTY_PROGRAM) && p && p == _seenProgram && p->link_serial == _mapsLink &&
             ctx->state.program_pipeline == NULL && !(p->dirty_bits & DIRTY_PROGRAM) &&
             (__bridge id)p->spirv[_VERTEX_SHADER].mtl_function == _seenVS &&
             (__bridge id)p->spirv[_FRAGMENT_SHADER].mtl_function == _seenFS)
@@ -12928,10 +17441,22 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         ctx->state.dirty_bits |= DIRTY_VAO | DIRTY_TEX | DIRTY_RENDER_STATE;
     }
 
+    // A new program may pick its viewport per primitive where the last one did
+    // not, or the other way round: the encoder then needs the other count of
+    // viewports and scissors, which only a render-state update sends
+    if ((ctx->state.dirty_bits & DIRTY_PROGRAM) && _currentRenderEncoder && _rs &&
+        _rs->vp_count != (uint32_t)(usesViewportIndex(ctx, ctx->state.program) ? MAX_VIEWPORTS : 1))
+        ctx->state.dirty_bits |= DIRTY_RENDER_STATE;
+
     if (ctx->state.dirty_bits)
     {
         // branches below clear bits, so remember what was dirty
         GLuint dirty_on_entry = ctx->state.dirty_bits;
+
+        // Which stages take each selected macro follows the state its
+        // selector reads, worked out before any branch below can return with
+        // the bits that say so cleared
+        [self selectForDraw: dirty_on_entry];
 
         // a framebuffer change is its own thing -- glBindFramebuffer does not
         // set DIRTY_STATE, so this can't be nested inside it
@@ -12952,6 +17477,10 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
                 if (ctx->state.framebuffer->dirty_bits & DIRTY_FBO_BINDING)
                 {
                     attachments_changed = true;
+                    // an invalidation named the images attached before, by
+                    // attachment and draw buffer
+                    if (_invalidFbo == ctx->state.framebuffer)
+                        _invalidPending = false;
                     RETURN_FALSE_ON_FAILURE([self bindFramebufferAttachmentTextures]);
 
                     // Additional validation after binding
@@ -12968,8 +17497,10 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
             // not a change, and swapping the encoder for nothing loses work.
             // New attachments on the same framebuffer are a change too: the
             // encoder is still drawing into the old textures.
+            // On the window, glDrawBuffer picking another of its buffers is one too.
             if (_currentRenderEncoder != nil &&
-                (_encoderFramebuffer != ctx->state.framebuffer || attachments_changed))
+                (_encoderFramebuffer != ctx->state.framebuffer || attachments_changed ||
+                 (ctx->state.framebuffer == NULL && STATE(default_draw_buffer) != _passDefaultDrawBuffer)))
             {
                 // The new one is made further down, once the program this draw
                 // uses has been dealt with; made here, it would bind the last
@@ -12997,16 +17528,49 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
             // programs are now compiled before execution, we shouldn't get here
             //assert(ctx->state.program->mtl_data); //
 
-            // figure out vertex shader uniforms / buffer mappings
-            RETURN_FALSE_ON_FAILURE([self mapBuffersToMTL]);
+            Program *mp = ctx->state.program;
+
+            // only the arrays moved: the uniform slots of every stage stand
+            if (!(ctx->state.dirty_bits & (DIRTY_PROGRAM | DIRTY_BUFFER_BASE_STATE)) &&
+                mp && mp == _vertexMapProgram && mp->link_serial == _vertexMapLink &&
+                !(mp->dirty_bits & DIRTY_PROGRAM) && bufferShadowable(mp))
+            {
+                if (![self mapVertexAttributes: &ctx->state.vertex_buffer_map_list from: _vertexMapUniforms])
+                {
+                    _vertexMapProgram = NULL;
+                    return false;
+                }
+            }
+            else
+                RETURN_FALSE_ON_FAILURE([self mapBuffersToMTL]);
 
             ctx->state.dirty_bits &= ~DIRTY_BUFFER_BASE_STATE;
         }
+
+        // an RGB32 buffer texture read through a copy of a live coherent map
+        // is copied again for every draw (§6.2)
+        if (__builtin_expect(_coherentCopyBound, 0))
+            ctx->state.dirty_bits |= DIRTY_TEX;
 
         // dirty tex covers all texture modifications
         if (ctx->state.dirty_bits & (DIRTY_PROGRAM | DIRTY_TEX | DIRTY_TEX_BINDING | DIRTY_SAMPLER |
                                      DIRTY_IMAGE_UNIT_STATE))
         {
+            Program *tp = ctx->state.program;
+
+            // set again below while such a copy is still bound
+            _coherentCopyBound = false;
+
+            // another program, or the same one linked again, starts the
+            // texture slots from nothing
+            if ((ctx->state.dirty_bits & DIRTY_PROGRAM) || tp != _texShadowProgram ||
+                (tp && tp->link_serial != _texShadowLink))
+            {
+                texShadowForget(_texShadow);
+                _texShadowProgram = tp;
+                _texShadowLink = tp ? tp->link_serial : 0;
+            }
+
             RETURN_FALSE_ON_FAILURE([self bindActiveTexturesToMTL]);
             RETURN_FALSE_ON_FAILURE([self bindTexturesToCurrentRenderEncoder]);
 
@@ -13014,8 +17578,11 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
             ctx->state.dirty_bits &= ~(DIRTY_TEX | DIRTY_TEX_BINDING | DIRTY_SAMPLER | DIRTY_IMAGE_UNIT_STATE);
         }
 
-        // a dirty vao needs to update the render encoder and buffer list
-        if (ctx->state.dirty_bits & DIRTY_VAO)
+        // a dirty vao needs to update the render encoder and buffer list.
+        // So does another program in the same pass: its uniforms are in
+        // buffers of its own, and the slots still held the last program's
+        // unless something had written to the new one's since they were bound.
+        if (ctx->state.dirty_bits & (DIRTY_VAO | DIRTY_PROGRAM))
         {
             // A new VAO only changes which vertex buffers are bound, and Metal
             // lets us rebind those on the encoder we already have. Tearing the
@@ -13025,10 +17592,10 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
             RETURN_FALSE_ON_FAILURE([self updateDirtyBaseBufferList: &ctx->state.vertex_buffer_map_list]);
             RETURN_FALSE_ON_FAILURE([self updateDirtyBaseBufferList: &ctx->state.fragment_buffer_map_list]);
 
+            // newRenderEncoder sends the render state itself
             if (_currentRenderEncoder == nil)
             {
                 RETURN_FALSE_ON_FAILURE([self newRenderEncoder]);
-                [self updateCurrentRenderEncoder];
             }
             else
             {
@@ -13038,12 +17605,22 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
             }
 
         }
-        else if (ctx->state.dirty_bits & DIRTY_BUFFER)
+        // A remap alone (a block-binding change, here or in another context,
+        // or a transform feedback binding) sets no DIRTY_BUFFER, and buffers
+        // whose bits were already consumed would leave the slots on the old
+        // buffers: the binders run for it too
+        else if ((ctx->state.dirty_bits & DIRTY_BUFFER) || (dirty_on_entry & DIRTY_BUFFER_BASE_STATE))
         {
             // the update below clears the buffers' own bits, which the check
             // after this would otherwise rebind on
-            bool vertex_data = [self checkForDirtyBufferData: &ctx->state.vertex_buffer_map_list];
-            bool fragment_data = [self checkForDirtyBufferData: &ctx->state.fragment_buffer_map_list];
+            bool vertex_data = MGL_STAGE_NEEDS_REBIND(0, &ctx->state.vertex_buffer_map_list);
+            bool fragment_data = MGL_STAGE_NEEDS_REBIND(1, &ctx->state.fragment_buffer_map_list);
+            // a buffer the fragment stage shares with a mesh or task stage loses
+            // its bits in the fragment update, so ask those stages first too
+            bool mesh_data = mglProgramIsMesh(ctx->state.program) &&
+                             [self checkForDirtyBufferData: &ctx->state.mesh_buffer_map_list];
+            bool task_data = mglProgramIsMesh(ctx->state.program) &&
+                             [self checkForDirtyBufferData: &ctx->state.task_buffer_map_list];
 
             // updateDirtyBaseBufferList binds new mtl buffers or updates old ones
             RETURN_FALSE_ON_FAILURE([self updateDirtyBaseBufferList: &ctx->state.vertex_buffer_map_list]);
@@ -13063,6 +17640,7 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
                     RETURN_FALSE_ON_FAILURE([self bindVertexBuffersToCurrentRenderEncoder]);
                 if (fragment_data)
                     RETURN_FALSE_ON_FAILURE([self bindFragmentBuffersToCurrentRenderEncoder]);
+                RETURN_FALSE_ON_FAILURE([self updateMeshStageBuffers: false mesh: mesh_data task: task_data]);
             }
 
             ctx->state.dirty_bits &= ~DIRTY_BUFFER;
@@ -13073,15 +17651,20 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         // away -- a glDepthFunc before a draw simply never reached the encoder.
         if (ctx->state.dirty_bits & DIRTY_RENDER_STATE)
         {
+            bool made = false;
+
             if (_currentRenderEncoder == NULL)
             {
                 RETURN_FALSE_ON_FAILURE([self newRenderEncoder]);
+                made = true;
             }
 
             // a dirty render state may just be something like alpha changes which don't require a new renderbuffer
 
-            // updateCurrentRenderEncoder will update the renderstate outside of creating a new one
-            [self updateCurrentRenderEncoder];
+            // updateCurrentRenderEncoder will update the renderstate outside
+            // of creating a new one; a new one was sent it as it was made
+            if (!made)
+                [self updateCurrentRenderEncoder];
             [self bindSampleMask];
 
             ctx->state.dirty_bits &= ~DIRTY_RENDER_STATE;
@@ -13094,8 +17677,12 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         bool gs_program = mglProgramHasGeometry(ctx->state.program);
 
         Program *prog = ctx->state.program;
+
+        // the selections were brought up to date on entry; a change rebuilds
+        // the pipeline even when nothing else asks for it
         bool rebuild = !gs_program &&
-            (dirty_on_entry & (DIRTY_PROGRAM | DIRTY_VAO | DIRTY_FBO | DIRTY_ALPHA_STATE | DIRTY_STATE));
+            ((dirty_on_entry & (DIRTY_PROGRAM | DIRTY_VAO | DIRTY_FBO | DIRTY_ALPHA_STATE | DIRTY_STATE)) ||
+             !MGL_FN_DRAW_IS_PIPELINES);
         bool plain = rebuild && prog && !mglProgramIsMesh(prog) && !prog->tess.active;
         MGLVertexLayout layout;
 
@@ -13105,11 +17692,17 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         // only where the vertex buffers sit moved, which the pipeline doesn't see
         if (plain && !(dirty_on_entry & (DIRTY_PROGRAM | DIRTY_FBO | DIRTY_ALPHA_STATE | DIRTY_STATE | DIRTY_ALL_BIT)) &&
             _pipelineState && _pipelineState == _builtPipeline && prog == _builtProgram &&
+            MGL_FN_DRAW_IS_PIPELINES &&
             (__bridge id)prog->spirv[_VERTEX_SHADER].mtl_function == _builtVS &&
             (__bridge id)prog->spirv[_FRAGMENT_SHADER].mtl_function == _builtFS &&
             !memcmp(&layout, &_builtLayout, sizeof layout))
         {
             ctx->state.dirty_bits &= ~(DIRTY_VAO | DIRTY_FBO);
+        }
+        else if (plain && [self reuseLastPipeline: prog layout: &layout])
+        {
+            // nothing the pipeline is made from changed since the last lookup
+            memcpy(_fnPipeline, _fnDraw, sizeof _fnPipeline);
         }
         else if (rebuild)
         {
@@ -13117,9 +17710,20 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
             MTLRenderPipelineDescriptor *pipelineStateDescriptor;
 
             ctx->stats.pipeline_lookups++;
+            // until this lookup succeeds, _pipelineState may not be what the
+            // last recorded inputs made
+            if (_pipeMemo)
+                _pipeMemo->last_valid = false;
 
             pipelineStateDescriptor = [self generatePipelineDescriptor];
-            RETURN_FALSE_ON_NULL(pipelineStateDescriptor);
+            if (pipelineStateDescriptor == nil)
+            {
+                // a variant that could not be made: told once, where it failed
+                _leftOut = _fnFailed;
+                if (!_fnFailed)
+                    printf("failure %s:%d\n", __FUNCTION__, __LINE__);
+                return false;
+            }
 
             // create vertex descriptor
             MTLVertexDescriptor *vertexDescriptor;
@@ -13148,6 +17752,7 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
 
             // PROPER AGX VIRTUALIZATION COMPATIBILITY: Fix root cause while maintaining Metal functionality
             NSError *error;
+            GLuint built_before = ctx->stats.pipelines_built;
 
             @try {
                 MGL_NSINFO(@"MGL INFO: Creating Metal pipeline state with AGX virtualization compatibility...");
@@ -13156,9 +17761,11 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
                 // Force synchronous pipeline creation to avoid completion queue crashes
                 MGL_NSINFO(@"MGL INFO: Using synchronous pipeline creation to prevent virtualization crashes");
 
+                built_before = ctx->stats.pipelines_built;
                 _pipelineState = [self cachedPipelineFor: pipelineStateDescriptor layout: plain ? &layout : NULL
                                                    error: &error];
                 _builtPipeline = plain ? _pipelineState : nil;
+                memcpy(_fnPipeline, _fnDraw, sizeof _fnPipeline);
 
                 if (_builtPipeline)
                 {
@@ -13166,6 +17773,14 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
                     _builtVS = (__bridge id)prog->spirv[_VERTEX_SHADER].mtl_function;
                     _builtFS = (__bridge id)prog->spirv[_FRAGMENT_SHADER].mtl_function;
                     _builtLayout = layout;
+                }
+
+                // a mesh stage's variant that could not be made: told once,
+                // where it failed
+                if (!_pipelineState && _fnFailed)
+                {
+                    _leftOut = true;
+                    return false;
                 }
 
                 if (!_pipelineState) {
@@ -13246,6 +17861,9 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
                 MGL_NSINFO(@"MGL INFO: Pipeline state created successfully");
             }
 
+            [self recordPipelineInputs: prog plain: plain descriptor: pipelineStateDescriptor
+                                 built: ctx->stats.pipelines_built != built_before];
+
             ctx->state.dirty_bits &= ~(DIRTY_PROGRAM | DIRTY_VAO | DIRTY_FBO);
         }
 
@@ -13261,13 +17879,18 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         //assert(ctx->state.dirty_bits == 0);
     }
 
+    // an encoder opened with nothing to bind (a clear, no vertex array), or
+    // whose binding failed, is sent every slot before it draws
+    if (_currentRenderEncoder && !_encoderBound)
+        RETURN_FALSE_ON_FAILURE([self bindEncoderFromMaps]);
+
     // a uniform write changes data behind a binding that's already set. Ask
     // both stages before rebinding either: binding the vertex stage clears the
     // dirty bits, and a buffer both stages read would then look clean.
     if (_currentRenderEncoder != nil)
     {
-        bool vertex_dirty = [self checkForDirtyBufferData: &ctx->state.vertex_buffer_map_list];
-        bool fragment_dirty = [self checkForDirtyBufferData: &ctx->state.fragment_buffer_map_list];
+        bool vertex_dirty = MGL_STAGE_NEEDS_REBIND(0, &ctx->state.vertex_buffer_map_list);
+        bool fragment_dirty = MGL_STAGE_NEEDS_REBIND(1, &ctx->state.fragment_buffer_map_list);
         bool mesh_dirty = mglProgramIsMesh(ctx->state.program) &&
                           [self checkForDirtyBufferData: &ctx->state.mesh_buffer_map_list];
         bool task_dirty = mglProgramIsMesh(ctx->state.program) &&
@@ -13303,14 +17926,20 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
     }
 
     // Create a render command encoder.
-    if (_pipelineState && !mglProgramHasGeometry(ctx->state.program))
+    if (_pipelineState && !mglProgramHasGeometry(ctx->state.program) && _pipelineState != _encoderPipeline &&
+        _currentRenderEncoder)
+    {
         [_currentRenderEncoder setRenderPipelineState: _pipelineState];
+        _encoderPipeline = _pipelineState;
+        ctx->stats.encoder_state_sets++;
+    }
 
     if (draw_command)
     {
         Program *p = ctx->state.program;
 
         _seenEncoder = _currentRenderEncoder;
+        _passDraws++;
         _seenVAO = ctx->state.vao;
         _seenProgram = p;
         _seenVS = p ? (__bridge id)p->spirv[_VERTEX_SHADER].mtl_function : nil;
@@ -13328,14 +17957,10 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
 
     RETURN_FALSE_ON_FAILURE([self mapGLBuffersToMTLBufferMap: &ctx->state.compute_buffer_map_list stage:_COMPUTE_SHADER]);
 
-    // dirty buffer covers all buffer modifications
-    if (ctx->state.dirty_bits & DIRTY_BUFFER)
-    {
-        // updateDirtyBaseBufferList binds new mtl buffers or updates old ones
-        [self updateDirtyBaseBufferList: &ctx->state.compute_buffer_map_list];
-
-        ctx->state.dirty_bits &= ~DIRTY_BUFFER;
-    }
+    // the list is mapped again every dispatch, so it is brought up to date
+    // every dispatch too (only buffers with data written act); DIRTY_BUFFER
+    // is left for the render stages, whose lists this does not touch
+    [self updateDirtyBaseBufferList: &ctx->state.compute_buffer_map_list];
 
     {
         uint32_t sizes[31];
@@ -13374,7 +17999,19 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
             if (laid_len)
             {
                 [computeCommandEncoder setBytes: laid length: laid_len atIndex: index];
-                ptr->data.dirty_bits &= ~DIRTY_BUFFER_DATA;
+                consumeBufferBits(ptr, DIRTY_BUFFER_DATA);
+                continue;
+            }
+
+            id<MTLBuffer> arena = nil;
+            NSUInteger at = 0;
+            const void *padded = [self shortBlock: map buffer: ptr pad: laid arena: &arena at: &at];
+
+            if (padded)
+            {
+                if (arena) [computeCommandEncoder setBuffer: arena offset: at atIndex: index];
+                else       [computeCommandEncoder setBytes: padded length: map->need atIndex: index];
+                consumeBufferBits(ptr, DIRTY_BUFFER_DATA);
                 continue;
             }
         }
@@ -13389,7 +18026,7 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
                                      length:(NSUInteger)(inline_len > 0 ? inline_len : sizeof none)
                                     atIndex:index];
 
-            ptr->data.dirty_bits &= ~DIRTY_BUFFER_DATA;
+            consumeBufferBits(ptr, DIRTY_BUFFER_DATA);
 
             if (mglDebugCompute())
                 MGL_INFO("MGLCOMP: bind buffer %u at index %u by value, %ld bytes\n",
@@ -13417,6 +18054,7 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
                  ctx->state.compute_buffer_map_list.count);
 
     [self fillPlainTable: &ctx->state.compute_buffer_map_list
+                   stage: -1
                 setBytes: ^(const void *b, NSUInteger l, NSUInteger i) { [computeCommandEncoder setBytes: b length: l atIndex: i]; }
                      use: ^(id<MTLResource> r) { [computeCommandEncoder useResource: r usage: MTLResourceUsageRead]; }];
 
@@ -13426,6 +18064,8 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
 - (bool) bindTexturesToComputeEncoder:(id <MTLComputeCommandEncoder>) computeCommandEncoder
 {
     MTL_CHECK_RETURN_FALSE(computeCommandEncoder, GL_OUT_OF_MEMORY);
+
+    _texBindPass++;
 
     bool ok = [self bindTexturesForStage: _COMPUTE_SHADER
                               setTexture: ^(id<MTLTexture> t, NSUInteger i) { [computeCommandEncoder setTexture: t atIndex: i]; }
@@ -13445,6 +18085,163 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
 // every texture a compute pass reads has to be made resident before its encoder
 // exists.
 static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat atomic);
+
+// Image atomics are missed by later GPU work that Metal's hazard tracking
+// alone orders after them (Metal alone, M1 Pro; atomic-readback/mtl_atomic.m
+// in the performance pass's notes):
+//   - a blit out of the texture misses compute or fragment atomics on it in
+//     the same command buffer or the next (923 of 3000 copies, 16 of 3000
+//     across a commit), and misses texture-buffer atomics (7 of 3000);
+//   - after FRAGMENT-stage atomics, even a shader read misses them, in the
+//     same buffer or the next (283 of 300). After compute atomics shader
+//     reads see them.
+//   - after compute atomics, a render pass reading the texture misses them
+//     (2968 of 3000 across a commit; 36 of 3000 with a draw in between).
+// An MTLEvent signalled after the atomics and waited for before the work
+// orders it: 0 wrong in every shape. So atomicsWereDone notes each draw or
+// dispatch that does image atomics, stamping every texture an atomic image
+// unit names (its original: a view shares its storage); orderAfterAtomics
+// places the signal and the wait; settleAtomicsOf: does that before a blit
+// out of a stamped texture, and mtlMemoryBarrier after any atomics.
+// Device-buffer atomics (SSBOs, atomic counters) are not affected (0 of 3000).
+// The design: docs/ai/design/g4-image-atomics-ordering.md.
+- (void) atomicsWereDone
+{
+    Program *program = ctx->state.program;
+
+    // made before the first atomics, so the buffer holding them signals it
+    if (_atomicEvent == nil)
+        _atomicEvent = [_device newSharedEvent];
+    _atomicsUnsignalled = true;
+    _atomicsEpoch = ctx->gpu_epoch;
+
+    for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++)
+    {
+        SpirvResourceList *images = &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_STORAGE_IMAGE];
+
+        for (GLuint i = 0; i < images->count; i++)
+        {
+            if (!images->list[i].atomic)
+                continue;
+
+            for (GLint e = 0; e < (images->list[i].array_size > 1 ? images->list[i].array_size : 1); e++)
+            {
+                GLint unit = mglResourceUnit(&images->list[i], e);
+                Texture *tex = unit >= 0 && unit < TEXTURE_UNITS ? STATE(image_units[unit].tex) : NULL;
+
+                if (tex && tex->view_of)
+                    tex = tex->view_of;
+                if (tex)
+                {
+                    tex->atomic_epoch = ctx->gpu_epoch;
+                    tex->atomic_ctx = ctx;
+                }
+            }
+        }
+    }
+}
+
+// Signals the next value of _atomicEvent on the live buffer, after everything
+// recorded on it so far (it has no open encoder). Through signal:value:, so
+// whatever becomes of the buffer the value is reached: a buffer that fails,
+// is ignored, is dropped or whose commit throws has it raised from the CPU,
+// and a GPU wait for it (orderAfterAtomics) goes on instead of holding the
+// queue until the system kills the waiter after 5 s.
+- (void) signalAtomics
+{
+    [self signal: _atomicEvent value: ++_atomicValue];
+    _atomicsUnsignalled = false;
+}
+
+// A draw or dispatch is stamped (atomicsWereDone) before it is encoded, and
+// its own setup can come in between:
+//   - a commit, whose done epoch then passes the stamp before the atomics are
+//     even encoded: a texture first used as an image is made again, which
+//     commits (atomics.fragment_image_add_on_first_use_*: 113 to 120 of 120
+//     rounds lost without this, or with it and no gpu_epoch++);
+//   - an ordering point, which marks everything up to its epoch ordered. No
+//     shape tried puts one after the stamp: setup ends encoders and makes
+//     textures again before it (five shapes traced, none lost data without
+//     this). It stays because nothing holds setup to that order (a
+//     tessellation or geometry stage opens encoders after processGLState),
+//     and it costs nothing on the draw path.
+// So after either, while a program with image atomics is current, its
+// textures are stamped again at a later epoch. The cost falls on commits and
+// ordering points, not on draws. glMemoryBarrier is never inside a setup and
+// does not restamp: if it did, every barrier after it would order again.
+- (void) restampAtomics
+{
+    if (ctx->state.program && programImageAtomics(ctx->state.program))
+    {
+        ctx->gpu_epoch++;
+        [self atomicsWereDone];
+    }
+}
+
+// Everything recorded after this runs after every image atomic recorded before
+// it, in this command buffer and in those already sent: the live buffer
+// signals if it holds atomics not yet signalled, then waits for the last value
+// signalled. A wait at the end of a buffer orders the buffers after it too (a
+// blit in the next buffer: 0 of 3000 wrong). No wait on this thread.
+// inSetup: it may run inside a draw's or dispatch's setup, after its stamp
+// (restampAtomics). glMemoryBarrier never does, and restamping there would
+// make every later barrier order again while the program is current.
+- (void) orderAfterAtomics: (bool) inSetup
+{
+    id<MTLCommandBuffer> cb = [self idleCommandBuffer];
+
+    ctx->stats.atomic_orderings++;
+    if (_atomicEvent == nil || cb == nil)
+    {
+        // no event to order with: wait for the work instead
+        [self flushCommandBuffer: true];
+        mglNoteIdleEpoch(ctx, ctx->gpu_epoch);
+        return;
+    }
+
+    if (_atomicsUnsignalled)
+        [self signalAtomics];
+    if (![self liveBufferIgnoredByTest])
+        [cb encodeWaitForEvent: _atomicEvent value: _atomicValue];
+    _atomicsOrderedEpoch = ctx->gpu_epoch;
+
+    // a draw or dispatch being set up has its atomics after this wait
+    if (inSetup)
+        [self restampAtomics];
+}
+
+// Whether a blit out of tex has to be ordered after image atomics on it
+- (bool) atomicsPendingOn: (Texture *) tex
+{
+    if (tex && tex->view_of)
+        tex = tex->view_of;
+
+    if (tex == NULL || tex->atomic_ctx != (void *)ctx)
+        return false;
+
+    uint64_t idle = __atomic_load_n(&ctx->idle_epoch, __ATOMIC_ACQUIRE);
+
+    if (tex->atomic_epoch <= MAX(idle, _atomicsOrderedEpoch))
+    {
+        // done or ordered: the stamp is spent
+        tex->atomic_ctx = NULL;
+        return false;
+    }
+    return true;
+}
+
+// Before a blit copies out of tex (atomicsWereDone). Only a texture stamped by
+// this context and neither seen idle nor ordered yet pays: a signal and a wait
+// on the GPU, no wait on this thread. The stamp is cleared once ordered, so a
+// context made later at the same address cannot inherit it.
+- (void) settleAtomicsOf: (Texture *) tex
+{
+    if (![self atomicsPendingOn: tex])
+        return;
+
+    (tex->view_of ? tex->view_of : tex)->atomic_ctx = NULL;
+    [self orderAfterAtomics: true];
+}
 
 // A texture bound to an image unit as another format of its size has to be
 // remade before Metal will view it that way, which retires any open encoder,
@@ -13585,8 +18382,37 @@ static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat at
         return false;
     }
 
+    // a kernel that takes a selected macro runs that variant, whose pipeline
+    // is kept with it, per context (associated with the variant under this
+    // context's key, so it goes with it); the plain one's is the program's own
+    [self selectForCompute: ctx->state.dirty_bits];
+
+    uint32_t macros = [self selectedFor: _COMPUTE_SHADER compute: true];
+    bool checked = macros != 0;
     id <MTLComputePipelineState> computePipelineState =
         (__bridge id<MTLComputePipelineState>)program->spirv[_COMPUTE_SHADER].mtl_compute_pipeline;
+
+    if (checked)
+    {
+        _fnFailed = false;
+        id<MTLFunction> v = [self functionFor: &program->spirv[_COMPUTE_SHADER] macros: fnMacros(ctx, false, macros)];
+
+        // a variant that could not be made: the dispatch is left out rather
+        // than run in the wrong form (functionFor:macros:)
+        if (_fnFailed)
+        {
+            _leftOut = true;
+            return false;
+        }
+
+        if (v != func)
+        {
+            func = v;
+            computePipelineState = objc_getAssociatedObject(v, (const void *)_fnVariantKey);
+        }
+        else
+            checked = false;
+    }
 
     if (computePipelineState == nil)
     {
@@ -13614,7 +18440,11 @@ static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat at
         if (computePipelineState.maxTotalThreadsPerThreadgroup < threads)
             MGL_NSERR(@"MGL ERROR: program %u's work group of %lu is more than Metal can run (%lu)", program->name,
                       (unsigned long)threads, (unsigned long)computePipelineState.maxTotalThreadsPerThreadgroup);
-        program->spirv[_COMPUTE_SHADER].mtl_compute_pipeline = (void *)CFBridgingRetain(computePipelineState);
+        if (checked)
+            objc_setAssociatedObject(func, (const void *)_fnVariantKey, computePipelineState,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        else
+            program->spirv[_COMPUTE_SHADER].mtl_compute_pipeline = (void *)CFBridgingRetain(computePipelineState);
     }
 
     [computeCommandEncoder setComputePipelineState:computePipelineState];
@@ -13633,10 +18463,10 @@ static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat at
 
     // [computeCommandEncoder setThreadgroupMemoryLength:atIndex:
 
-    // only what this pass consumed -- the render path still needs the rest
-    ctx->state.dirty_bits &= ~(DIRTY_PROGRAM | DIRTY_SHADER | DIRTY_BUFFER |
-                               DIRTY_BUFFER_BASE_STATE | DIRTY_TEX |
-                               DIRTY_TEX_BINDING | DIRTY_IMAGE_UNIT_STATE);
+    // only what this pass consumed. The program, buffer and buffer binding
+    // bits stay for the render stages: a uniform buffer bound before a
+    // dispatch is still to be mapped for the next draw
+    ctx->state.dirty_bits &= ~(DIRTY_SHADER | DIRTY_TEX | DIRTY_TEX_BINDING | DIRTY_IMAGE_UNIT_STATE);
 
     return true;
 }
@@ -13650,7 +18480,11 @@ static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat at
     // shares a single encoder instead of tearing down and rebuilding between
     // each pair, which is what interleaving compute with graphics needs.
     ctx->gpu_epoch++;
+    ctx->work_since_commit++;
     [self prepareImageShadows];
+    if (ctx->state.program && programImageAtomics(ctx->state.program))
+        [self atomicsWereDone];
+    [self prepareShortStorage: true];
     id <MTLComputeCommandEncoder> computeCommandEncoder = [self liveComputeEncoder];
 
     if (!computeCommandEncoder)
@@ -13659,7 +18493,7 @@ static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat at
         return;
     }
 
-    RETURN_ON_FAILURE([self processCompute:computeCommandEncoder]);
+    RETURN_ON_STATE_FAILURE([self processCompute:computeCommandEncoder]);
 
     MTLSize numThreadgroups;
     MTLSize threadsPerThreadgroup;
@@ -13740,6 +18574,32 @@ void mtlDispatchCompute(GLMContext glm_ctx, GLuint num_groups_x, GLuint num_grou
 
 -(void)mtlMemoryBarrier:(GLMContext)glm_ctx barriers:(GLbitfield)barriers
 {
+    // An RGB32 buffer texture reads a four-channel copy the CPU makes from its
+    // buffer when it is bound. A shader write into that buffer has to have
+    // landed before the next bind copies it (§7.13.2), so with such a texture
+    // in use a texel-fetch barrier waits for the GPU, and every texture is
+    // bound, and so copied, again. Contexts without one pay nothing.
+    //
+    // The wait is owed on every such barrier, not only the first after a copy:
+    // a copy taken before an earlier barrier is just as stale after the
+    // shader writes that follow it.
+    //
+    // A client-mapped barrier makes CPU writes through a persistent map
+    // visible (§6.2): those are in memory already, so the copies only have to
+    // be made again.
+    if ((barriers & GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT) && ctx->rgb32_copy_live)
+        mglCopiedTexturesStale(ctx);
+
+    // Only a copied buffer bound where the GPU writes it can have changed
+    // under its copy; with none, the copies are current and nothing waits.
+    if ((barriers & GL_TEXTURE_FETCH_BARRIER_BIT) && ctx->rgb32_copy_live && ctx->state.share &&
+        __atomic_load_n(&ctx->state.share->copied_writable, __ATOMIC_ACQUIRE))
+    {
+        [self flushCommandBuffer: true];
+        mglCopiedTexturesStale(ctx);
+        return;
+    }
+
     // Draws in one render pass need not see each other's writes: a texture
     // rendered to, or an image or buffer a shader wrote, reaches memory when
     // the pass ends. So the pass ends here and the next draw starts another.
@@ -13751,6 +18611,18 @@ void mtlDispatchCompute(GLMContext glm_ctx, GLuint num_groups_x, GLuint num_grou
         _barrierArmed = f;
         [self endRenderEncoding];
     }
+
+    // Image atomics are missed even by shader reads after them unless an event
+    // orders the reads (orderAfterAtomics): a fragment shader's by any shader
+    // read, in the same command buffer or the next; a compute shader's by a
+    // render pass. The fences above order only the encoder open now. Any bit
+    // can stand for a read of what the atomics wrote (§7.13.2: image loads,
+    // texture fetches, the copies, framebuffer reads; buffer reads for an
+    // image buffer), so any barrier orders. A context that has done no image
+    // atomics since its last ordering, or whose atomics are done, pays the test.
+    if (barriers && __builtin_expect(_atomicsEpoch > MAX(__atomic_load_n(&ctx->idle_epoch, __ATOMIC_ACQUIRE),
+                                                             _atomicsOrderedEpoch), 0))
+        [self orderAfterAtomics: false];
 
     if (!_currentComputeEncoder)
         return;
@@ -13806,7 +18678,11 @@ void mtlMemoryBarrier(GLMContext glm_ctx, GLbitfield barriers)
     [self prepareComputeTextures];
 
     ctx->gpu_epoch++;
+    ctx->work_since_commit++;
     [self prepareImageShadows];
+    if (ctx->state.program && programImageAtomics(ctx->state.program))
+        [self atomicsWereDone];
+    [self prepareShortStorage: true];
     id <MTLComputeCommandEncoder> computeCommandEncoder = [self liveComputeEncoder];
 
     if (!computeCommandEncoder)
@@ -13815,7 +18691,7 @@ void mtlMemoryBarrier(GLMContext glm_ctx, GLbitfield barriers)
         return;
     }
 
-    RETURN_ON_FAILURE([self processCompute:computeCommandEncoder]);
+    RETURN_ON_STATE_FAILURE([self processCompute:computeCommandEncoder]);
     RETURN_ON_FAILURE([self processBuffer: buf]);
 
     id<MTLBuffer> args = (__bridge id<MTLBuffer>)(buf->data.mtl_data);
@@ -13855,11 +18731,6 @@ void mtlDispatchComputeIndirect(GLMContext glm_ctx, GLintptr indirect)
         RETURN_FALSE_ON_NULL(ptr->data.mtl_data);
     }
 
-    if (ptr->data.dirty_bits)
-    {
-        [self updateDirtyBuffer: ptr];
-    }
-
     return true;
 }
 
@@ -13874,10 +18745,11 @@ void mtlDispatchComputeIndirect(GLMContext glm_ctx, GLintptr indirect)
     // recorded geometry draws use scratch tied to this command buffer
     [self flushGeometryBatch];
 
-    if (![self processGLState: false]) {
-        MGL_NSERR(@"MGL WARNING: processGLState failed in flushCommandBuffer, continuing with cleanup");
-        // Don't return - continue with cleanup to prevent resource leaks
-    }
+    // a waiting glClear is the one thing to carry out; nothing else needs a
+    // pass. Opening one here (processGLState) after a swap made an empty Load
+    // pass on BACK, which paid its debt -- a full-frame copy every frame for
+    // a game that flushes or fences after its swap
+    [self applyPendingClears];
 
     // end encoding on current render encoder
     [self endComputeEncoding];
@@ -13898,6 +18770,23 @@ void mtlDispatchComputeIndirect(GLMContext glm_ctx, GLintptr indirect)
 
     // Check buffer status safely without race conditions
     MTLCommandBufferStatus currentStatus = _currentCommandBuffer.status;
+
+    // Nothing recorded on the live buffer since it was made: no encoder, clear,
+    // fence, event, completion handler or scratch (all of which come through
+    // liveCommandBuffer, which marks it used). It is not sent -- an empty
+    // commit after every swap is what a game that flushes there paid. glFinish
+    // still waits for the last buffer sent. A wait for an earlier frame's
+    // present encoded on it alone does not count: it holds back only work
+    // recorded after it, which then goes on this same buffer.
+    if (currentStatus == MTLCommandBufferStatusNotEnqueued && !_cbUsed && !_pendingSignalValue)
+    {
+        if (finish && _lastCommitted && _lastCommitted.status < MTLCommandBufferStatusCompleted)
+        {
+            ctx->stats.gpu_waits++;
+            [_lastCommitted waitUntilCompleted];
+        }
+        return;
+    }
 
     if (currentStatus >= MTLCommandBufferStatusCommitted) {
         // already submitted, so a flush has nothing left to do -- but glFinish
@@ -13926,9 +18815,8 @@ void mtlDispatchComputeIndirect(GLMContext glm_ctx, GLintptr indirect)
         return;
     }
 
-    // GPU ERROR THROTTLING: Check for excessive recent failures
     if (![self validateMetalObjects]) {
-        MGL_NSERR(@"MGL WARNING: GPU throttling active - skipping command buffer commit");
+        MGL_NSERR(@"MGL WARNING: no Metal device or queue - skipping command buffer commit");
         [self cleanupCommandBufferWaiting: finish];
         return;
     }
@@ -13967,48 +18855,14 @@ void mtlDispatchComputeIndirect(GLMContext glm_ctx, GLintptr indirect)
             return;
         }
 
-        // CRITICAL FIX: Safe error checking after commit with proper exception handling
-        @try {
-        NSError* commitError = nil;
-        @try {
-            commitError = _currentCommandBuffer.error;
-        } @catch (NSException *e) {
-            MGL_NSERR(@"MGL WARNING: Exception accessing command buffer error: %@", e);
-            [self recordGPUError];
-            [self cleanupCommandBufferWaiting: finish];
-            return;
-        }
+    // A buffer Metal ignores can carry its error already. The queue is
+    // replaced before the next command buffer, as when the completion handler
+    // reports it (workQueue); nothing waits here.
+    NSError *commitError = _currentCommandBuffer.error;
 
-        if (commitError) {
-            MGL_NSERR(@"MGL ERROR: Command buffer failed after commit: %@", commitError);
-
-            // CRITICAL FIX: Record error before any cleanup operations
-            [self recordGPUError];
-
-            // Intelligent error recovery based on error type
-            if (([commitError.domain containsString:@"IOGPUCommandQueueErrorDomain"] ||
-                 [commitError.domain containsString:@"MTLCommandBufferErrorDomain"]) && commitError.code == 4) {
-
-                MGL_NSERR(@"MGL CRITICAL: GPU ignoring submissions due to excessive errors (%@) - implementing AGX recovery", commitError.domain);
-
-                // CRITICAL: AGX driver requires complete command queue recreation
-                [NSThread sleepForTimeInterval:1.0];  // Longer pause for AGX driver
-
-                // Force complete Metal state reset to clear the error condition
-                [self resetMetalState];
-
-                // Create fresh command buffer after AGX recovery
-                [self newCommandBuffer];
-
-                MGL_NSINFO(@"MGL RECOVERY: AGX driver error state cleared, continuing operations");
-            } else {
-                // Record other GPU errors for throttling (already done above)
-            }
-        }
-        } @catch (NSException *exception) {
-            MGL_NSERR(@"MGL ERROR: Error checking command buffer status: %@", exception);
-            [self recordGPUError];
-        }
+    if (commitError && [commitError.domain isEqualToString: MTLCommandBufferErrorDomain] &&
+        commitError.code == MTLCommandBufferErrorAccessRevoked)
+        __atomic_store_n(&_ignoredQueue, (__bridge void *)_currentCommandBuffer.commandQueue, __ATOMIC_RELEASE);
 
     // glFinish means the GPU is done, not merely that the work was handed over.
     // This argument used to be ignored entirely, so a compute dispatch was still
@@ -14055,6 +18909,13 @@ void mtlSetView(GLMContext glm_ctx, void *view)
     }
 }
 
+void mtlSetSurfaceOpaque(GLMContext glm_ctx, bool opaque)
+{
+    @autoreleasepool {
+        [(__bridge id) glm_ctx->mtl_funcs.mtlObj mtlSetSurfaceOpaque: opaque];
+    }
+}
+
 // for CGL: see mtlSetView: sublayer:
 void mtlSetSublayerView(GLMContext glm_ctx, void *view)
 {
@@ -14093,7 +18954,7 @@ void mtlBindlessRelease(GLMContext glm_ctx, MglHandle *h)
 {
     @autoreleasepool {
         if (h->mtl_texture)
-            CFBridgingRelease(h->mtl_texture);
+            [(__bridge id) glm_ctx->mtl_funcs.mtlObj holdUntilDone: CFBridgingRelease(h->mtl_texture)];
 
         h->mtl_texture = NULL;
         h->mtl_base = NULL;
@@ -14123,6 +18984,10 @@ bool mtlBindProgram(GLMContext glm_ctx, Program *ptr)
 -(void) mtlDeleteMTLObj:(GLMContext) glm_ctx buffer: (void *)obj
 {
     MTL_CHECK_RETURN(obj, GL_OUT_OF_MEMORY);
+
+    // a texture or sampler slot may still name it, and its address may be
+    // reused by the next one made
+    texShadowForget(_texShadow);
 
     // command buffers keep what they use alive, so the work recorded so far
     // only has to be sent first when the pages go back to the shared heap
@@ -14156,6 +19021,44 @@ bool mtlBindProgram(GLMContext glm_ctx, Program *ptr)
     CFBridgingRelease(obj);
 }
 
+// The context is about to be freed, though a completion handler may keep the
+// renderer alive past it: the last work is handed over and waited for here,
+// with handlers that note the context's idle epoch, and the renderer forgets
+// the context, so its dealloc, on whatever thread lets go last, never
+// touches the freed one.
+- (void) contextGone
+{
+    [self cleanupCommandBufferWaiting: true];
+
+    // every buffer this renderer committed has completed by now or soon will;
+    // a GPU fault could leave one hanging, so this gives up after two seconds
+    for (int i = 0; i < 20000 && __atomic_load_n(&_handlersInFlight, __ATOMIC_ACQUIRE) > 0; i++)
+        usleep(100);
+
+    // a handler still to run after a hang reads this, not the freed context;
+    // a recovery reset running now (on another thread) finishes first, and
+    // one that runs later sees no context
+    @synchronized (self) {
+        __atomic_store_n(&ctx, NULL, __ATOMIC_RELEASE);
+    }
+}
+
+void mtlContextGone(void *obj)
+{
+    @autoreleasepool {
+        [(__bridge MGLRenderer *)obj contextGone];
+    }
+}
+
+// MGLget's MGL_STAT_GPU_UNION_NS: waits for the time of every buffer
+// committed so far (see gpuTime)
+uint64_t mtlGPUTime(void *obj, bool *waited)
+{
+    @autoreleasepool {
+        return [(__bridge MGLRenderer *)obj gpuTimeWaited: waited];
+    }
+}
+
 // one of the references the renderer handed the context, given back as the
 // context goes
 void mtlReleaseRetained(void *obj)
@@ -14182,10 +19085,9 @@ void mtlDeleteMTLObj (GLMContext glm_ctx, void *obj)
         return;
     }
 
-    if (![self processGLState: false]) {
-        MGL_NSERR(@"MGL WARNING: processGLState failed in mtlGetSync");
-        return;
-    }
+    // a glClear still waiting is part of what the fence covers, and becomes
+    // the start of the pass the following draws use; nothing happens when none is
+    [self applyPendingClearsKeepingPass: true];
 
     if (_currentEvent == NULL)
     {
@@ -14202,24 +19104,24 @@ void mtlDeleteMTLObj (GLMContext glm_ctx, void *obj)
         }
     }
 
+    // the command buffer the signal will ride on
+    if ([self liveCommandBuffer] == nil)
+        return;
+
     _currentSyncName = sync->name;
 
     sync->mtl_event = (void *)CFBridgingRetain(_currentEvent);
     sync->shared_event = (void *)CFBridgingRetain(_currentEvent);
     sync->value = (uint64_t)sync->name;
+    sync->submit_serial = _sealCount + 1;
 
-    // GL says the fence goes off once everything queued before it has run, so
-    // signal it from the buffer holding that work. Waiting on it here instead
-    // would stall the GPU on a value nobody ever sets.
-    @try {
-        // Metal refuses to take a signal while an encoder is open.
-        [self endComputeEncoding];
-        [self endRenderEncoding];
-
-        [[self liveCommandBuffer] encodeSignalEvent: _currentEvent value: sync->name];
-    } @catch (NSException *exception) {
-        MGL_NSERR(@"MGL ERROR: Exception encoding fence signal: %@", exception);
-    }
+    // GL: the fence goes off once everything issued before it has completed.
+    // The signal is encoded when this command buffer is committed
+    // (sealCurrentCommandBuffer), after all of that, so the open render pass
+    // is not ended for it. One signal of the highest value covers every fence
+    // on the command buffer: sync names only go up.
+    if (sync->value > _pendingSignalValue)
+        _pendingSignalValue = sync->value;
 
     if (_currentCommandBufferSyncList == NULL)
     {
@@ -14259,9 +19161,26 @@ void mtlDeleteMTLObj (GLMContext glm_ctx, void *obj)
         _currentCommandBufferSyncList->list = new_list;
     }
 
-    // Sending the work now lets the GPU get through it while the application
-    // goes on, so a wait on the fence later finds it done or nearly.
-    [self flushCommandBuffer: false];
+    // Another context may wait on it before this one flushes. GL leaves that
+    // to the application, but it has always worked here, so with more than one
+    // context in the share group the fence goes to the GPU now.
+    // With no render pass open (a readback into a PBO has just ended it with
+    // its blit) nothing is lost by sending it now either, and the readback
+    // starts on the GPU at once instead of at the end of the frame.
+    if ((ctx->state.share && ctx->state.share->context_count > 1) ||
+        _currentRenderEncoder == nil)
+        [self flushCommandBuffer: false];
+}
+
+// True while the command buffer carrying this context's fence is still being recorded
+- (bool) syncUnsent: (Sync *) sync
+{
+    return sync->submit_serial > _sealCount;
+}
+
+bool mtlSyncUnsent(GLMContext glm_ctx, Sync *sync)
+{
+    return [(__bridge id) glm_ctx->mtl_funcs.mtlObj syncUnsent: sync];
 }
 
 bool mtlSyncSignaled(Sync *sync)
@@ -14317,9 +19236,7 @@ void mtlSyncRelease(Sync *sync)
     if (sync->shared_event == NULL)
         return;
 
-    [self endComputeEncoding];
-    [self endRenderEncoding];
-    [[self liveCommandBuffer] encodeWaitForEvent: (__bridge id<MTLSharedEvent>)sync->shared_event
+    [[self idleCommandBuffer] encodeWaitForEvent: (__bridge id<MTLSharedEvent>)sync->shared_event
                                            value: sync->value];
 }
 
@@ -14347,11 +19264,9 @@ void mtlGetSync (GLMContext glm_ctx, Sync *sync)
         return;
     }
 
-    // SAFETY: Check processGLState result before continuing
-    if (![self processGLState: false]) {
-        MGL_NSERR(@"MGL WARNING: mtlWaitForSync - processGLState failed, skipping sync wait");
-        return;  // Don't try to release potentially corrupted sync object
-    }
+    // glDeleteSync only lets go of the event: no GPU work, so no pass (one
+    // opened here after a swap paid BACK's debt, a full-frame copy, for every
+    // fence a game deletes)
 
     // SAFETY: Validate mtl_event before releasing - prevent objc_release crash
     if (!sync->mtl_event) {
@@ -14497,11 +19412,34 @@ void mtlApplyPendingClears(GLMContext glm_ctx)
     }
 }
 
+// The work recorded so far to the GPU at a framebuffer switch. GL state is
+// left alone: no clear is applied and no pass is opened.
+- (void) commitWork
+{
+    // a recorded geometry batch belongs to the pass it was drawn in, and
+    // multi-draws flush it before returning; never split one
+    if (_gsBatch.count)
+        return;
+
+    [self endComputeEncoding];
+    [self endRenderEncoding];
+    [self commitCurrentCommandBuffer];
+}
+
+void mtlCommitWork(GLMContext glm_ctx)
+{
+    @autoreleasepool {
+        [(__bridge id) glm_ctx->mtl_funcs.mtlObj commitWork];
+    }
+}
+
 #pragma mark C interface to mtlFlush
 -(void) mtlFlush:(GLMContext) glm_ctx finish:(bool)finish
 {
     // a glClear with no draw after it still has to happen
     [self applyPendingClears];
+    if (_frontDrawn)
+        [self showFront];
     [self flushCommandBuffer: finish];
 
     if (finish)
@@ -14537,19 +19475,67 @@ void mtlFlush (GLMContext glm_ctx, bool finish)
     }
 }
 
-// A window hands its drawables back only once the screen has shown them, so
-// waiting for one paces the application to the display even with vsync off.
-// Instead the frame goes to a spare texture and the present queue shows the
-// newest; frames the screen had no time for are dropped.
-- (bool) queueFrameForPresent
+// The window's front and back buffers are separate textures. A swap that
+// shows the frame drawn into BACK makes that texture FRONT (GL 4.6 17.4.1:
+// the front buffer is the frame on screen, at any time) and gives BACK a
+// spare one, so neither path copies a frame for an application that draws
+// every frame. GL leaves the back buffer undefined after a swap; MGL keeps it
+// as it was, as older applications that redraw only part of the window
+// expect, but lazily: the new BACK owes the frame shown, and the first pass,
+// read or blit that uses it copies that frame in, unless the first thing is a
+// clear of all of it, which drops the debt (settleBackDebtFor:, payBackDebt).
+
+// A pool keeps a few spares of the window's current size and format: one
+// that comes back at another size (the window was resized) drops the older
+// ones, and past the cap the oldest goes
+enum { SPARES_KEPT = 3 };
+
+static void addSpare(NSMutableArray<id<MTLTexture>> *pool, id<MTLTexture> t)
 {
-    CGSize size = _layer.drawableSize;
-    NSUInteger w = (NSUInteger)size.width, h = (NSUInteger)size.height;
-    MTLPixelFormat format = _layer.pixelFormat;
+    if (t == nil || [pool indexOfObjectIdenticalTo: t] != NSNotFound)
+        return;
 
-    if (w == 0 || h == 0)
-        return false;
+    for (NSInteger i = (NSInteger)pool.count - 1; i >= 0; i--)
+    {
+        id<MTLTexture> o = pool[(NSUInteger)i];
 
+        if (o.width != t.width || o.height != t.height || o.pixelFormat != t.pixelFormat)
+            [pool removeObjectAtIndex: (NSUInteger)i];
+    }
+    while (pool.count >= SPARES_KEPT)
+        [pool removeObjectAtIndex: 0];
+    [pool addObject: t];
+}
+
+// A spare of this size and format out of the pool, never FRONT or BACK (a
+// FRONT superseded at the present queue can sit in the pool while it is
+// still FRONT); nil if there is none. Spares of another size are dropped.
+- (id<MTLTexture>) takeSpare: (NSUInteger) w height: (NSUInteger) h format: (MTLPixelFormat) f
+{
+    id<MTLTexture> front = _drawBuffers[_FRONT].drawbuffer, back = _drawBuffers[_BACK].drawbuffer, got = nil;
+
+    if (_backFree == nil)
+        return nil;
+
+    os_unfair_lock_lock(&_presentLock);
+    for (NSInteger i = (NSInteger)_backFree.count - 1; i >= 0 && got == nil; i--)
+    {
+        id<MTLTexture> t = _backFree[(NSUInteger)i];
+
+        if (t == front || t == back)
+            continue;
+
+        if (t.width == w && t.height == h && t.pixelFormat == f)
+            got = t;
+        [_backFree removeObjectAtIndex: (NSUInteger)i];
+    }
+    os_unfair_lock_unlock(&_presentLock);
+
+    return got;
+}
+
+- (void) makePresentPools
+{
     if (_presentQueue == nil)
     {
         _presentQueue = dispatch_queue_create("MGL present", DISPATCH_QUEUE_SERIAL);
@@ -14557,6 +19543,383 @@ void mtlFlush (GLMContext glm_ctx, bool finish)
         _presentFree = [NSMutableArray new];
         _backFree = [NSMutableArray new];
     }
+}
+
+// FRONT, about to be written on a double-buffered window. A swap that turned
+// BACK into FRONT handed that image to the present queue, whose read is not
+// ordered against this queue's later writes; the first write after it goes
+// to a copy, which becomes FRONT (the queue hands the old one back itself).
+// The write is shown at the next glFlush or glFinish (showFront).
+- (id<MTLTexture>) frontToWrite
+{
+    id<MTLTexture> front = _drawBuffers[_FRONT].drawbuffer;
+
+    _frontDrawn = true;
+
+    if (!_frontQueued || front == nil)
+        return front;
+
+    // the copy is FRONT's size, whatever the window's is now
+    id<MTLTexture> copy = [self takeSpare: front.width height: front.height format: front.pixelFormat] ?:
+                          [self newDrawBufferWithCustomSize: front.pixelFormat isDepthStencil: false
+                                                 customSize: CGSizeMake(front.width, front.height)];
+    id<MTLBlitCommandEncoder> blit = copy ? [self newBlitEncoderLeavingClears] : nil;
+
+    // no copy: the write waits instead until the present queue has committed
+    // its read, which runs first on the one command queue
+    if (blit == nil)
+    {
+        dispatch_sync(_presentQueue, ^{});
+        _frontQueued = false;
+        return front;
+    }
+
+    [blit copyFromTexture: front toTexture: copy];
+    [blit endEncoding];
+
+    if (_lastDefaultTarget == front)
+        _lastDefaultTarget = copy;
+    _drawBuffers[_FRONT].drawbuffer = copy;
+    _frontQueued = false;
+
+    return copy;
+}
+
+// glFlush or glFinish after a draw into FRONT of a double-buffered window:
+// the window shows FRONT (a copy of it goes to the present queue). An
+// application that never draws into FRONT pays only the test of _frontDrawn.
+- (void) showFront
+{
+    _frontDrawn = false;
+
+    id<MTLTexture> front = _drawBuffers[_FRONT].drawbuffer;
+
+    if (front == nil || _layer == nil || [self isHeadless] || ctx->present_on_flush)
+        return;
+
+    RETURN_ON_STATE_FAILURE([self processGLState: false]);
+    [self endRenderEncoding];
+    [self makePresentPools];
+    [self queueFrame: front turnBack: false];
+}
+
+// Copies the frame shown into BACK, which owed it
+- (void) payBackDebt
+{
+    if (!_backOwes)
+        return;
+
+    _backOwes = false;
+
+    // BACK's contents are undefined: after a swap, when the application said
+    // it does not need them kept (MGL_SWAP_UNDEFINED), or after it invalidated BACK
+    if (ctx->swap_undefined || _backInvalid)
+        return;
+
+    id<MTLTexture> back = _drawBuffers[_BACK].drawbuffer, front = _drawBuffers[_FRONT].drawbuffer;
+
+    // a resize since: GL has nothing to keep
+    if (back == nil || front == nil || back == front || back.width != front.width ||
+        back.height != front.height || back.pixelFormat != front.pixelFormat)
+        return;
+
+    id<MTLBlitCommandEncoder> blit = [self newBlitEncoderLeavingClears];
+
+    [blit copyFromTexture: front toTexture: back];
+    [blit endEncoding];
+    ctx->stats.back_buffer_restores++;
+}
+
+// A pass about to start on the window: a clear of all of BACK (a clear load
+// action, or one whose old contents are invalidated) makes the debt moot; any
+// other use of BACK, or a change to FRONT, which holds the frame owed, pays it.
+// When BACK's contents are undefined (MGL_SWAP_UNDEFINED after a swap, or
+// glInvalidateFramebuffer) the pass does not load BACK, and nothing is copied.
+- (void) settleBackDebtFor: (MTLRenderPassDescriptor *) pass
+{
+    id<MTLTexture> back = _drawBuffers[_BACK].drawbuffer, front = _drawBuffers[_FRONT].drawbuffer;
+    bool usesBack = false, clearsBack = false, changesFront = false;
+    bool undefined = _backInvalid || (_backOwes && ctx->swap_undefined);
+
+    for (int i = 0; i < 2; i++)
+    {
+        MTLRenderPassColorAttachmentDescriptor *a = pass.colorAttachments[i];
+
+        if (a.texture == nil)
+            continue;
+        if (a.texture == front)
+            changesFront = true;
+        else if (a.texture == back)
+        {
+            usesBack = true;
+            if (undefined && a.loadAction == MTLLoadActionLoad)
+            {
+                a.loadAction = MTLLoadActionDontCare;
+                // glInvalidate*Framebuffer's, as the counter says; not
+                // MGL_SWAP_UNDEFINED's
+                if (_backInvalid)
+                    ctx->stats.invalidated_loads++;
+            }
+            clearsBack = a.loadAction != MTLLoadActionLoad;
+        }
+    }
+
+    if (changesFront || (usesBack && !clearsBack))
+        [self payBackDebt];
+    else if (usesBack)
+        _backOwes = false;
+
+    // what the pass draws into BACK is kept from here on
+    if (usesBack)
+        _backInvalid = false;
+}
+
+// FRONT becomes the frame shown; queued says the present queue holds it and
+// hands it back to the spares itself
+- (void) frontShows: (id<MTLTexture>) frame queued: (bool) queued
+{
+    id<MTLTexture> old = _drawBuffers[_FRONT].drawbuffer;
+
+    if (frame == nil || frame == old)
+        return;
+
+    // the frame it showed before goes back to the spares, unless the present
+    // queue still has it
+    if (old && !_frontQueued && old != _drawBuffers[_BACK].drawbuffer && _backFree)
+    {
+        os_unfair_lock_lock(&_presentLock);
+        addSpare(_backFree, old);
+        os_unfair_lock_unlock(&_presentLock);
+    }
+
+    _drawBuffers[_FRONT].drawbuffer = frame;
+    _drawBuffers[_FRONT].width = (GLuint)frame.width;
+    _drawBuffers[_FRONT].height = (GLuint)frame.height;
+    _frontQueued = queued;
+}
+
+// After a swap that showed BACK's frame: that frame is FRONT now, and BACK
+// draws into a spare the window's size, owing the frame shown
+- (void) turnBackToFront: (id<MTLTexture>) back queued: (bool) queued
+{
+    // the window's size; with no window, the size it has had
+    CGSize size = _layer && ![self isHeadless] ? [self defaultFramebufferSize] : CGSizeMake(back.width, back.height);
+    NSUInteger w = (NSUInteger)size.width, h = (NSUInteger)size.height;
+    id<MTLTexture> next = nil;
+
+    [self frontShows: back queued: queued];
+
+    // never the frame on screen, which is FRONT now
+    next = [self takeSpare: w height: h format: back.pixelFormat];
+
+    if (next == nil)
+        next = [self newDrawBuffer: back.pixelFormat isDepthStencil: false];
+
+    if (next == nil)
+        return;
+
+    // an invalidation of the window named the buffers before the swap; the
+    // frame shown is restored into the new BACK as usual
+    if (_invalidPending && _invalidFbo == NULL)
+        _invalidPending = false;
+
+    _drawBuffers[_BACK].drawbuffer = next;
+    _drawBuffers[_BACK].width = (GLuint)next.width;
+    _drawBuffers[_BACK].height = (GLuint)next.height;
+    _lastDefaultTarget = next;
+    _backOwes = true;
+    _backInvalid = false;
+}
+
+// MetalFX's spatial scaler descriptor class, or nil where MetalFX is missing
+// or the GPU lacks it. The library does not link MetalFX: it is loaded the
+// first time a frame is upscaled, so nothing changes without MGL_RENDER_SCALE.
+static Class spatialScalerClass(id<MTLDevice> device)
+{
+    static Class cls;
+    static dispatch_once_t once;
+
+    dispatch_once(&once, ^{
+        if (dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY | RTLD_LOCAL))
+            cls = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
+    });
+
+    return cls && [cls supportsDevice: device] ? cls : nil;
+}
+
+// What the values in a default framebuffer of this format are, for the
+// scaler: an sRGB format reads as linear, a float one may pass 1, and the
+// usual 8-bit and 10-bit window formats hold what goes to the display as is
+// (the layer is not colour matched), which is perceptual
+static MTLFXSpatialScalerColorProcessingMode scalerModeFor(MTLPixelFormat f)
+{
+    switch (f)
+    {
+        case MTLPixelFormatRGBA8Unorm_sRGB:
+        case MTLPixelFormatBGRA8Unorm_sRGB:
+        case MTLPixelFormatBGRA10_XR_sRGB:
+        case MTLPixelFormatBGR10_XR_sRGB:
+            return MTLFXSpatialScalerColorProcessingModeLinear;
+
+        case MTLPixelFormatRGBA16Float:
+        case MTLPixelFormatRGBA32Float:
+        case MTLPixelFormatRG11B10Float:
+        case MTLPixelFormatRGB9E5Float:
+            return MTLFXSpatialScalerColorProcessingModeHDR;
+
+        default:
+            return MTLFXSpatialScalerColorProcessingModePerceptual;
+    }
+}
+
+// MGL_RENDER_SCALE: the frame upscaled with MetalFX into a texture of dst's
+// size and format, encoded on the live command buffer; nil when MetalFX
+// cannot do it, and the caller filters bilinearly instead. The scaler is
+// made for one pair of sizes, so a resize makes another (under a millisecond
+// once the process has made one; the first takes longer, as MetalFX builds
+// its pipelines). A scaler that could not be made is not tried again until
+// the sizes or formats change: the frames in between are filtered
+// bilinearly. Only the GL thread uses it.
+- (id<MTLTexture>) upscale: (id<MTLTexture>) frame to: (id<MTLTexture>) dst
+{
+    id<MTLFXSpatialScaler> s = _upscaler;
+
+    if (s == nil || s.inputWidth != frame.width || s.inputHeight != frame.height ||
+        s.outputWidth != dst.width || s.outputHeight != dst.height ||
+        s.colorTextureFormat != frame.pixelFormat || s.outputTextureFormat != dst.pixelFormat)
+    {
+        NSUInteger key[6] = { frame.width, frame.height, dst.width, dst.height, frame.pixelFormat, dst.pixelFormat };
+        Class cls = ctx->test_upscaler_fails == 1 ? nil : spatialScalerClass(_device);
+        const char *why = NULL;
+
+        if (!memcmp(key, _upscaleFailed, sizeof key))
+            return nil;
+
+        _upscaler = nil;
+        _upscaled = nil;
+        ctx->stats.upscalers_made++;
+
+        if (cls == nil)
+            why = "MetalFX's spatial scaler is not available on this system";
+        else
+        {
+            MTLFXSpatialScalerDescriptor *d = [cls new];
+
+            d.colorTextureFormat = frame.pixelFormat;
+            d.outputTextureFormat = dst.pixelFormat;
+            d.inputWidth = frame.width;
+            d.inputHeight = frame.height;
+            d.outputWidth = dst.width;
+            d.outputHeight = dst.height;
+            d.colorProcessingMode = scalerModeFor(frame.pixelFormat);
+            s = ctx->test_upscaler_fails == 2 ? nil : [d newSpatialScalerWithDevice: _device];
+
+            if (s == nil)
+                why = "MetalFX could not make a spatial scaler";
+            else
+            {
+                // the present copy reads it; MetalFX asks for a private texture
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat: dst.pixelFormat
+                                                                                              width: dst.width
+                                                                                             height: dst.height
+                                                                                          mipmapped: NO];
+                td.usage = s.outputTextureUsage | MTLTextureUsageShaderRead;
+                td.storageMode = MTLStorageModePrivate;
+                _upscaled = [_device newTextureWithDescriptor: td];
+                if (_upscaled == nil)
+                    why = "the texture to upscale into could not be made";
+            }
+        }
+
+        if (why)
+        {
+            memcpy(_upscaleFailed, key, sizeof key);
+            if (!_upscaleFailLogged)
+                MGL_ERR("MGL: MGL_RENDER_SCALE: %s for %lux%lu to %lux%lu; frames are upscaled with bilinear filtering "
+                        "instead (said once)\n", why, (unsigned long)key[0], (unsigned long)key[1],
+                        (unsigned long)key[2], (unsigned long)key[3]);
+            _upscaleFailLogged = true;
+            _upscaled = nil;
+            return nil;
+        }
+
+        memset(_upscaleFailed, 0, sizeof _upscaleFailed);
+        _upscaler = s;
+    }
+
+    // the window's colour buffers are render targets the present reads, which
+    // is all the scaler asks of its input (ShaderRead on this machine)
+    if ((frame.usage & s.colorTextureUsage) != s.colorTextureUsage)
+        return nil;
+
+    s.colorTexture = frame;
+    s.inputContentWidth = frame.width;
+    s.inputContentHeight = frame.height;
+    s.outputTexture = _upscaled;
+    [s encodeToCommandBuffer: [self idleCommandBuffer]];
+    ctx->stats.frames_upscaled++;
+    // the command buffer holds what it encoded; the scaler need not keep the frame
+    s.colorTexture = nil;
+
+    return _upscaled;
+}
+
+// Draws the frame shown, the default framebuffer's image held bottom row
+// first, into dst, the drawable or a staging texture for the present queue,
+// top row first and at the window's size. Under MGL_RENDER_SCALE the frame is
+// smaller than dst and is upscaled first (upscale:to:), or drawn with
+// bilinear filtering; otherwise this is the plain flipped copy.
+- (void) showFrame: (id<MTLTexture>) frame in: (id<MTLTexture>) dst
+{
+    id<MTLTexture> src = frame;
+    bool linear = false;
+
+    if (ctx->render_scale > 0.0f && (frame.width != dst.width || frame.height != dst.height))
+    {
+        // MetalFX writes alpha 1 (and can move a saturated colour by 1/255):
+        // where the layer is not opaque, alpha shows the desktop through, so
+        // bilinear filtering, which keeps alpha, upscales instead
+        bool keepAlpha = _layer == nil || !_layer.opaque;
+        id<MTLTexture> up = ctx->render_scale_linear || keepAlpha ? nil : [self upscale: frame to: dst];
+
+        src = up ?: frame;
+        linear = up == nil;
+    }
+
+    float rect[4] = { 0.0f, 0.0f, (float)src.width, (float)src.height };
+
+    _blitFlipY = true;
+    [self shaderBlitFrom: src rect: rect to: dst origin: MTLOriginMake(0, 0, 0)
+                    size: MTLSizeMake(dst.width, dst.height, 1) linear: linear];
+
+    // MGL_TEST_SHOWN_TEXTURE: the same draw into a texture a test can read
+    if (ctx->test_shown_texture)
+    {
+        Texture *tex = findTexture(ctx, ctx->test_shown_texture);
+
+        if (tex && [self bindMTLTexture: tex] && tex->mtl_data)
+        {
+            id<MTLTexture> t = (__bridge id<MTLTexture>)tex->mtl_data;
+
+            [self shaderBlitFrom: src rect: rect to: t origin: MTLOriginMake(0, 0, 0)
+                            size: MTLSizeMake(t.width, t.height, 1) linear: linear];
+        }
+    }
+    _blitFlipY = false;
+}
+
+// A window hands its drawables back only once the screen has shown them, so
+// waiting for one paces the application to the display even with vsync off.
+// Instead the frame goes to the present queue, which shows the newest; frames
+// the screen had no time for are dropped. turn says the frame is BACK's.
+- (bool) queueFrame: (id<MTLTexture>) frame turnBack: (bool) turn
+{
+    CGSize size = _layer.drawableSize;
+    NSUInteger w = (NSUInteger)size.width, h = (NSUInteger)size.height;
+    MTLPixelFormat format = _layer.pixelFormat;
+
+    if (w == 0 || h == 0 || frame == nil)
+        return false;
 
     if (_currentCommandBuffer == nil || _currentCommandBuffer.status >= MTLCommandBufferStatusCommitted)
         [self newCommandBuffer];
@@ -14564,37 +19927,20 @@ void mtlFlush (GLMContext glm_ctx, bool finish)
     if (_currentCommandBuffer == nil)
         return false;
 
-    // GL leaves the back buffer undefined after a swap, so the frame itself
-    // goes to the present queue and the next one is drawn into another
-    id<MTLTexture> back = _drawBuffers[_BACK].drawbuffer, next = nil;
-
-    if (_lastDefaultTarget == back && back.width == w && back.height == h)
-    {
-        os_unfair_lock_lock(&_presentLock);
-        while (next == nil && _backFree.count)
-        {
-            next = _backFree.lastObject;
-            [_backFree removeLastObject];
-            if (next.width != w || next.height != h || next.pixelFormat != back.pixelFormat)
-                next = nil;
-        }
-        os_unfair_lock_unlock(&_presentLock);
-
-        if (next == nil)
-            next = [self newDrawBuffer: back.pixelFormat isDepthStencil: false];
-    }
-
-    if (next)
+    // BACK's frame at the window's size goes to the queue as it is
+    if (turn && frame.width == w && frame.height == h)
     {
         [self endRenderEncoding];
-        [self handFrameToPresent: back flip: true];
-        _drawBuffers[_BACK].drawbuffer = next;
-        _lastDefaultTarget = next;
+        [self handFrameToPresent: frame flip: true];
+        [self turnBackToFront: frame queued: true];
         [self syncLayerSize];
         [self newCommandBuffer];
         return true;
     }
 
+    // anything else -- the frame shown again, FRONT's, one from before a
+    // resize, or any frame under MGL_RENDER_SCALE -- is copied, scaled, into a
+    // staging texture for the queue
     id<MTLTexture> staging = nil;
 
     os_unfair_lock_lock(&_presentLock);
@@ -14623,13 +19969,11 @@ void mtlFlush (GLMContext glm_ctx, bool finish)
     }
 
     // the frame is held bottom row first; the window wants it top first
-    _blitFlipY = true;
-    [self shaderBlitFrom: _lastDefaultTarget origin: MTLOriginMake(0, 0, 0)
-                    size: MTLSizeMake(_lastDefaultTarget.width, _lastDefaultTarget.height, 1)
-                      to: staging origin: MTLOriginMake(0, 0, 0) size: MTLSizeMake(w, h, 1)];
-    _blitFlipY = false;
+    [self showFrame: frame in: staging];
     [self endRenderEncoding];
     [self handFrameToPresent: staging flip: false];
+    if (turn)
+        [self turnBackToFront: frame queued: false];
     [self syncLayerSize];
     [self newCommandBuffer];
 
@@ -14642,13 +19986,14 @@ void mtlFlush (GLMContext glm_ctx, bool finish)
 {
     uint64_t value = ++_presentValue;
 
-    [_currentCommandBuffer encodeSignalEvent: _presentEvent value: value];
+    // a dispatch just before the swap leaves its compute encoder open
+    [self signal: _presentEvent value: value];
     [self commitCommandBufferWithAGXRecovery: _currentCommandBuffer];
     ctx->stats.frames_presented++;
 
     os_unfair_lock_lock(&_presentLock);
     if (_presentPending)
-        [(_presentPendingFlip ? _backFree : _presentFree) addObject: _presentPending];
+        addSpare(_presentPendingFlip ? _backFree : _presentFree, _presentPending);
     _presentPending = frame;
     _presentPendingFlip = flip;
     _presentPendingValue = value;
@@ -14694,9 +20039,8 @@ static const char *presentMSL =
 
         @autoreleasepool {
             id<CAMetalDrawable> d = [_layer nextDrawable];
-            id<MTLCommandBuffer> cb = d ? [_commandQueue commandBuffer] : nil;
 
-            if (cb && _presentPipeline == nil)
+            if (d && _presentPipeline == nil)
             {
                 id<MTLLibrary> lib = [_device newLibraryWithSource: @(presentMSL) options: nil error: nil];
                 MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
@@ -14707,10 +20051,21 @@ static const char *presentMSL =
                 _presentPipeline = [_device newRenderPipelineStateWithDescriptor: pd error: nil];
             }
 
-            if (cb == nil || _presentPipeline == nil)
+            // from making the buffer to its commit, under _queueLock: a
+            // queue replacement (replaceCommandQueue) swaps the queue under it
+            // and drains the old one after, so this frame goes to the old
+            // queue ahead of that drain, or to the new one
+            os_unfair_lock_lock(&_queueLock);
+
+            // never workQueue, which replaces the queue: that is for the GL
+            // thread only
+            id<MTLCommandBuffer> cb = d && _presentPipeline ? [_commandQueue commandBuffer] : nil;
+
+            if (cb == nil)
             {
+                os_unfair_lock_unlock(&_queueLock);
                 os_unfair_lock_lock(&_presentLock);
-                [pool addObject: t];
+                addSpare(pool, t);
                 os_unfair_lock_unlock(&_presentLock);
                 continue;
             }
@@ -14724,7 +20079,9 @@ static const char *presentMSL =
             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
 
             id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor: rp];
-            float dst[3] = { (float)d.texture.width, (float)d.texture.height, flip ? 1.0f : 0.0f };
+            mglLabel(enc, @"MGL present copy");
+            // an MSL float3 takes 16 bytes; the fourth float is its padding
+            float dst[4] = { (float)d.texture.width, (float)d.texture.height, flip ? 1.0f : 0.0f, 0.0f };
 
             [enc setRenderPipelineState: _presentPipeline];
             [enc setFragmentTexture: t atIndex: 0];
@@ -14734,12 +20091,38 @@ static const char *presentMSL =
             [cb presentDrawable: d];
             [cb addCompletedHandler: ^(id<MTLCommandBuffer> done) {
                 os_unfair_lock_lock(&self->_presentLock);
-                [pool addObject: t];
+                addSpare(pool, t);
                 os_unfair_lock_unlock(&self->_presentLock);
+                [self addGPUTimeOf: done owed: true];
             }];
             [cb commit];
+            [self oweGPUTime];
+            os_unfair_lock_unlock(&_queueLock);
         }
     }
+}
+
+// The frame a swap shows, and whether it is BACK's, which then becomes FRONT.
+// Double-buffered, it is BACK's (GL 4.6 17.4.1), whatever was drawn last --
+// unless BACK still owes the frame shown, so holds it: that frame is shown
+// again. A BACK never drawn is made, undefined as GL has it. Single-buffered,
+// the one buffer, FRONT.
+- (id<MTLTexture>) swapFrame: (bool *) turn
+{
+    id<MTLTexture> back = _drawBuffers[_BACK].drawbuffer, front = _drawBuffers[_FRONT].drawbuffer;
+
+    *turn = false;
+
+    if (ctx->present_on_flush)
+        return front ?: _lastDefaultTarget;
+
+    if (_backOwes && front)
+        return front;
+
+    back = back ?: [self defaultBuffer: _BACK];
+    *turn = back != nil;
+
+    return back;
 }
 
 #pragma mark C interface to mtlSwapBuffers
@@ -14747,10 +20130,24 @@ static const char *presentMSL =
 {
     [self applyPendingClears];
 
-    // headless has nowhere to present; the frame's work just goes to the GPU
+    // the swap shows BACK's frame; what FRONT had is replaced
+    _frontDrawn = false;
+
+    // headless has nowhere to present, but the buffers turn as they would
+    // for a window, so GL_DOUBLEBUFFER holds there too
     if ([self isHeadless])
     {
-        RETURN_ON_FAILURE([self processGLState: false]);
+        RETURN_ON_STATE_FAILURE([self processGLState: false]);
+
+        bool turn = false;
+        id<MTLTexture> back = [self swapFrame: &turn];
+
+        if (turn)
+        {
+            [self endRenderEncoding];
+            [self makePresentPools];
+            [self turnBackToFront: back queued: false];
+        }
         [self flushCommandBuffer: false];
         return;
     }
@@ -14759,14 +20156,25 @@ static const char *presentMSL =
     {
         // clear commands rely on processGLState
         // glClear / glSwap / repeat..
-        RETURN_ON_FAILURE([self processGLState: false]);
+        RETURN_ON_STATE_FAILURE([self processGLState: false]);
 
         [self endRenderEncoding];
+        [self makePresentPools];
 
-        // single buffered keeps drawing into what it showed, so it gets a copy
-        if (ctx->swap_interval == 0 && !ctx->present_on_flush && _lastDefaultTarget != nil && _layer != nil &&
-            [self queueFrameForPresent])
+        bool turn = false;
+        id<MTLTexture> frame = [self swapFrame: &turn], back = frame;
+
+        bool shownSignalled = false;
+
+        if (ctx->swap_interval == 0 && !ctx->present_on_flush && _layer != nil &&
+            [self queueFrame: frame turnBack: turn])
             return;
+
+        // the frame's work goes to the GPU before the swap can block waiting
+        // for a drawable; the present follows on a command buffer of its own,
+        // on the same queue, so it still runs after the frame
+        if (_currentCommandBuffer && _currentCommandBuffer.status < MTLCommandBufferStatusCommitted)
+            [self flushCommandBuffer: false];
 
         // vsync back on: what the present queue still holds goes first
         if (_presentQueue)
@@ -14781,7 +20189,7 @@ static const char *presentMSL =
         // CRITICAL FIX: Enhanced command buffer validation for AGX compatibility
         if (!_currentCommandBuffer) {
             MGL_NSINFO(@"MGL AGX: Command buffer is NULL in mtlSwapBuffers, creating new buffer");
-            _currentCommandBuffer = [_commandQueue commandBuffer];
+            _currentCommandBuffer = [[self workQueue] commandBuffer];
             if (!_currentCommandBuffer) {
                 MGL_NSINFO(@"MGL AGX ERROR: Failed to create command buffer in mtlSwapBuffers");
                 return;
@@ -14795,7 +20203,7 @@ static const char *presentMSL =
             _drawable = [_layer nextDrawable];
             if (_drawable == NULL) {
                 MGL_NSERR(@"MGL ERROR: Failed to obtain any drawable from Metal layer");
-                [_currentCommandBuffer commit];
+                [self commitCurrentCommandBuffer];
                 return;
             }
         }
@@ -14803,7 +20211,7 @@ static const char *presentMSL =
         // Validate drawable and layer compatibility for AGX driver
         if (_layer == NULL) {
             MGL_NSERR(@"MGL ERROR: Metal layer is NULL, cannot present drawable");
-            [_currentCommandBuffer commit];
+            [self commitCurrentCommandBuffer];
             return;
         }
 
@@ -14845,19 +20253,24 @@ static const char *presentMSL =
 
             // the frame is held bottom row first; the window wants it top first,
             // and in pixels where the frame is in points
-            if (_lastDefaultTarget != nil)
-            {
-                _blitFlipY = true;
-                [self shaderBlitFrom: _lastDefaultTarget origin: MTLOriginMake(0, 0, 0)
-                                size: MTLSizeMake(_lastDefaultTarget.width, _lastDefaultTarget.height, 1)
-                                  to: _drawable.texture origin: MTLOriginMake(0, 0, 0)
-                                size: MTLSizeMake(_drawable.texture.width, _drawable.texture.height, 1)];
-                _blitFlipY = false;
-            }
+            if (frame != nil)
+                [self showFrame: frame in: _drawable.texture];
 
             // Present the drawable with proper error handling
             [_currentCommandBuffer presentDrawable: _drawable];
             ctx->stats.frames_presented++;
+            if (turn)
+            {
+                [self turnBackToFront: back queued: false];
+
+                // the next frame's work starts once this one is on its way to
+                // the screen, as when both were drawn into one texture: a
+                // GPU-bound frame overlapping the copy makes it miss the vsync
+                if (_shownEvent == nil)
+                    _shownEvent = [_device newSharedEvent];
+                [self signal: _shownEvent value: ++_shownValue];
+                shownSignalled = true;
+            }
 
         } @catch (NSException *exception) {
             MGL_NSERR(@"MGL ERROR: Critical drawable presentation failure: %@", exception);
@@ -14868,7 +20281,7 @@ static const char *presentMSL =
 
             // Don't present, but still commit the command buffer if possible
             @try {
-                [_currentCommandBuffer commit];
+                [self commitCurrentCommandBuffer];
             } @catch (NSException *commitException) {
                 MGL_NSERR(@"MGL ERROR: Command buffer commit also failed: %@", commitException);
             }
@@ -14888,11 +20301,15 @@ static const char *presentMSL =
         _drawable = nil;
         [self syncLayerSize];
         [self newCommandBuffer];
+        if (shownSignalled && _currentCommandBuffer)
+            [_currentCommandBuffer encodeWaitForEvent: _shownEvent value: _shownValue];
     }
 }
 
 void mtlSwapBuffers (GLMContext glm_ctx)
 {
+    mglFrameTraceEnd();
+
     @autoreleasepool {
         // CRITICAL FIX: Validate context and Metal object pointer before dereferencing
         // This prevents pointer authentication failures from corrupted pointers
@@ -14912,6 +20329,12 @@ void mtlSwapBuffers (GLMContext glm_ctx)
         @autoreleasepool {
             @try {
                 [(__bridge id) glm_ctx->mtl_funcs.mtlObj mtlSwapBuffers: glm_ctx];
+                MGLRenderer *r = (__bridge MGLRenderer *) glm_ctx->mtl_funcs.mtlObj;
+
+                [r captureAroundSwap];
+                mglGPUReportPresent(glm_ctx);
+                if (mglPassLog())
+                    mglPassLogFrame(glm_ctx, [r countSwap]);
             } @catch (NSException *exception) {
                 MGL_NSERR(@"MGL CRITICAL: mtlSwapBuffers - Exception caught: %@", exception);
                 MGL_NSERR(@"MGL CRITICAL: Exception reason: %@", [exception reason]);
@@ -14920,37 +20343,144 @@ void mtlSwapBuffers (GLMContext glm_ctx)
     }
 }
 
+// glClearBuffer* depth outside [0,1] reaches here only for a floating-point
+// depth buffer, which keeps it as given (GL 4.6 17.4.3.1). Metal refuses such a
+// clearDepth and clamps drawn depth to [0,1], but a blit copies the bits in:
+// over the clamped clear just done in fb's open pass, within the scissor box.
+// A multisampled buffer cannot be a copy destination and keeps the clamped value.
+- (void) storeClearDepth: (float) value framebuffer: (Framebuffer *) fb
+{
+    if (_currentRenderEncoder == nil || _encoderFramebuffer != fb)
+        return;
+
+    MTLRenderPassDepthAttachmentDescriptor *da = _renderPassDescriptor.depthAttachment;
+    id<MTLTexture> t = da.texture;
+
+    if (t == nil || t.sampleCount > 1 ||
+        (t.pixelFormat != MTLPixelFormatDepth32Float && t.pixelFormat != MTLPixelFormatDepth32Float_Stencil8))
+        return;
+
+    NSInteger tw = (NSInteger)MAX(t.width >> da.level, 1), th = (NSInteger)MAX(t.height >> da.level, 1);
+
+    if (_renderPassDescriptor.renderTargetWidth)
+        tw = MIN(tw, (NSInteger)_renderPassDescriptor.renderTargetWidth);
+    if (_renderPassDescriptor.renderTargetHeight)
+        th = MIN(th, (NSInteger)_renderPassDescriptor.renderTargetHeight);
+
+    // render targets are stored bottom row first, so GL's box is the texel box
+    NSInteger x0 = 0, y0 = 0, x1 = tw, y1 = th;
+
+    if (ctx->state.caps.scissor_test)
+    {
+        x0 = MAX(x0, (NSInteger)ctx->state.scissor[0].x);
+        y0 = MAX(y0, (NSInteger)ctx->state.scissor[0].y);
+        x1 = MIN(x1, (NSInteger)ctx->state.scissor[0].x + ctx->state.scissor[0].width);
+        y1 = MIN(y1, (NSInteger)ctx->state.scissor[0].y + ctx->state.scissor[0].height);
+    }
+
+    if (x1 <= x0 || y1 <= y0)
+        return;
+
+    NSUInteger w = (NSUInteger)(x1 - x0), h = (NSUInteger)(y1 - y0);
+    id<MTLBuffer> src = [_device newBufferWithLength: w * h * sizeof(float) options: MTLResourceStorageModeShared];
+
+    if (src == nil)
+        return;
+
+    float *f = (float *)src.contents;
+
+    for (NSUInteger i = 0; i < w * h; i++)
+        f[i] = value;
+
+    NSUInteger layers = _renderPassDescriptor.renderTargetArrayLength;
+    MTLBlitOption opt = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil
+                                                                              : MTLBlitOptionNone;
+    id<MTLBlitCommandEncoder> blit = [self newBlitEncoderLeavingClears];
+
+    for (NSUInteger l = 0; l < (layers > 1 ? layers : 1); l++)
+        [blit copyFromBuffer: src sourceOffset: 0 sourceBytesPerRow: w * sizeof(float)
+             sourceBytesPerImage: w * h * sizeof(float) sourceSize: MTLSizeMake(w, h, 1)
+                       toTexture: t destinationSlice: da.slice + l destinationLevel: da.level
+               destinationOrigin: MTLOriginMake((NSUInteger)x0, (NSUInteger)y0, 0) options: opt];
+
+    [blit endEncoding];
+}
+
 #pragma mark C interface to mtlClearBuffer
 -(void) mtlClearBuffer:(GLMContext) glm_ctx type:(GLuint) type mask:(GLbitfield) mask
 {
-    // only glClear (type 1) waits; glClearBuffer* keeps its own path
-    bool whole = type == 1 && !ctx->state.caps.scissor_test && ![self clearIsMasked: mask];
+    Framebuffer *fb = ctx->state.framebuffer;
+    // a glClearBuffer depth outside [0,1] (only a floating-point buffer keeps one)
+    float depth = (type == 0 && fb && (fb->depth.clear_bitmask & GL_DEPTH_BUFFER_BIT)) ? fb->depth.clear_color[0] : 0.0f;
 
-    // a clear still waiting goes first, with its own values
-    if (_snapMask && !whole)
-    {
-        ctx->state.clear_bitmask = _snapMask;
-        [self applyPendingClears];
-        ctx->state.clear_bitmask = mask;
-    }
+    [self clearFramebuffer: fb type: type mask: mask];
 
-    if (!whole)
+    if ((depth < 0.0f || depth > 1.0f) && ctx->state.var.depth_writemask)
+        [self storeClearDepth: depth framebuffer: fb];
+}
+
+- (void) clearFramebuffer: (Framebuffer *) fb type: (GLuint) type mask: (GLbitfield) mask
+{
+
+    // glClear's mask; for glClearBuffer* on a framebuffer object, the bits it
+    // has just set on the attachments (no attachment bit is left pending
+    // between calls, so all of them are this call's)
+    GLbitfield req = (type == 0 && fb) ? [self attachmentClearBits: fb] : mask;
+
+    if (req == 0)
+        return;
+
+    bool open = [self passTakesClearFor: fb clearing: req];
+    bool draw = [self clearNeedsDrawFor: fb type: type mask: req passOpen: open];
+
+    // A whole glClear with no pass open on this framebuffer waits, and the next
+    // pass on it loads with it
+    if (type == 1 && !draw && !open)
     {
-        [self applyPendingClears];
+        // what was drawn or dispatched before the clear stays ahead of it; a
+        // dispatch after it opens a new compute encoder, which applies it
+        [self endRenderEncoding];
+        [self endComputeEncoding];
+
+        if (mask & GL_COLOR_BUFFER_BIT)
+            memcpy(_snapColor, STATE(color_clear_value), sizeof _snapColor);
+        if (mask & GL_DEPTH_BUFFER_BIT)
+            _snapDepth = STATE_VAR(depth_clear_value);
+        if (mask & GL_STENCIL_BUFFER_BIT)
+            _snapStencil = STATE_VAR(stencil_clear_value);
+
+        _snapMask |= mask;
         return;
     }
 
-    // what was drawn before the clear stays in an earlier pass
-    [self endRenderEncoding];
+    // A glClear still waiting goes first, with its own values, and without the
+    // bits this call set. On this framebuffer it opens the pass the new clear
+    // is then drawn into.
+    if (_snapMask)
+    {
+        GLbitfield held[MAX_COLOR_ATTACHMENTS + 2];
 
-    if (mask & GL_COLOR_BUFFER_BIT)
-        memcpy(_snapColor, STATE(color_clear_value), sizeof _snapColor);
-    if (mask & GL_DEPTH_BUFFER_BIT)
-        _snapDepth = STATE_VAR(depth_clear_value);
-    if (mask & GL_STENCIL_BUFFER_BIT)
-        _snapStencil = STATE_VAR(stencil_clear_value);
+        holdAttachmentClears(type == 0 ? fb : NULL, held);
+        ctx->state.clear_bitmask = _snapMask;
+        [self applyPendingClearsKeepingPass: ctx->state.clear_framebuffer == fb];
+        restoreAttachmentClears(type == 0 ? fb : NULL, held);
+        ctx->state.clear_bitmask = (type == 0 && fb) ? 0 : mask;
+        ctx->state.clear_framebuffer = fb;
 
-    _snapMask |= mask;
+        open = [self passTakesClearFor: fb clearing: req];
+    }
+
+    if (open)
+    {
+        [self clearInOpenPass];
+        return;
+    }
+
+    // No pass on this framebuffer: open one for the clear (a load action where
+    // that is enough, a draw where not) and leave it open for what follows
+    _clearIsDraw = draw;
+    [self applyPendingClearsKeepingPass: true];
+    _clearIsDraw = false;
 }
 
 void mtlClearBuffer (GLMContext glm_ctx, GLuint type, GLbitfield mask)
@@ -14994,11 +20524,13 @@ void mtlClearBuffer (GLMContext glm_ctx, GLuint type, GLbitfield mask)
 
 // New storage holding the current contents, for a CPU write that must not
 // reach GPU work already recorded; that work keeps the old storage
-#define MGL_BUFFER_POOL_DEPTH 4
+// retired Metal buffers kept for reuse, by total size rather than count: a
+// ring of streamed buffers retires hundreds a frame
+#define MGL_BUFFER_POOL_BYTES ((NSUInteger)64 << 20)
 
-static NSString *poolKey(NSUInteger length, MTLResourceOptions options)
+static NSNumber *poolKey(NSUInteger length, MTLResourceOptions options)
 {
-    return [NSString stringWithFormat: @"%lu-%lu", (unsigned long)length, (unsigned long)options];
+    return @(((uint64_t)options << 44) ^ (uint64_t)length);
 }
 
 - (id<MTLBuffer>) pooledBuffer: (NSUInteger) length options: (MTLResourceOptions) options
@@ -15011,20 +20543,25 @@ static NSString *poolKey(NSUInteger length, MTLResourceOptions options)
     {
         buf = list.lastObject;
         [list removeLastObject];
+        _bufferPoolBytes -= buf.length;
     }
     os_unfair_lock_unlock(&_bufferPoolLock);
 
     return buf;
 }
 
-// the GPU may still read it until the work recorded so far is done
+// the GPU may still read it until the work recorded so far is done. Another
+// context of the share group may also have work reading it on its own queue,
+// which this one's completion says nothing about, so then it is only released.
 - (void) retireBuffer: (id<MTLBuffer>) buf
 {
-    if (buf == nil || _currentCommandBuffer == nil || _currentCommandBuffer.status > MTLCommandBufferStatusEnqueued)
+    if (buf == nil || _currentCommandBuffer == nil || _currentCommandBuffer.status > MTLCommandBufferStatusEnqueued ||
+        SHARED(context_count) > 1)
         return;
 
     __weak MGLRenderer *weakSelf = self;
 
+    _cbUsed = true;
     [_currentCommandBuffer addCompletedHandler: ^(id<MTLCommandBuffer> cb) {
         MGLRenderer *me = weakSelf;
 
@@ -15035,13 +20572,16 @@ static NSString *poolKey(NSUInteger length, MTLResourceOptions options)
         if (me->_bufferPool == nil)
             me->_bufferPool = [NSMutableDictionary dictionary];
 
-        NSString *key = poolKey(buf.length, buf.resourceOptions);
+        NSNumber *key = poolKey(buf.length, buf.resourceOptions);
         NSMutableArray<id<MTLBuffer>> *list = me->_bufferPool[key];
 
         if (list == nil)
             me->_bufferPool[key] = list = [NSMutableArray array];
-        if (list.count < MGL_BUFFER_POOL_DEPTH)
+        if (me->_bufferPoolBytes + buf.length <= MGL_BUFFER_POOL_BYTES)
+        {
             [list addObject: buf];
+            me->_bufferPoolBytes += buf.length;
+        }
         os_unfair_lock_unlock(&me->_bufferPoolLock);
     }];
 }
@@ -15054,9 +20594,17 @@ static NSString *poolKey(NSUInteger length, MTLResourceOptions options)
     if (fresh && keep)
         memcpy(fresh.contents, old.contents, old.length);
     else if (fresh == nil && old && keep)
+    {
         fresh = [_device newBufferWithBytes: old.contents length: old.length options: old.resourceOptions];
+        if (fresh)
+            ctx->stats.buffers_made++;
+    }
     else if (fresh == nil && old)
+    {
         fresh = [_device newBufferWithLength: old.length options: old.resourceOptions];
+        if (fresh)
+            ctx->stats.buffers_made++;
+    }
 
     if (fresh == nil)
     {
@@ -15068,9 +20616,52 @@ static NSString *poolKey(NSUInteger length, MTLResourceOptions options)
     [self retireBuffer: old];
     CFBridgingRelease(ptr->data.mtl_data);
     ptr->data.mtl_data = (void *)CFBridgingRetain(fresh);
+    ptr->data.mtl_length = fresh.length;
     ptr->data.buffer_data = (vm_address_t)fresh.contents;
 
-    ctx->state.dirty_bits |= DIRTY_BUFFER | DIRTY_BUFFER_BASE_STATE;
+    // the map holds the GL buffer, not the Metal one, so only the binders need
+    // to look again; the new Metal buffer differs from the one each slot holds
+    ptr->data.dirty_bits |= DIRTY_BUFFER_ADDR;
+    ctx->state.dirty_bits |= DIRTY_BUFFER;
+}
+
+// glBufferData on a buffer the GPU may still read: new storage of a bucketed
+// size from the pool, the old one back to the pool once the GPU is done
+static NSUInteger orphanLength(size_t size)
+{
+    NSUInteger n = (NSUInteger)16384;          // one Apple silicon page
+
+    while (n < size)
+        n <<= 1;
+
+    return n;
+}
+
+- (bool) orphanBuffer: (Buffer *) ptr size: (size_t) size
+{
+    // tracked hazards spelled out: it is the default, and the value a retired
+    // buffer's resourceOptions reports, which is what the pool is keyed by
+    MTLResourceOptions options = MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared |
+                                 MTLResourceHazardTrackingModeTracked;
+    NSUInteger length = orphanLength(size);
+    id<MTLBuffer> old = (__bridge id<MTLBuffer>)(ptr->data.mtl_data);
+    id<MTLBuffer> fresh = [self pooledBuffer: length options: options];
+
+    if (fresh == nil)
+    {
+        fresh = [_device newBufferWithLength: length options: options];
+        if (fresh == nil)
+            return false;
+        ctx->stats.buffers_made++;
+    }
+
+    [self retireBuffer: old];
+    CFBridgingRelease(ptr->data.mtl_data);
+    ptr->data.mtl_data = (void *)CFBridgingRetain(fresh);
+    ptr->data.mtl_length = fresh.length;
+    ptr->data.buffer_data = (vm_address_t)fresh.contents;
+    ptr->data.buffer_size = fresh.length;
+    return true;
 }
 
 // A write into a buffer the GPU may still be reading, done by the GPU in
@@ -15091,7 +20682,8 @@ static NSString *poolKey(NSUInteger length, MTLResourceOptions options)
 
     memcpy(src.contents, data, size);
 
-    id<MTLBlitCommandEncoder> blit = [self newBlitEncoder];
+    // buffer to buffer: a waiting clear is not in the way
+    id<MTLBlitCommandEncoder> blit = [self newBlitEncoderLeavingClears];
     [blit copyFromBuffer: src sourceOffset: 0 toBuffer: dst destinationOffset: offset size: size];
     [blit endEncoding];
 
@@ -15105,10 +20697,50 @@ bool mtlStageBufferWrite(GLMContext glm_ctx, Buffer *buf, size_t offset, size_t 
     }
 }
 
+// glCopyBufferSubData done by the GPU in command order: work recorded earlier
+// sees dst's old bytes, work recorded later the copy
+- (bool) copyBufferRange: (Buffer *) src offset: (size_t) src_off to: (Buffer *) dst offset: (size_t) dst_off
+                    size: (size_t) size
+{
+    // nothing recorded can use a buffer that has no Metal storage yet
+    if (dst->data.mtl_data == NULL)
+        [self bindMTLBuffer: dst];
+
+    id<MTLBuffer> s = (__bridge id<MTLBuffer>)src->data.mtl_data;
+    id<MTLBuffer> d = (__bridge id<MTLBuffer>)dst->data.mtl_data;
+
+    // blit copies on macOS move whole 4-byte words
+    if (s == nil || d == nil || size == 0 || (src_off | dst_off | size) & 3 ||
+        src_off + size > s.length || dst_off + size > d.length)
+        return false;
+
+    // buffer to buffer: a waiting clear is not in the way
+    id<MTLBlitCommandEncoder> blit = [self newBlitEncoderLeavingClears];
+    [blit copyFromBuffer: s sourceOffset: src_off toBuffer: d destinationOffset: dst_off size: size];
+    [blit endEncoding];
+
+    return true;
+}
+
+bool mtlCopyBufferRange(GLMContext glm_ctx, Buffer *src, size_t src_off, Buffer *dst, size_t dst_off, size_t size)
+{
+    @autoreleasepool {
+        return [(__bridge id) glm_ctx->mtl_funcs.mtlObj copyBufferRange: src offset: src_off to: dst offset: dst_off
+                                                                     size: size];
+    }
+}
+
 void mtlRenameBuffer(GLMContext glm_ctx, Buffer *buf, bool keep_contents)
 {
     @autoreleasepool {
         [(__bridge id) glm_ctx->mtl_funcs.mtlObj renameBuffer: buf keepContents: keep_contents];
+    }
+}
+
+bool mtlOrphanBuffer(GLMContext glm_ctx, Buffer *buf, size_t size)
+{
+    @autoreleasepool {
+        return [(__bridge id) glm_ctx->mtl_funcs.mtlObj orphanBuffer: buf size: size];
     }
 }
 
@@ -15177,6 +20809,12 @@ static MGLNativeFormat nativeFormatForMTL(MTLPixelFormat f)
 // does it. Anything reading an image back has to make that pass happen first.
 - (void) applyPendingClears
 {
+    [self applyPendingClearsKeepingPass: false];
+}
+
+// keep: the pass opened for the clear stays open for the draws that follow
+- (void) applyPendingClearsKeepingPass: (bool) keep
+{
     // a waiting glClear belongs to the framebuffer it was issued on, which a
     // DSA call may have swapped out for the moment
     if (_snapMask && ctx->state.clear_bitmask && !_applyingClears &&
@@ -15186,7 +20824,7 @@ static MGLNativeFormat nativeFormatForMTL(MTLPixelFormat f)
 
         ctx->state.framebuffer = ctx->state.clear_framebuffer;
         ctx->state.dirty_bits |= DIRTY_FBO;
-        [self applyPendingClears];
+        [self applyPendingClearsKeepingPass: false];
         ctx->state.framebuffer = bound;
         ctx->state.dirty_bits |= DIRTY_FBO;
     }
@@ -15211,18 +20849,27 @@ static MGLNativeFormat nativeFormatForMTL(MTLPixelFormat f)
     [self endRenderEncoding];
 
     if (_currentCommandBuffer == nil && [self newCommandBuffer] == false)
+    {
+        _applyingClears = false;
         return;
+    }
 
     _clearOnly = true;
-
-    if ([self newRenderEncoder])
-        [self endRenderEncoding];
-
+    bool opened = [self newRenderEncoder];
     _clearOnly = false;
     _applyingClears = false;
 
-    // the next draw builds its encoder, and binds everything on it, afresh
-    ctx->state.dirty_bits |= DIRTY_VAO | DIRTY_TEX | DIRTY_RENDER_STATE;
+    if (opened)
+    {
+        ctx->stats.clear_passes++;
+
+        // left open, the draws that follow on this framebuffer go on in it
+        if (!keep)
+            [self endRenderEncoding];
+    }
+
+    // the next draw binds everything afresh, on this encoder or a new one
+    [self invalidateEncoderBindings];
 }
 
 - (NSUInteger) readPlane
@@ -15288,58 +20935,65 @@ static MGLNativeFormat nativeFormatForMTL(MTLPixelFormat f)
             return nil;
         }
 
+        // glReadPixels, into memory or a pack buffer, and glCopyTex(Sub)Image
+        [self settleAtomicsOf: tex];
+
         return [self attachmentView: att texture: tex plane: &_readPlane];
     }
 
-    // default framebuffer: FRONT and BACK are the same surface here
-    GLenum rb = glm_ctx->state.read_buffer;
-
-    switch(rb)
+    // default framebuffer, depth or stencil: the window's own, whatever the
+    // read buffer (which only governs colour); both at once are packed into
+    // one image for the read
+    if (format == GL_DEPTH_COMPONENT || format == GL_STENCIL_INDEX || format == GL_DEPTH_STENCIL)
     {
-        case GL_FRONT: case GL_BACK:
-        case GL_FRONT_LEFT: case GL_FRONT_RIGHT:
-        case GL_BACK_LEFT: case GL_BACK_RIGHT:
-        case GL_COLOR_ATTACHMENT0:
-            break;
+        id<MTLTexture> depth = format != GL_STENCIL_INDEX ? [self defaultDepthStencil: false] : nil;
+        id<MTLTexture> stencil = format != GL_DEPTH_COMPONENT ? [self defaultDepthStencil: true] : nil;
 
-        case GL_NONE:
+        if ((format != GL_STENCIL_INDEX && depth == nil) || (format != GL_DEPTH_COMPONENT && stencil == nil))
+        {
             ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
             return nil;
+        }
 
-        default:
-            ctx->error_func(ctx, __FUNCTION__, GL_INVALID_ENUM);
+        if (format != GL_DEPTH_STENCIL || depth == stencil)
+            return depth ?: stencil;
+
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat: MTLPixelFormatDepth32Float_Stencil8
+                                                                                      width: depth.width
+                                                                                     height: depth.height
+                                                                                  mipmapped: NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+
+        id<MTLTexture> packed = [_device newTextureWithDescriptor: td];
+
+        [self applyPendingClears];
+        if (packed == nil ||
+            ![self fillMultisample: packed from: depth sx: 0 sy: 0 dx: 0 dy: 0 w: depth.width h: depth.height
+                             depth: true stencil: false] ||
+            ![self fillMultisample: packed from: stencil sx: 0 sy: 0 dx: 0 dy: 0 w: depth.width h: depth.height
+                             depth: false stencil: true])
+        {
+            ctx->error_func(ctx, __FUNCTION__, GL_OUT_OF_MEMORY);
             return nil;
+        }
+
+        return packed;
     }
 
-    // Read the surface the draw actually went to. newRenderEncoder sends FRONT
-    // to the drawable and everything else to a buffer it creates, so preferring
-    // the drawable here read a texture nothing had drawn into.
-    int slot = _BACK;
+    // default framebuffer: the buffer glReadBuffer names, which glReadBuffer
+    // only accepts if the window has it; NONE reads nothing
+    GLenum rb = glm_ctx->state.read_buffer;
+    int slot = [self defaultSlotFor: rb reading: true];
+    id<MTLTexture> t = slot < 0 ? nil : [self defaultBuffer: slot];
 
-    switch(rb)
-    {
-        case GL_FRONT: case GL_FRONT_LEFT: slot = _FRONT; break;
-        case GL_FRONT_RIGHT: slot = _FRONT_RIGHT; break;
-        case GL_BACK_LEFT: slot = _BACK_LEFT; break;
-        case GL_BACK_RIGHT: slot = _BACK_RIGHT; break;
-        default: slot = _BACK; break;
-    }
+    if (t && slot == _BACK)
+        [self payBackDebt];
 
-    (void)slot;
+    if (t == nil)
+        ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
 
-    // whatever the last pass drew into is the one surface this context has
-    if (_lastDefaultTarget != nil)
-        return _lastDefaultTarget;
-
-    if (_drawBuffers[_BACK].drawbuffer)
-        return _drawBuffers[_BACK].drawbuffer;
-
-    if (_drawBuffers[_FRONT].drawbuffer)
-        return _drawBuffers[_FRONT].drawbuffer;
-
-    ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
-
-    return nil;
+    return t;
 }
 
 static bool isCombinedDepthStencil(MTLPixelFormat f)
@@ -15389,7 +21043,9 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
                   options: MTLBlitOptionStencilFromDepthStencil];
     [blit endEncoding];
 
-    [_currentCommandBuffer commit];
+    [self commitCurrentCommandBuffer];
+    if (_currentCommandBuffer.status < MTLCommandBufferStatusCompleted)
+        ctx->stats.gpu_waits++;
     [_currentCommandBuffer waitUntilCompleted];
     _currentCommandBuffer = nil;
 
@@ -15594,10 +21250,7 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
 
     uint32_t r[4] = { (uint32_t)region.origin.x, (uint32_t)region.origin.y, (uint32_t)w, (uint32_t)h };
 
-    [self endRenderEncoding];
-    [self endComputeEncoding];
-
-    id<MTLComputeCommandEncoder> enc = [[self liveCommandBuffer] computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = [self newComputeEncoderLeavingClears];
 
     [enc setComputePipelineState: pso];
     [enc setTexture: view atIndex: 0];
@@ -15606,7 +21259,9 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
     [enc dispatchThreads: MTLSizeMake(w, h, 1) threadsPerThreadgroup: MTLSizeMake(8, 8, 1)];
     [enc endEncoding];
 
-    [_currentCommandBuffer commit];
+    [self commitCurrentCommandBuffer];
+    if (_currentCommandBuffer.status < MTLCommandBufferStatusCompleted)
+        ctx->stats.gpu_waits++;
     [_currentCommandBuffer waitUntilCompleted];
     _currentCommandBuffer = nil;
 
@@ -15615,6 +21270,40 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
         ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
 
     [self newCommandBuffer];
+}
+
+// One image of a level only the CPU copy holds -- a face, a layer, or a
+// slice of a 3D level -- in a texture of its own size, for reading back.
+- (id<MTLTexture>) textureOfCPUImage: (Texture *) tex level: (const TextureLevel *) lvl slice: (NSUInteger) slice
+                         pixelFormat: (MTLPixelFormat) pixelFormat
+{
+    const MGLFormatDesc *desc = mglFormatDesc(tex->internalformat);
+    NSUInteger bh = mglFormatIsCompressed(tex->internalformat) && desc && desc->block_h ? desc->block_h : 1;
+    bool rows_are_layers = tex->target == GL_TEXTURE_1D_ARRAY;
+    NSUInteger w = lvl->width ? lvl->width : 1;
+    NSUInteger h = rows_are_layers ? 1 : (lvl->height ? lvl->height : 1);
+    NSUInteger image = lvl->pitch * ((h + bh - 1) / bh);
+    // a cube map keeps each face apart, and lvl is already the face asked for
+    NSUInteger at = tex->target == GL_TEXTURE_CUBE_MAP ? 0 : slice;
+    NSUInteger images = rows_are_layers ? lvl->height : tex->target == GL_TEXTURE_CUBE_MAP ? 1 :
+                        (lvl->depth ? lvl->depth : 1);
+
+    if (lvl->data == 0 || lvl->pitch == 0 || at >= images || image * (at + 1) > lvl->data_size)
+        return nil;
+
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat: pixelFormat
+                                                                                  width: w height: h mipmapped: NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+
+    id<MTLTexture> one = [_device newTextureWithDescriptor: d];
+
+    if (one == nil ||
+        ![self uploadBytes: (const uint8_t *)lvl->data + image * at toTexture: one bytesPerRow: lvl->pitch
+                     slice: 0 level: 0 width: w height: h depth: 1])
+        return nil;
+
+    return one;
 }
 
 -(void) mtlGetTexImage:(GLMContext) glm_ctx tex: (Texture *)tex pixelBytes:(void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow format:(GLenum)format type:(GLenum)type fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
@@ -15639,6 +21328,32 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
         return;
     }
 
+    // A level the Metal texture has no room for -- of a size the chain does
+    // not have, or past its end -- is only in the CPU copy. It is read through
+    // a texture of its own size made from that copy.
+    if (!tex->view_of && tex->samples <= 1)
+    {
+        GLuint face = tex->target == GL_TEXTURE_CUBE_MAP ? (GLuint)slice : 0;
+        NSUInteger slots = tex->immutable_storage ? tex->mipmap_levels : MAX(tex->mipmap_levels, tex->level_slots);
+        const TextureLevel *lvl = face < _CUBE_MAP_MAX_FACE && tex->faces[face].levels && level < slots ?
+                                  &tex->faces[face].levels[level] : NULL;
+
+        if (lvl && lvl->complete && lvl->data && !levelFitsMetal(texture, tex, level, lvl))
+        {
+            id<MTLTexture> one = [self textureOfCPUImage: tex level: lvl slice: slice pixelFormat: texture.pixelFormat];
+
+            if (one == nil)
+            {
+                ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
+                return;
+            }
+
+            texture = one;
+            level = 0;
+            slice = 0;
+        }
+    }
+
     MGLNativeFormat nf = nativeFormatForMTL(texture.pixelFormat);
 
     if (nf == MGL_NF_UNKNOWN && mglFormatIsCompressed(tex->internalformat) &&
@@ -15658,8 +21373,12 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
     // A cast texture is a view, and shaders write the storage under it.
     // Metal orders work by the object it names, so a copy out of the view
     // does not wait for them; everything queued has to finish first.
+    // A copy out of a texture after image atomics on it is ordered after them
+    // (settleAtomicsOf:); the wait above covers that too.
     if (texture.parentTexture)
         [self flushCommandBuffer: true];
+    else
+        [self settleAtomicsOf: tex];
 
     NSUInteger w = region.size.width;
     NSUInteger h = region.size.height;
@@ -15712,7 +21431,9 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
 
         [blit endEncoding];
 
-        [_currentCommandBuffer commit];
+        [self commitCurrentCommandBuffer];
+        if (_currentCommandBuffer.status < MTLCommandBufferStatusCompleted)
+            ctx->stats.gpu_waits++;
         [_currentCommandBuffer waitUntilCompleted];
         _currentCommandBuffer = nil;
     }
@@ -15757,6 +21478,35 @@ void mtlReadPixelsEnd(GLMContext glm_ctx, void *handle, void *pixelBytes, GLuint
     }
 }
 
+// A read another context's renderer recorded: collected here, on the caller's
+// thread, once that renderer has sent the command buffer holding the copy.
+// Touches no renderer, so the owner may be busy elsewhere or destroyed.
+bool mtlReadPixelsCollect(GLMContext glm_ctx, void *handle, void *pixelBytes, GLuint bytesPerRow, GLenum format, GLenum type)
+{
+    @autoreleasepool {
+        MGLReadback *peek = (__bridge MGLReadback *)handle;
+        id<MTLCommandBuffer> cb = peek.commandBuffer;
+
+        if (cb && cb.status < MTLCommandBufferStatusCommitted)
+            return false;
+
+        MGLReadback *rb = CFBridgingRelease(handle);
+
+        if (cb && cb.status < MTLCommandBufferStatusCompleted)
+        {
+            glm_ctx->stats.gpu_waits++;
+            [cb waitUntilCompleted];
+        }
+
+        if (pixelBytes &&
+            !mglConvertPixels([rb.staging contents], rb.pitch, rb.native, pixelBytes, bytesPerRow, format, type,
+                              (GLsizei)rb.width, (GLsizei)rb.height, GL_FALSE))
+            glm_ctx->error_func(glm_ctx, __FUNCTION__, GL_INVALID_OPERATION);
+
+        return true;
+    }
+}
+
 static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat atomic)
 {
     MGLRenderer *r = (__bridge MGLRenderer *)glm_ctx->mtl_funcs.mtlObj;
@@ -15785,9 +21535,11 @@ void mtlGetTexImage(GLMContext glm_ctx, Texture *tex, void *pixelBytes, GLuint b
 
 #pragma mark C interface to mtlGenerateMipmaps
 
+static bool isDepthStencilPixelFormat(MTLPixelFormat f);
+
 -(void)mtlGenerateMipmaps:(GLMContext)glm_ctx forTexture:(Texture *) tex
 {
-    RETURN_ON_FAILURE([self processGLState: false]);
+    RETURN_ON_STATE_FAILURE([self processGLState: false]);
 
     // end encoding on current render encoder
     [self endRenderEncoding];
@@ -15802,12 +21554,73 @@ void mtlGetTexImage(GLMContext glm_ctx, Texture *tex, void *pixelBytes, GLuint b
     texture = (__bridge id<MTLTexture>)(tex->mtl_data);
     MTL_CHECK_RETURN(texture, GL_OUT_OF_MEMORY);
 
+    // Metal's mipmap blit takes only colour formats
+    if (isDepthStencilPixelFormat(texture.pixelFormat))
+    {
+        [self generateDepthMipmaps: texture base: tex->params.base_level max: tex->params.max_level];
+        return;
+    }
+
     // start blit encoder
     id<MTLBlitCommandEncoder> blitCommandEncoder;
     blitCommandEncoder = [self newBlitEncoder];
 
     [blitCommandEncoder generateMipmapsForTexture:texture];
     [blitCommandEncoder endEncoding];
+}
+
+static bool isDepthStencilPixelFormat(MTLPixelFormat f)
+{
+    // MGL never makes the 24-bit ones, which macOS has deprecated
+    return f == MTLPixelFormatDepth16Unorm || f == MTLPixelFormatDepth32Float || f == MTLPixelFormatStencil8 ||
+           f == MTLPixelFormatDepth32Float_Stencil8 || f == MTLPixelFormatX32_Stencil8;
+}
+
+// Each level of a depth texture from the one above, after the base level up
+// to the max level: a 2x2 box per layer into a scratch buffer, which a blit
+// copies into the level. Depth-stencil textures get their depth made and keep
+// their stencil levels as they are.
+- (void) generateDepthMipmaps: (id<MTLTexture>) texture base: (GLuint) base max: (GLuint) max
+{
+    MTLPixelFormat f = texture.pixelFormat;
+    bool cube = texture.textureType == MTLTextureTypeCube || texture.textureType == MTLTextureTypeCubeArray;
+    NSUInteger layers = texture.arrayLength * (cube ? 6 : 1);
+    bool unorm16 = f == MTLPixelFormatDepth16Unorm;
+    NSUInteger texel = unorm16 ? 2 : 4;
+    NSUInteger last = MIN((NSUInteger)max, texture.mipmapLevelCount - 1);
+
+    if ((f != MTLPixelFormatDepth32Float && f != MTLPixelFormatDepth32Float_Stencil8 && !unorm16) ||
+        texture.textureType == MTLTextureType3D || texture.sampleCount > 1)
+        return;
+
+    for (NSUInteger level = (NSUInteger)base + 1; level <= last; level++)
+    {
+        NSUInteger sw = MAX(texture.width >> (level - 1), 1), sh = MAX(texture.height >> (level - 1), 1);
+        NSUInteger w = MAX(texture.width >> level, 1), h = MAX(texture.height >> level, 1);
+        id<MTLTexture> above = [texture newTextureViewWithPixelFormat: f
+                                                          textureType: MTLTextureType2DArray
+                                                               levels: NSMakeRange(level - 1, 1)
+                                                               slices: NSMakeRange(0, layers)];
+        id<MTLBuffer> out = [_scratchPool bufferOfLength: w * h * layers * texel
+                                        forCommandBuffer: [self liveCommandBuffer]];
+        id<MTLComputeCommandEncoder> enc = above && out ? [self liveComputeEncoder] : nil;
+
+        if (enc == nil || ![_kernels encodeDownsampleDepth: enc from: above width: sw height: sh
+                                                         to: out width: w height: h layers: layers
+                                                    unorm16: unorm16])
+            return;
+
+        id<MTLBlitCommandEncoder> blit = [self newBlitEncoder];
+
+        for (NSUInteger z = 0; z < layers; z++)
+            [blit copyFromBuffer: out sourceOffset: z * w * h * texel sourceBytesPerRow: w * texel
+                     sourceBytesPerImage: w * h * texel sourceSize: MTLSizeMake(w, h, 1)
+                               toTexture: texture destinationSlice: z destinationLevel: level
+                       destinationOrigin: MTLOriginMake(0, 0, 0)
+                                 options: f == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil
+                                                                                   : MTLBlitOptionNone];
+        [blit endEncoding];
+    }
 }
 
 void mtlGenerateMipmaps(GLMContext glm_ctx, Texture *tex)
@@ -15861,6 +21674,187 @@ void mtlGenerateMipmaps(GLMContext glm_ctx, Texture *tex)
     return [self uploadTexRegion: tex face: face level: level x: x y: y z: z w: w h: h d: d texel: NULL];
 }
 
+// The slice of the Metal texture that layer l of a region starting at y, z lands in
+static NSUInteger regionSlice(Texture *tex, GLuint face, size_t y, size_t z, size_t l)
+{
+    switch (tex->target)
+    {
+        case GL_TEXTURE_1D_ARRAY: return y + l;
+        case GL_TEXTURE_2D_ARRAY: case GL_TEXTURE_CUBE_MAP_ARRAY: return z + l;
+        case GL_TEXTURE_CUBE_MAP: return face;
+        default: return 0;
+    }
+}
+
+// A region of a compressed level, whole blocks from the CPU copy copied into
+// the texture after the work already queued. The texture may hold another
+// format of the same blocks, as the original of a view of the other sRGB-ness
+// does: a blit moves the bytes as they are, so only the block layout has to
+// agree. A texture holding the pixels decoded is not written this way.
+-(bool) uploadCompressedRegion:(Texture *)tex face:(GLuint)face level:(GLuint)level
+                             x:(size_t)x y:(size_t)y z:(size_t)z w:(size_t)w h:(size_t)h d:(size_t)d
+{
+    TextureLevel *lvl = &tex->faces[face].levels[level];
+    id<MTLTexture> texture = (__bridge id<MTLTexture>)tex->mtl_data;
+    const MGLFormatDesc *desc = mglFormatDesc(tex->internalformat);
+    const MGLFormatDesc *held = mglFormatDescForMetal((uint16_t)texture.pixelFormat);
+
+    if (desc == NULL || held == NULL || desc->mtl_format == MTLPixelFormatInvalid ||
+        !mglFormatIsCompressed(held->gl_format) || held->block_w != desc->block_w ||
+        held->block_h != desc->block_h || held->bytes_per_block != desc->bytes_per_block ||
+        desc->block_w == 0 || desc->block_h == 0 || desc->bytes_per_block == 0 ||
+        tex->target == GL_TEXTURE_1D_ARRAY || lvl->data == 0 || lvl->width == 0 ||
+        level >= texture.mipmapLevelCount)
+        return false;
+
+    size_t bw = desc->block_w, bh = desc->block_h, bpb = desc->bytes_per_block;
+    size_t lw = lvl->width, lh = lvl->height ? lvl->height : 1;
+
+    // whole blocks, except where the region runs to the edge of the level
+    if (lvl->pitch != (lw + bw - 1) / bw * bpb || x % bw || y % bh || x + w > lw || y + h > lh ||
+        (w % bw && x + w != lw) || (h % bh && y + h != lh))
+        return false;
+
+    bool is3d = tex->target == GL_TEXTURE_3D;
+    bool slices_are_layers = tex->target == GL_TEXTURE_2D_ARRAY || tex->target == GL_TEXTURE_CUBE_MAP_ARRAY;
+    size_t layers = slices_are_layers ? (d ? d : 1) : 1;
+    size_t depth = is3d ? (d ? d : 1) : 1;
+    size_t row = (w + bw - 1) / bw * bpb;
+    size_t rows = (h + bh - 1) / bh;
+    size_t aligned = (row + 255) & ~(size_t)255;
+    size_t image = lvl->pitch * ((lh + bh - 1) / bh);
+
+    id<MTLBlitCommandEncoder> blit = [self pendingClearTouches: tex] ? [self newBlitEncoder] : [self newBlitEncoderLeavingClears];
+
+    if (blit == nil)
+        return false;
+
+    // Applying a clear first can make the texture again (an attached view in
+    // another format needs one Metal can view that way), so it is read only now
+    texture = (__bridge id<MTLTexture>)tex->mtl_data;
+    if (texture == nil || level >= texture.mipmapLevelCount)
+    {
+        [blit endEncoding];
+        return false;
+    }
+
+    id<MTLBuffer> staging = [_scratchPool bufferOfLength: aligned * rows * depth * layers
+                                        forCommandBuffer: _currentCommandBuffer];
+
+    if (staging == nil)
+    {
+        [blit endEncoding];
+        return false;
+    }
+
+    uint8_t *dst = (uint8_t *)staging.contents;
+    const uint8_t *base = (const uint8_t *)lvl->data;
+
+    for (size_t l = 0; l < layers; l++)
+        for (size_t s = 0; s < depth; s++)
+            for (size_t r = 0; r < rows; r++)
+                memcpy(dst + ((l * depth + s) * rows + r) * aligned,
+                       base + (slices_are_layers ? z + l : z + s) * image + (y / bh + r) * lvl->pitch + x / bw * bpb,
+                       row);
+
+    for (size_t l = 0; l < layers; l++)
+        [blit copyFromBuffer: staging
+                sourceOffset: l * depth * rows * aligned
+           sourceBytesPerRow: aligned
+         sourceBytesPerImage: aligned * rows
+                  sourceSize: MTLSizeMake(w, h, depth)
+                   toTexture: texture
+            destinationSlice: regionSlice(tex, face, y, z, l)
+            destinationLevel: level
+           destinationOrigin: MTLOriginMake(x, y, is3d ? z : 0)];
+
+    [blit endEncoding];
+
+    return true;
+}
+
+// A region of a packed depth-stencil level from the CPU copy, as the depth
+// and stencil planes Metal takes separately, after the work already queued
+-(bool) uploadDepthStencilRegion:(Texture *)tex face:(GLuint)face level:(GLuint)level
+                               x:(size_t)x y:(size_t)y z:(size_t)z w:(size_t)w h:(size_t)h d:(size_t)d
+{
+    TextureLevel *lvl = &tex->faces[face].levels[level];
+    id<MTLTexture> texture = (__bridge id<MTLTexture>)tex->mtl_data;
+
+    if (lvl->data == 0 || lvl->width == 0 || level >= texture.mipmapLevelCount ||
+        !mtlFormatIsDepth(texture.pixelFormat) || !mtlFormatIsStencil(texture.pixelFormat))
+        return false;
+
+    size_t px = lvl->pitch / lvl->width;
+
+    if ((px != 4 && px != 8) || lvl->pitch != px * lvl->width)
+        return false;
+
+    bool to_float = texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+    bool rows_are_layers = tex->target == GL_TEXTURE_1D_ARRAY;
+    bool slices_are_layers = tex->target == GL_TEXTURE_2D_ARRAY || tex->target == GL_TEXTURE_CUBE_MAP_ARRAY;
+    size_t layers = rows_are_layers ? h : slices_are_layers ? (d ? d : 1) : 1;
+    size_t rows = rows_are_layers ? 1 : h;
+    size_t image = lvl->pitch * (lvl->height ? lvl->height : 1);
+    size_t d_row = (w * 4 + 255) & ~(size_t)255;
+    size_t s_row = (w + 255) & ~(size_t)255;
+
+    id<MTLBlitCommandEncoder> blit = [self pendingClearTouches: tex] ? [self newBlitEncoder] : [self newBlitEncoderLeavingClears];
+
+    if (blit == nil)
+        return false;
+
+    // Applying a clear first can make the texture again (an attached view in
+    // another format needs one Metal can view that way), so it is read only now
+    texture = (__bridge id<MTLTexture>)tex->mtl_data;
+    if (texture == nil || level >= texture.mipmapLevelCount)
+    {
+        [blit endEncoding];
+        return false;
+    }
+
+    id<MTLBuffer> dbuf = [_scratchPool bufferOfLength: d_row * rows * layers forCommandBuffer: _currentCommandBuffer];
+    id<MTLBuffer> sbuf = [_scratchPool bufferOfLength: s_row * rows * layers forCommandBuffer: _currentCommandBuffer];
+
+    if (dbuf == nil || sbuf == nil)
+    {
+        [blit endEncoding];
+        return false;
+    }
+
+    const uint8_t *base = (const uint8_t *)lvl->data;
+
+    for (size_t l = 0; l < layers; l++)
+        for (size_t r = 0; r < rows; r++)
+        {
+            size_t src_y = rows_are_layers ? y + l : y + r;
+            size_t src_z = slices_are_layers ? z + l : z;
+
+            splitDepthStencilRow(base + src_z * image + src_y * lvl->pitch + x * px, px, to_float,
+                                 (uint8_t *)dbuf.contents + (l * rows + r) * d_row,
+                                 (uint8_t *)sbuf.contents + (l * rows + r) * s_row, w);
+        }
+
+    for (size_t l = 0; l < layers; l++)
+    {
+        NSUInteger slice = regionSlice(tex, face, y, z, l);
+        MTLOrigin origin = MTLOriginMake(x, rows_are_layers ? 0 : y, 0);
+
+        [blit copyFromBuffer: dbuf sourceOffset: l * rows * d_row sourceBytesPerRow: d_row
+         sourceBytesPerImage: d_row * rows sourceSize: MTLSizeMake(w, rows, 1)
+                   toTexture: texture destinationSlice: slice destinationLevel: level
+           destinationOrigin: origin options: MTLBlitOptionDepthFromDepthStencil];
+        [blit copyFromBuffer: sbuf sourceOffset: l * rows * s_row sourceBytesPerRow: s_row
+         sourceBytesPerImage: s_row * rows sourceSize: MTLSizeMake(w, rows, 1)
+                   toTexture: texture destinationSlice: slice destinationLevel: level
+           destinationOrigin: origin options: MTLBlitOptionStencilFromDepthStencil];
+    }
+
+    [blit endEncoding];
+
+    return true;
+}
+
 // From the CPU copy, or with texel set, that one value over the whole region
 -(bool) uploadTexRegion:(Texture *)tex face:(GLuint)face level:(GLuint)level
                       x:(size_t)x y:(size_t)y z:(size_t)z w:(size_t)w h:(size_t)h d:(size_t)d
@@ -15868,19 +21862,25 @@ void mtlGenerateMipmaps(GLMContext glm_ctx, Texture *tex)
 {
     if (tex->mtl_data == NULL || tex->view_of || tex->samples > 1 ||
         (tex->dirty_bits & (DIRTY_TEXTURE_LEVEL | DIRTY_TEXTURE_DATA)) ||
-        mglFormatIsCompressed(tex->internalformat) ||
         tex->faces[face].levels == NULL || w == 0 || h == 0)
         return false;
 
     TextureLevel *lvl = &tex->faces[face].levels[level];
     id<MTLTexture> texture = (__bridge id<MTLTexture>)tex->mtl_data;
 
-    // packed depth-stencil goes through uploadDepthStencil
+    // the region is inside the GL level; that has to be the Metal level
+    if (!levelFitsMetal(texture, tex, level, lvl))
+        return false;
+
+    if (mglFormatIsCompressed(tex->internalformat))
+        return [self uploadCompressedRegion: tex face: face level: level x: x y: y z: z w: w h: h d: d];
+
+    // packed depth-stencil goes to Metal as two planes
     if ((mglFormatCaps(tex->internalformat) & MGL_FMT_CAP_DS_ATT) &&
         texture.pixelFormat != MTLPixelFormatDepth16Unorm &&
         texture.pixelFormat != MTLPixelFormatDepth32Float &&
         texture.pixelFormat != MTLPixelFormatStencil8)
-        return false;
+        return [self uploadDepthStencilRegion: tex face: face level: level x: x y: y z: z w: w h: h d: d];
 
     if (lvl->data == 0 || lvl->pitch == 0 || lvl->width == 0 || level >= texture.mipmapLevelCount)
         return false;
@@ -15899,6 +21899,22 @@ void mtlGenerateMipmaps(GLMContext glm_ctx, Texture *tex)
     if (px == 0 || lvl->pitch != px * lvl->width)
         return false;
 
+    // first, so the staging below is tied to the command buffer the copy is in;
+    // a clear waiting for another image can wait on
+    id<MTLBlitCommandEncoder> blit = [self pendingClearTouches: tex] ? [self newBlitEncoder] : [self newBlitEncoderLeavingClears];
+
+    if (blit == nil)
+        return false;
+
+    // Applying a clear first can make the texture again (an attached view in
+    // another format needs one Metal can view that way), so it is read only now
+    texture = (__bridge id<MTLTexture>)tex->mtl_data;
+    if (texture == nil || level >= texture.mipmapLevelCount)
+    {
+        [blit endEncoding];
+        return false;
+    }
+
     id<MTLBuffer> staging;
 
     // a repeated texel lines up with the rows only when the row padding is whole texels
@@ -15906,11 +21922,15 @@ void mtlGenerateMipmaps(GLMContext glm_ctx, Texture *tex)
         staging = [self clearSource: texel size: px length: aligned * rows * depth * layers];
     else
     {
-        staging = [_device newBufferWithLength: aligned * rows * depth * layers
-                                       options: MTLResourceStorageModeShared];
+        // back to the pool when the command buffer the blit is in completes
+        staging = [_scratchPool bufferOfLength: aligned * rows * depth * layers
+                              forCommandBuffer: _currentCommandBuffer];
 
         if (staging == nil)
+        {
+            [blit endEncoding];
             return false;
+        }
 
         uint8_t *dst = (uint8_t *)staging.contents;
         const uint8_t *base = (const uint8_t *)lvl->data;
@@ -15928,12 +21948,10 @@ void mtlGenerateMipmaps(GLMContext glm_ctx, Texture *tex)
     }
 
     if (staging == nil)
+    {
+        [blit endEncoding];
         return false;
-
-    id<MTLBlitCommandEncoder> blit = [self newBlitEncoder];
-
-    if (blit == nil)
-        return false;
+    }
 
     for (size_t l = 0; l < layers; l++)
     {
@@ -15956,16 +21974,150 @@ void mtlGenerateMipmaps(GLMContext glm_ctx, Texture *tex)
     return true;
 }
 
-- (void) invalidateAttachments: (Framebuffer *) fbo mask: (GLuint) mask
+// glInvalidateFramebuffer named the window's back buffer (GL 4.6 17.4.4: its
+// contents become undefined): the next pass on BACK does not load it and, if
+// BACK owes the frame shown, that frame is not copied in.
+//
+// Callable at any time from the context's thread, whatever is bound: it
+// records that BACK's present contents are undefined, unless a pass drawing
+// into BACK is open, in which case it does nothing. That pass has chosen how
+// it loads, and draws that join it after the invalidate must be kept, so the
+// test is the open pass's attachments, never the draw binding (the window's
+// pass can still be open while an FBO is bound). Ignoring an invalidate is
+// always allowed: it only permits the contents to be discarded. Not for a
+// single-buffered window, whose COLOR is FRONT_LEFT (the caller filters it).
+- (void) noteBackInvalidated
 {
-    // a pass already open on it has chosen how it loads
-    _invalidFbo = (_currentRenderEncoder && ctx->state.framebuffer == fbo) ? NULL : fbo;
-    _invalidMask = mask;
+    id<MTLTexture> back = _drawBuffers[_BACK].drawbuffer;
+
+    if (_currentRenderEncoder && back)
+        for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+            if (_renderPassDescriptor.colorAttachments[i].texture == back)
+                return;
+    _backInvalid = true;
 }
 
-void mtlInvalidateAttachments(GLMContext glm_ctx, Framebuffer *fbo, GLuint mask)
+// Whether the area x, y, w, h covers all of a framebuffer object's
+// attachment, by the size of its image
+static bool areaCoversAttachment(FBOAttachment *a, int64_t x, int64_t y, int64_t w, int64_t h)
 {
-    [(__bridge id) glm_ctx->mtl_funcs.mtlObj invalidateAttachments: fbo mask: mask];
+    Texture *tex = a->textarget == GL_RENDERBUFFER ? (a->buf.rbo ? a->buf.rbo->tex : NULL) : a->buf.tex;
+    GLuint face = 0;
+
+    if (a->textarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && a->textarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z)
+        face = a->textarget - GL_TEXTURE_CUBE_MAP_POSITIVE_X;
+
+    if (tex == NULL || tex->faces[face].levels == NULL || a->level >= tex->mipmap_levels)
+        return false;
+
+    return x <= 0 && y <= 0 && x + w >= (int64_t)tex->faces[face].levels[a->level].width &&
+           y + h >= (int64_t)tex->faces[face].levels[a->level].height;
+}
+
+// GL 4.6 17.4.4: the contents named need not be kept. Every pass stores what
+// it has, so the only use made of it is that the next pass on fbo does not
+// load an attachment named whole. That must not cover a draw made after the
+// invalidation, so it waits only on a pass not yet open:
+//  - a draw now would go on in the open pass, whatever framebuffer that pass
+//    is on (the draw framebuffer is the pass's, and on the window so is the
+//    draw buffer): ignored, which GL allows. Acting on it would need to know
+//    whether anything draws after it. When the pass is on another
+//    framebuffer that may hold the same images, its later draws are kept.
+//    (New attachments of the draw framebuffer not yet taken up are not
+//    looked at: the invalidation is ignored then, which is safe);
+//  - otherwise the open pass, if any, ends here, as it would at the next
+//    draw, and the invalidation waits for the next pass. "Bind X;
+//    invalidate X; draw X" with Y's pass still open is the usual frame.
+//    Ending the pass here also keeps a rebinding of a framebuffer from
+//    carrying later draws into the old pass, which the invalidation would
+//    then discard at the next one.
+// Which pass is open is asked of the encoder, never of the bindings: an
+// invalidation may come through the read binding or by name. A waiting
+// invalidation named the images attached when it was made: the next draw
+// drops it if it takes up new attachments or draw buffers (processGLState),
+// a swap drops the window's (turnBackToFront:), and an attachment bound
+// since, or its framebuffer, is loaded after all (passBitsBoundSince:).
+- (void) invalidateAttachments: (Framebuffer *) fbo mask: (GLuint) mask x: (GLint) x y: (GLint) y w: (GLsizei) w h: (GLsizei) h
+{
+    bool back = false;
+
+    if (fbo)
+    {
+        for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+            if ((mask & (1u << i)) && !areaCoversAttachment(&fbo->color_attachments[i], x, y, w, h))
+                mask &= ~(1u << i);
+        if ((mask & MGL_INVALIDATE_DEPTH) && !areaCoversAttachment(&fbo->depth, x, y, w, h))
+            mask &= ~MGL_INVALIDATE_DEPTH;
+        if ((mask & MGL_INVALIDATE_STENCIL) && !areaCoversAttachment(&fbo->stencil, x, y, w, h))
+            mask &= ~MGL_INVALIDATE_STENCIL;
+    }
+    else
+    {
+        // the window's buffers are all its size
+        id<MTLTexture> t = _drawBuffers[_BACK].drawbuffer ?: _drawBuffers[_FRONT].drawbuffer;
+
+        if (t == nil || x > 0 || y > 0 || (int64_t)x + w < (int64_t)t.width || (int64_t)y + h < (int64_t)t.height)
+            mask = 0;
+
+        // BACK's colour, named whole (COLOR is BACK double-buffered, FRONT
+        // single-buffered, 17.4.4; a single-buffered window has no BACK to
+        // name), is the window's own: noteBackInvalidated below, whose flag a
+        // swap resets and a pass or blit into BACK clears. It leaves mask, so
+        // BACK has that one mechanism; FRONT, DEPTH and STENCIL stay here.
+        // Never for DEPTH, STENCIL or FRONT alone: the flag makes BACK
+        // undefined until it is written or swapped, which would discard the
+        // frame drawn so far (a_window_depth_invalidation_keeps_the_colour).
+        if (!ctx->present_on_flush)
+        {
+            back = (mask & (MGL_INVALIDATE_BACK | MGL_INVALIDATE_COLOR)) != 0;
+            mask &= ~(MGL_INVALIDATE_BACK | MGL_INVALIDATE_COLOR);
+        }
+        else
+            mask &= ~MGL_INVALIDATE_BACK;
+    }
+
+    if (mask == 0 && !back)
+        return;
+
+    // After the open pass is settled, so that the window's pass, open while
+    // no draw would continue it (an FBO bound for drawing), has ended and BACK
+    // is recorded; while a draw would continue a pass, the hook decides from
+    // that pass itself, as it ignores only a pass drawing into BACK.
+    if (_currentRenderEncoder)
+    {
+        bool continues = ctx->state.framebuffer == _encoderFramebuffer &&
+                         !(_encoderFramebuffer == NULL && STATE(default_draw_buffer) != _passDefaultDrawBuffer);
+
+        if (continues)
+        {
+            if (back)
+                [self noteBackInvalidated];
+            return;
+        }
+
+        [self endRenderEncoding];
+    }
+
+    if (back)
+        [self noteBackInvalidated];
+    if (mask == 0)
+        return;
+
+    // a second invalidation of the same framebuffer adds to the first, which
+    // keeps the first's time: a bind between them spares what it bound
+    if (!(_invalidPending && _invalidFbo == fbo))
+    {
+        _invalidMask = 0;
+        _invalidSince = mglBindClockNow();
+    }
+    _invalidFbo = fbo;
+    _invalidMask |= mask;
+    _invalidPending = true;
+}
+
+void mtlInvalidateAttachments(GLMContext glm_ctx, Framebuffer *fbo, GLuint mask, GLint x, GLint y, GLsizei w, GLsizei h)
+{
+    [(__bridge id) glm_ctx->mtl_funcs.mtlObj invalidateAttachments: fbo mask: mask x: x y: y w: w h: h];
 }
 
 bool mtlClearTexRegion(GLMContext glm_ctx, Texture *tex, GLuint face, GLuint level,
@@ -16021,9 +22173,17 @@ bool mtlUpdateTexRegion(GLMContext glm_ctx, Texture *tex, GLuint face, GLuint le
     // end encoding on current render encoder
     [self endRenderEncoding];
 
-    // start blit encoder
+    // start blit encoder; a clear waiting for another image can wait on
     id<MTLBlitCommandEncoder> blitCommandEncoder;
-    blitCommandEncoder = [self newBlitEncoder];
+    blitCommandEncoder = [self pendingClearTouches: tex] ? [self newBlitEncoder] : [self newBlitEncoderLeavingClears];
+
+    // applying a clear first can make the texture again
+    texture = (__bridge id<MTLTexture>)(tex->mtl_data);
+    if (texture == nil)
+    {
+        [blitCommandEncoder endEncoding];
+        return;
+    }
 
     [blitCommandEncoder copyFromBuffer:buffer sourceOffset:src_offset sourceBytesPerRow:src_pitch sourceBytesPerImage:src_image_size sourceSize:MTLSizeMake(width, height, depth) toTexture:texture destinationSlice:zoffset destinationLevel:level destinationOrigin:MTLOriginMake(xoffset, yoffset, 0)
                                 options:MTLBlitOptionNone];
@@ -16039,6 +22199,9 @@ void mtlTexSubImage(GLMContext glm_ctx, Texture *tex, Buffer *buf, size_t src_of
 }
 
 #pragma mark utility functions for draw commands
+// Flat inputs take Metal's provoking vertex, a primitive's first: core contexts
+// use the first-vertex convention whatever glProvokingVertex says (compat_draw.c
+// reorders for the last-vertex one).
 MTLPrimitiveType getMTLPrimitiveType(GLenum mode)
 {
     const GLuint err = 0xFFFFFFFF;
@@ -16081,6 +22244,8 @@ MTLPrimitiveType getMTLPrimitiveType(GLenum mode);
 // Expanding them into an indexed draw here keeps every draw entry point a
 // two-line change instead of eighteen copies of the same logic.
 // Returns true when the draw was handled or refused; false means carry on normally.
+// The CPU copy is current here only because indicesReadOnCPU (draw_buffers.c)
+// covers this reader; a new CPU index reader must extend it.
 - (bool) expandDraw:(GLenum)mode
               count:(GLsizei)count
                type:(GLenum)type
@@ -16116,7 +22281,7 @@ MTLPrimitiveType getMTLPrimitiveType(GLenum mode);
         : primitive_expand_arrays(_primitiveExpander, ctx, mode, count);
 
     // GL_PATCHES with no tessellation stage, or a mode we could not build
-    if (ex.mtlType == 0)
+    if (ex.refused)
     {
         ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
 
@@ -16320,6 +22485,27 @@ static bool drawRunsStages(GLMContext ctx)
     return p && (mglProgramHasGeometry(p) || p->tess.active);
 }
 
+
+// Metal restarts strips only, so an indirect draw of a point, line or
+// triangle list goes one command at a time through the direct draws, which
+// cut the list at its restarts, but only when the element buffer may hold
+// the restart index: the scan is kept until the CPU changes the buffer, and
+// a draw with restart off, or of another mode, does not get this far.
+static bool indirectListRestarts(GLMContext ctx, GLenum mode, GLenum type)
+{
+    if (mode != GL_POINTS && mode != GL_LINES && mode != GL_TRIANGLES)
+        return false;
+    if (!ctx->state.caps.primitive_restart && !ctx->state.caps.primitive_restart_fixed_index)
+        return false;
+
+    Buffer *eb = getElementBuffer(ctx);
+
+    if (eb == NULL || eb->size <= 0)
+        return false;
+
+    return primitive_buffer_holds_restart(ctx, type);
+}
+
 // The indirect draws record through the direct ones, which set up the capture
 static bool feedbackRecording(GLMContext ctx)
 {
@@ -16338,7 +22524,7 @@ static bool feedbackRecording(GLMContext ctx)
                                MAX(p->mesh.mesh_size[2], 1u));
 
     _drawTopology = MTLPrimitiveTopologyClassTriangle;
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
     [self bindDrawID: draw];
 
     if (indirect < 0)
@@ -16383,7 +22569,8 @@ void mtlDrawMeshTasks(GLMContext glm_ctx, GLuint x, GLuint y, GLuint z, GLintptr
     [self countDrawnPrimitives: mode count: count instances: 1];
     [self setDrawTopologyForMode: mode];
     if ([self processGLState: true] == false) {
-        MGL_NSERR(@"MGL ERROR: mtlDrawArrays - processGLState failed, aborting");
+        if ([self stateFailedIn: __FUNCTION__ line: __LINE__])
+            MGL_NSERR(@"MGL ERROR: mtlDrawArrays - processGLState failed, aborting");
         return; // Early return instead of continuing with invalid state
     }
 
@@ -16406,8 +22593,6 @@ void mtlDrawMeshTasks(GLMContext glm_ctx, GLuint x, GLuint y, GLuint z, GLintptr
     if ([self drawTessellated: count first: first instances: 1])
         return;
 
-    if ([self drawCulled: mode count: count first: first instances: 1 indices: NULL])
-        return;
 
     if ([self expandDraw:mode count:count type:0 indices:NULL instanceCount:1 baseVertex:first baseInstance:0])
         return;
@@ -16488,7 +22673,7 @@ static bool drawReadsIndices(GLMContext ctx, GLenum mode)
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: 1 basevertex: 0];
     [self countDrawnPrimitives: mode count: count instances: 1];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: 0 instances: 1];
@@ -16500,8 +22685,6 @@ static bool drawReadsIndices(GLMContext ctx, GLenum mode)
     if ([self drawGeometry: mode count: count first: 0 instances: 1 indices: &src])
         return;
 
-    if ([self drawCulled: mode count: count first: 0 instances: 1 indices: &src])
-        return;
 
     if ([self drawTessellatedIndexed: count first: 0 instances: 1 from: &src])
         return;
@@ -16544,7 +22727,7 @@ void mtlDrawElements(GLMContext glm_ctx, GLenum mode, GLsizei count, GLenum type
     [self updateTransformFeedbackUniforms: 0 count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: 1 basevertex: 0];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: 0 instances: 1];
@@ -16556,8 +22739,6 @@ void mtlDrawElements(GLMContext glm_ctx, GLenum mode, GLsizei count, GLenum type
     if ([self drawGeometry: mode count: count first: 0 instances: 1 indices: &src])
         return;
 
-    if ([self drawCulled: mode count: count first: 0 instances: 1 indices: &src])
-        return;
 
     if ([self drawTessellatedIndexed: count first: 0 instances: 1 from: &src])
         return;
@@ -16600,7 +22781,7 @@ void mtlDrawRangeElements(GLMContext glm_ctx, GLenum mode, GLuint start, GLuint 
     [self prepareFeedbackGather: mode count: count instances: instancecount basevertex: first indexed: false];
     [self countDrawnPrimitives: mode count: count instances: instancecount];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: first instances: instancecount];
@@ -16614,6 +22795,7 @@ void mtlDrawRangeElements(GLMContext glm_ctx, GLenum mode, GLuint start, GLuint 
 
     if ([self drawTessellated: count first: first instances: instancecount])
         return;
+
 
     if ([self expandDraw:mode count:count type:0 indices:NULL instanceCount:instancecount baseVertex:first baseInstance:0])
         return;
@@ -16645,7 +22827,7 @@ void mtlDrawArraysInstanced(GLMContext glm_ctx, GLenum mode, GLint first, GLsize
     [self updateTransformFeedbackUniforms: 0 count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: instancecount basevertex: 0];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: 0 instances: instancecount];
@@ -16659,6 +22841,7 @@ void mtlDrawArraysInstanced(GLMContext glm_ctx, GLenum mode, GLint first, GLsize
 
     if ([self drawTessellatedIndexed: count first: 0 instances: instancecount from: &src])
         return;
+
 
     if ([self expandDraw:mode count:count type:type indices:indices instanceCount:instancecount baseVertex:0 baseInstance:0])
         return;
@@ -16702,7 +22885,7 @@ void mtlDrawElementsInstanced(GLMContext glm_ctx, GLenum mode, GLsizei count, GL
     [self updateTransformFeedbackUniforms: basevertex count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: 1 basevertex: basevertex];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: basevertex instances: 1];
@@ -16714,8 +22897,6 @@ void mtlDrawElementsInstanced(GLMContext glm_ctx, GLenum mode, GLsizei count, GL
     if ([self drawGeometry: mode count: count first: basevertex instances: 1 indices: &src])
         return;
 
-    if ([self drawCulled: mode count: count first: basevertex instances: 1 indices: &src])
-        return;
 
     if ([self drawTessellatedIndexed: count first: basevertex instances: 1 from: &src])
         return;
@@ -16756,7 +22937,7 @@ void mtlDrawElementsBaseVertex(GLMContext glm_ctx, GLenum mode, GLsizei count, G
     [self updateTransformFeedbackUniforms: basevertex count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: 1 basevertex: basevertex];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: basevertex instances: 1];
@@ -16768,8 +22949,6 @@ void mtlDrawElementsBaseVertex(GLMContext glm_ctx, GLenum mode, GLsizei count, G
     if ([self drawGeometry: mode count: count first: basevertex instances: 1 indices: &src])
         return;
 
-    if ([self drawCulled: mode count: count first: basevertex instances: 1 indices: &src])
-        return;
 
     if ([self drawTessellatedIndexed: count first: basevertex instances: 1 from: &src])
         return;
@@ -16815,7 +22994,7 @@ void mtlDrawRangeElementsBaseVertex(GLMContext glm_ctx, GLenum mode, GLuint star
     [self updateTransformFeedbackUniforms: basevertex count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: instancecount basevertex: basevertex];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: basevertex instances: instancecount];
@@ -16829,6 +23008,7 @@ void mtlDrawRangeElementsBaseVertex(GLMContext glm_ctx, GLenum mode, GLuint star
 
     if ([self drawTessellatedIndexed: count first: basevertex instances: instancecount from: &src])
         return;
+
 
     if ([self expandDraw:mode count:(GLsizei)count type:type indices:indices instanceCount:instancecount baseVertex:basevertex baseInstance:0])
         return;
@@ -16863,11 +23043,11 @@ void mtlDrawElementsInstancedBaseVertex(GLMContext glm_ctx, GLenum mode, GLsizei
 
     MTL_CHECK_RETURN_FALSE(buf, GL_INVALID_OPERATION);
     MTL_CHECK_RETURN_FALSE(offset + size <= (size_t)buf->size, GL_INVALID_OPERATION);
-
-    if (buf->data.mtl_data)
-        [self flushCommandBuffer: true];
-
     MTL_CHECK_RETURN_FALSE(buf->data.buffer_data, GL_INVALID_OPERATION);
+
+    // the CPU's copy holds what the CPU wrote; only GPU writes still to land
+    // are waited for
+    mglBufferCPUReadRange(ctx, buf, offset, offset + size);
 
     memcpy(out, (const uint8_t *)buf->data.buffer_data + offset, size);
 
@@ -16891,7 +23071,7 @@ void mtlDrawElementsInstancedBaseVertex(GLMContext glm_ctx, GLenum mode, GLsizei
     }
 
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
 
@@ -16921,7 +23101,8 @@ void mtlDrawArraysIndirect(GLMContext glm_ctx, GLenum mode, const void *indirect
     MTLPrimitiveType primitiveType;
     MGLIndexSource src;
 
-    if (primitive_mode_needs_expand(mode) || drawRunsStages(ctx) || feedbackRecording(ctx))
+    if (primitive_mode_needs_expand(mode) || drawRunsStages(ctx) || feedbackRecording(ctx) ||
+        indirectListRestarts(ctx, mode, type))
     {
         DrawElementsIndirectCommand cmd;
         GLuint index_size = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
@@ -16940,7 +23121,7 @@ void mtlDrawArraysIndirect(GLMContext glm_ctx, GLenum mode, const void *indirect
         return;
 
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
 
@@ -16988,7 +23169,7 @@ void mtlDrawElementsIndirect(GLMContext glm_ctx, GLenum mode, GLenum type, const
     [self updateTransformFeedbackUniforms: first count: count];
     [self prepareFeedbackGather: mode count: count instances: instancecount basevertex: first indexed: false];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: first instances: instancecount];
@@ -16996,6 +23177,7 @@ void mtlDrawElementsIndirect(GLMContext glm_ctx, GLenum mode, GLenum type, const
         if (ctx->state.transform_feedback)
             ctx->state.transform_feedback->vertices_recorded += recorded;
     }
+
 
     if ([self expandDraw:mode count:count type:0 indices:NULL instanceCount:instancecount baseVertex:first baseInstance:baseinstance])
         return;
@@ -17036,7 +23218,7 @@ void mtlDrawArraysInstancedBaseInstance(GLMContext glm_ctx, GLenum mode, GLint f
     [self updateTransformFeedbackUniforms: 0 count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: instancecount basevertex: 0];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: 0 instances: instancecount];
@@ -17044,6 +23226,7 @@ void mtlDrawArraysInstancedBaseInstance(GLMContext glm_ctx, GLenum mode, GLint f
         if (ctx->state.transform_feedback)
             ctx->state.transform_feedback->vertices_recorded += recorded;
     }
+
 
     if ([self expandDraw:mode count:count type:type indices:indices instanceCount:instancecount baseVertex:0 baseInstance:baseinstance])
         return;
@@ -17096,7 +23279,7 @@ void mtlDrawElementsInstancedBaseInstance(GLMContext glm_ctx, GLenum mode, GLsiz
     [self updateTransformFeedbackUniforms: basevertex count: count];
     [self prepareFeedbackGather: mode count: count instances: instancecount basevertex: basevertex];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: basevertex instances: instancecount];
@@ -17104,6 +23287,7 @@ void mtlDrawElementsInstancedBaseInstance(GLMContext glm_ctx, GLenum mode, GLsiz
         if (ctx->state.transform_feedback)
             ctx->state.transform_feedback->vertices_recorded += recorded;
     }
+
 
     if ([self expandDraw:mode count:count type:type indices:indices instanceCount:instancecount
               baseVertex:basevertex baseInstance:baseinstance])
@@ -17143,6 +23327,8 @@ void mtlDrawElementsInstancedBaseVertexBaseInstance(GLMContext glm_ctx, GLenum m
     {
         for (GLsizei i = 0; i < drawcount; i++)
         {
+            if (count[i] <= 0)
+                continue;
             _multiDrawIndex = (uint32_t)i;
             [self mtlDrawArrays: glm_ctx mode: mode first: first[i] count: count[i]];
         }
@@ -17151,12 +23337,16 @@ void mtlDrawElementsInstancedBaseVertexBaseInstance(GLMContext glm_ctx, GLenum m
     }
 
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
 
     for(int i=0; i<drawcount; i++)
     {
+        // a draw of no vertices draws nothing, and Metal refuses a count of 0
+        if (count[i] <= 0)
+            continue;
+
         [self bindDrawID: (uint32_t)i];
 
          if ([self expandDraw:mode count:count[i] type:0 indices:NULL instanceCount:1 baseVertex:first[i] baseInstance:0])
@@ -17176,8 +23366,9 @@ void mtlMultiDrawArrays(GLMContext glm_ctx, GLenum mode, const GLint *first, con
 }
 
 
-// Tessellation, a geometry stage and transform feedback live in the single
-// draw paths, so a multi-draw goes through them one draw at a time.
+// Tessellation, a geometry stage (which cull distances are drawn through too)
+// and transform feedback live in the single draw paths, so a multi-draw goes
+// through them one draw at a time.
 - (bool) multiDrawOneByOne
 {
     Program *p = ctx->state.program;
@@ -17198,6 +23389,8 @@ void mtlMultiDrawArrays(GLMContext glm_ctx, GLenum mode, const GLint *first, con
         _gsBatchPipelinesBuilt = false;
         for (GLsizei i = 0; i < drawcount; i++)
         {
+            if (count[i] <= 0)
+                continue;
             _multiDrawIndex = (uint32_t)i;
             [self mtlDrawElements: glm_ctx mode: mode count: count[i] type: type indices: indices[i]];
         }
@@ -17212,7 +23405,7 @@ void mtlMultiDrawArrays(GLMContext glm_ctx, GLenum mode, const GLint *first, con
         return;
 
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
 
@@ -17221,6 +23414,10 @@ void mtlMultiDrawArrays(GLMContext glm_ctx, GLenum mode, const GLint *first, con
 
     for(int i=0; i<drawcount; i++)
     {
+        // a draw of no vertices draws nothing, and Metal refuses a count of 0
+        if (count[i] <= 0)
+            continue;
+
         [self bindDrawID: (uint32_t)i];
 
         size_t offset;
@@ -17258,6 +23455,8 @@ void mtlMultiDrawElements(GLMContext glm_ctx, GLenum mode, const GLsizei *count,
         _gsBatchPipelinesBuilt = false;
         for (GLsizei i = 0; i < drawcount; i++)
         {
+            if (count[i] <= 0)
+                continue;
             _multiDrawIndex = (uint32_t)i;
             [self mtlDrawElementsBaseVertex: glm_ctx mode: mode count: count[i] type: type indices: indices[i]
                                  basevertex: basevertex ? basevertex[i] : 0];
@@ -17273,7 +23472,7 @@ void mtlMultiDrawElements(GLMContext glm_ctx, GLenum mode, const GLsizei *count,
         return;
 
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
 
@@ -17283,6 +23482,10 @@ void mtlMultiDrawElements(GLMContext glm_ctx, GLenum mode, const GLsizei *count,
 
     for(int i=0; i<drawcount; i++)
     {
+        // a draw of no vertices draws nothing, and Metal refuses a count of 0
+        if (count[i] <= 0)
+            continue;
+
         [self bindDrawID: (uint32_t)i];
 
         size_t offset;
@@ -17317,18 +23520,21 @@ void mtlMultiDrawElementsBaseVertex(GLMContext glm_ctx, GLenum mode, const GLsiz
     {
         size_t step = stride ? (size_t)stride : sizeof(DrawArraysIndirectCommand);
 
+        // each command is a draw of its own, which binds its number on
+        // whichever encoders its passes make
         for (GLsizei i = 0; i < drawcount; i++)
         {
-            [self bindDrawID: (uint32_t)i];
+            _multiDrawIndex = (uint32_t)i;
             [self mtlDrawArraysIndirect: glm_ctx mode: mode
                                indirect: (const void *)((uintptr_t)indirect + (size_t)i * step)];
         }
 
+        _multiDrawIndex = 0;
         return;
     }
 
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
 
@@ -17370,17 +23576,21 @@ void mtlMultiDrawArraysIndirect(GLMContext glm_ctx, GLenum mode, const void *ind
     MTLPrimitiveType primitiveType;
     MGLIndexSource src;
 
-    if (primitive_mode_needs_expand(mode) || drawRunsStages(ctx) || feedbackRecording(ctx))
+    if (primitive_mode_needs_expand(mode) || drawRunsStages(ctx) || feedbackRecording(ctx) ||
+        indirectListRestarts(ctx, mode, type))
     {
         size_t step = stride ? (size_t)stride : sizeof(DrawElementsIndirectCommand);
 
+        // each command is a draw of its own, which binds its number on
+        // whichever encoders its passes make
         for (GLsizei i = 0; i < drawcount; i++)
         {
-            [self bindDrawID: (uint32_t)i];
+            _multiDrawIndex = (uint32_t)i;
             [self mtlDrawElementsIndirect: glm_ctx mode: mode type: type
                                  indirect: (const void *)((uintptr_t)indirect + (size_t)i * step)];
         }
 
+        _multiDrawIndex = 0;
         return;
     }
 
@@ -17388,7 +23598,7 @@ void mtlMultiDrawArraysIndirect(GLMContext glm_ctx, GLenum mode, const void *ind
         return;
 
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
 
@@ -17453,6 +23663,7 @@ void mtlMultiDrawElementsIndirect(GLMContext glm_ctx, GLenum mode, GLenum type, 
     glm_ctx->mtl_funcs.mtlDeleteMTLObj = mtlDeleteMTLObj;
 
     glm_ctx->mtl_funcs.mtlGetSync = mtlGetSync;
+    glm_ctx->mtl_funcs.mtlSyncUnsent = mtlSyncUnsent;
     glm_ctx->mtl_funcs.mtlWaitForSync = mtlWaitForSync;
     glm_ctx->mtl_funcs.mtlForgetSync = mtlForgetSync;
     glm_ctx->mtl_funcs.mtlPushDebugGroup = mtlPushDebugGroup;
@@ -17463,13 +23674,16 @@ void mtlMultiDrawElementsIndirect(GLMContext glm_ctx, GLenum mode, GLenum type, 
     glm_ctx->mtl_funcs.mtlQueryResult = mtlQueryResult;
     glm_ctx->mtl_funcs.mtlFlush = mtlFlush;
     glm_ctx->mtl_funcs.mtlApplyPendingClears = mtlApplyPendingClears;
+    glm_ctx->mtl_funcs.mtlCommitWork = mtlCommitWork;
     glm_ctx->mtl_funcs.mtlSwapBuffers = mtlSwapBuffers;
     glm_ctx->mtl_funcs.mtlClearBuffer = mtlClearBuffer;
     glm_ctx->mtl_funcs.mtlBlitFramebuffer = mtlBlitFramebuffer;
 
     glm_ctx->mtl_funcs.mtlBufferSubData = mtlBufferSubData;
     glm_ctx->mtl_funcs.mtlRenameBuffer = mtlRenameBuffer;
+    glm_ctx->mtl_funcs.mtlOrphanBuffer = mtlOrphanBuffer;
     glm_ctx->mtl_funcs.mtlStageBufferWrite = mtlStageBufferWrite;
+    glm_ctx->mtl_funcs.mtlCopyBufferRange = mtlCopyBufferRange;
     glm_ctx->mtl_funcs.mtlMapUnmapBuffer = mtlMapUnmapBuffer;
     glm_ctx->mtl_funcs.mtlFlushBufferRange = mtlFlushBufferRange;
 
@@ -17483,6 +23697,7 @@ void mtlMultiDrawElementsIndirect(GLMContext glm_ctx, GLenum mode, GLenum type, 
     glm_ctx->mtl_funcs.mtlReadPixels = mtlReadPixels;
     glm_ctx->mtl_funcs.mtlReadPixelsBegin = mtlReadPixelsBegin;
     glm_ctx->mtl_funcs.mtlReadPixelsEnd = mtlReadPixelsEnd;
+    glm_ctx->mtl_funcs.mtlReadPixelsCollect = mtlReadPixelsCollect;
     glm_ctx->mtl_funcs.mtlGetTexImage = mtlGetTexImage;
     glm_ctx->mtl_funcs.mtlAllowFormatViews = mtlAllowFormatViews;
     
@@ -17492,6 +23707,7 @@ void mtlMultiDrawElementsIndirect(GLMContext glm_ctx, GLenum mode, GLenum type, 
     glm_ctx->mtl_funcs.mtlRefreshTexture = mtlRefreshTexture;
     glm_ctx->mtl_funcs.mtlClearTexRegion = mtlClearTexRegion;
     glm_ctx->mtl_funcs.mtlInvalidateAttachments = mtlInvalidateAttachments;
+    glm_ctx->mtl_funcs.mtlSetSurfaceOpaque = mtlSetSurfaceOpaque;
 
     glm_ctx->mtl_funcs.mtlDrawArrays = mtlDrawArrays;
     glm_ctx->mtl_funcs.mtlDrawElements = mtlDrawElements;
@@ -17621,6 +23837,40 @@ static CGFloat viewScale(NSView *view)
     return scale < 1.0 ? 1.0 : scale;
 }
 
+// GL surfaces on macOS are opaque unless the application asks for one that
+// is not: kCGLCPSurfaceOpacity 0 through CGL or NSOpenGL, or a window it made
+// non-opaque (GLFW_TRANSPARENT_FRAMEBUFFER and SDL_WINDOW_TRANSPARENT both make
+// the NSWindow so). Alpha in an opaque surface does not show the desktop
+// through. An opaque layer is also what lets a full-screen window go to the
+// display directly instead of through the window server's compositor.
+// Main thread: it asks AppKit about the window.
+- (void) updateLayerOpacity
+{
+    if (_layer == nil)
+        return;
+
+    NSWindow *w = [_view window];
+    BOOL opaque = !_surfaceTransparent && (w == nil || [w isOpaque]);
+
+    if (_layer.opaque == opaque)
+        return;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions: YES];
+    _layer.opaque = opaque;
+    [CATransaction commit];
+}
+
+- (void) mtlSetSurfaceOpaque: (bool) opaque
+{
+    _surfaceTransparent = !opaque;
+
+    if ([NSThread isMainThread])
+        [self updateLayerOpacity];
+    else
+        dispatch_async(dispatch_get_main_queue(), ^{ [self updateLayerOpacity]; });
+}
+
 // Moves the window's layer to another view, as NSOpenGLContext's setView
 // does. Needs the main thread, like any AppKit view change.
 - (void) mtlSetView: (NSView *) view
@@ -17660,12 +23910,27 @@ static CGFloat viewScale(NSView *view)
         [view setLayerContentsRedrawPolicy: NSViewLayerContentsRedrawDuringViewResize];
     }
     [CATransaction commit];
+    [self updateLayerOpacity];
 
     if (ctx->mtl_funcs.mtlView)
         CFBridgingRelease(ctx->mtl_funcs.mtlView);
     ctx->mtl_funcs.mtlView = view ? (void *)CFBridgingRetain(view) : NULL;
 
     [self syncLayerSize];
+}
+
+// The default framebuffer's size in pixels: the drawable's, or less under
+// MGL_RENDER_SCALE, where the frame is upscaled into the drawable as it is
+// shown (showFrame:in:). The windowing layer reports the same size to the
+// application (MGLscaleFramebufferSize).
+static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
+{
+    return CGSizeMake(mglRenderScaled(c, (int)drawable.width), mglRenderScaled(c, (int)drawable.height));
+}
+
+- (CGSize) defaultFramebufferSize
+{
+    return framebufferSizeFor(ctx, _layer.drawableSize);
 }
 
 // setting drawableSize by hand stops CAMetalLayer tracking the view, so do it here
@@ -17793,6 +24058,27 @@ static CGFloat viewScale(NSView *view)
 {
     ctx = glm_ctx;
 
+    // the buffer slot shadows, in a block of their own
+    {
+        size_t slots = 2 * sizeof _slotShadow[0], sizes = 2 * sizeof _sizesShadow[0];
+        size_t tables = 2 * sizeof _tableShadow[0];
+        uint8_t *store = calloc(1, slots + sizes + tables + sizeof(MGLTexShadow) + sizeof(MGLRenderStateShadow) +
+                                   sizeof(MGLPipelineMemo));
+
+        if (store == NULL)
+        {
+            MGL_NSERR(@"MGL ERROR: no memory for the buffer slot shadows");
+            return;
+        }
+        _shadowStore = store;
+        _slotShadow = (void *)store;
+        _sizesShadow = (void *)(store + slots);
+        _tableShadow = (void *)(store + slots + sizes);
+        _texShadow = (void *)(store + slots + sizes + tables);
+        _rs = (void *)(store + slots + sizes + tables + sizeof(MGLTexShadow));
+        _pipeMemo = (void *)(store + slots + sizes + tables + sizeof(MGLTexShadow) + sizeof(MGLRenderStateShadow));
+    }
+
     // CRITICAL FIX: Initialize thread synchronization lock
     _metalStateLock = [[NSLock alloc] init];
     if (!_metalStateLock) {
@@ -17803,8 +24089,6 @@ static CGFloat viewScale(NSView *view)
 
     // Initialize AGX GPU error tracking
     _consecutiveGPUErrors = 0;
-    _lastGPUErrorTime = 0;
-    _gpuErrorRecoveryMode = NO;
     MGL_NSINFO(@"MGL INFO: AGX GPU error tracking initialized");
 
     [self bindObjFuncsToGLMContext: glm_ctx];
@@ -17871,6 +24155,12 @@ static CGFloat viewScale(NSView *view)
     [self dummyTextureForGLType: GL_SAMPLER_3D];
     [self dummyTextureForGLType: GL_SAMPLER_CUBE];
     [self dummyTextureForGLType: GL_SAMPLER_2D_ARRAY];
+    // the depth ones a shadow sampler takes, for 1D, 2D and rectangle; 1D and
+    // 2D arrays; cubes; cube arrays
+    [self dummyTextureForGLType: GL_SAMPLER_2D_SHADOW];
+    [self dummyTextureForGLType: GL_SAMPLER_2D_ARRAY_SHADOW];
+    [self dummyTextureForGLType: GL_SAMPLER_CUBE_SHADOW];
+    [self dummyTextureForGLType: GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW];
 
     // PROPER AGX VIRTUALIZATION DETECTION: Maintain Metal functionality with virtualization compatibility
     BOOL isVirtualized = NO;
@@ -17894,6 +24184,7 @@ static CGFloat viewScale(NSView *view)
         maxCommandBuffers = 16;  // Limit concurrent buffers for virtualization safety
     }
 
+    _queueDepth = maxCommandBuffers;
     _commandQueue = [_device newCommandQueueWithMaxCommandBufferCount:maxCommandBuffers];
     _barrierArmed = _renderWaited = _computeWaited = -1;
     if (!_commandQueue) {
@@ -17916,7 +24207,11 @@ static CGFloat viewScale(NSView *view)
 
     _layer.device = _device;
     _layer.pixelFormat = ctx->pixel_format.mtl_pixel_format;
-    _layer.framebufferOnly = NO; // enable blitting to main color buffer
+    // Frames are drawn offscreen and reach the drawable only as the colour
+    // attachment of a render pass (the swap's shader blit and the present
+    // queue's draw); nothing samples, reads, copies or views it, so the layer
+    // can keep the display-friendly framebuffer-only textures Apple recommends.
+    _layer.framebufferOnly = YES;
     _layer.magnificationFilter = kCAFilterNearest;
     _layer.presentsWithTransaction = NO;
 
@@ -17938,29 +24233,33 @@ static CGFloat viewScale(NSView *view)
                                      bounds.size.height * scaleFactor);
 
     // GL sizes the viewport and scissor box to the window when a context is
-    // first attached to one, in pixels
+    // first attached to one, in pixels: the default framebuffer's size
+    CGSize fb = framebufferSizeFor(glm_ctx, _layer.drawableSize);
+
     for (int i = 0; i < MAX_VIEWPORTS; i++)
     {
-        glm_ctx->state.scissor[i].width = _layer.drawableSize.width;
-        glm_ctx->state.scissor[i].height = _layer.drawableSize.height;
-        glm_ctx->state.viewport[i].w = _layer.drawableSize.width;
-        glm_ctx->state.viewport[i].h = _layer.drawableSize.height;
+        glm_ctx->state.scissor[i].width = fb.width;
+        glm_ctx->state.scissor[i].height = fb.height;
+        glm_ctx->state.viewport[i].w = fb.width;
+        glm_ctx->state.viewport[i].h = fb.height;
     }
 
     // host the layer rather than adding a sublayer, so it tracks the view
     [_view setLayer: _layer];
     [_view setWantsLayer: YES];
     [_view setLayerContentsRedrawPolicy: NSViewLayerContentsRedrawDuringViewResize];
+    [self updateLayerOpacity];
 
     MGL_NSINFO(@"MGL INFO: metal layer %.0fx%.0f scale %.0f drawable %.0fx%.0f",
           bounds.size.width, bounds.size.height, scaleFactor,
           _layer.drawableSize.width, _layer.drawableSize.height);
 
-    mglDrawBuffer(glm_ctx, GL_FRONT);
+    // the draw and read buffers keep their initial values: GL_BACK, or GL_FRONT
+    // for a single-buffered context (GL 4.6 17.4.1, 18.2.1)
 
     // Create initial command buffer for AGX safety
     @try {
-        _currentCommandBuffer = [_commandQueue commandBuffer];
+        _currentCommandBuffer = [[self workQueue] commandBuffer];
         if (!_currentCommandBuffer) {
             MGL_NSERR(@"MGL ERROR: Failed to create initial Metal command buffer");
         }
@@ -17973,11 +24272,6 @@ static CGFloat viewScale(NSView *view)
     // PROACTIVE TEXTURE CREATION: Create essential textures to break sync loop
     MGL_NSINFO(@"MGL INFO: PROACTIVE - Creating essential textures to prevent magenta screen");
     [self createProactiveTextures];
-
-    // capture Metal commands in MGL.gputrace
-    // necessitates Info.plist in the cwd, see https://stackoverflow.com/a/64172784
-    //MTLCaptureDescriptor *descriptor = [self setupCaptureToFile: _device];
-    //[self startCapture:descriptor];
 }
 
 // PROACTIVE TEXTURE CREATION: Create essential textures during initialization to break sync loop
@@ -18040,30 +24334,109 @@ static CGFloat viewScale(NSView *view)
     MGL_NSINFO(@"MGL PROACTIVE: Essential texture creation completed");
 }
 
-- (MTLCaptureDescriptor *)setupCaptureToFile: (id<MTLDevice>)device//(nonnull MTLDevice* )device // (nonnull MTKView *)view
-{
-    MTLCaptureDescriptor *descriptor = [[MTLCaptureDescriptor alloc] init];
-    descriptor.destination = MTLCaptureDestinationGPUTraceDocument;
-    descriptor.outputURL = [NSURL fileURLWithPath:@"MGL.gputrace"];
-    descriptor.captureObject = device; //((MTKView *)view).device;
-    
-    return descriptor;
-}
+// MGL_CAPTURE_FRAME=N writes a GPU capture (.gputrace, for Xcode) of one
+// frame without Xcode attached: it starts as swap N returns and stops as swap
+// N+1 returns, so it holds frame N+1's work and its present. Metal allows a
+// process to capture itself only with MTL_CAPTURE_ENABLED=1 in its
+// environment. The file is MGL_CAPTURE_FILE, or moogl-frame-<N+1>-<pid>.gputrace
+// in the temporary directory; its path is printed to stderr. Swaps are
+// counted for the whole process, all contexts together, and there is one
+// capture per process. Whatever happens is said on stderr: N below 1, a run
+// that ends before swap N, and an exit during the capture (stopped then, so
+// the file holds what was committed until the exit). Destroying a context
+// does not stop it: destroyGLMContext does not free the renderer.
+static long gCaptureTarget = -2, gCaptureSwaps;
+static int gCaptureState;               // 0 not yet, 1 running, 2 over (written or failed)
+static NSString *gCapturePath;
 
-- (void)startCapture:(MTLCaptureDescriptor *) descriptor
+static void mglCaptureAtExit(void)
 {
-    NSError *error = nil;
-    BOOL success = [MTLCaptureManager.sharedCaptureManager startCaptureWithDescriptor:descriptor
-                                                                                error:&error];
-    if (!success) {
-        MGL_NSERR(@" error capturing mtl => %@ ", [error localizedDescription] );
+    if (gCaptureState == 0)
+        fprintf(stderr, "MGL: MGL_CAPTURE_FRAME=%ld: the process ended after %ld swaps; no capture\n",
+                gCaptureTarget, gCaptureSwaps);
+    else if (gCaptureState == 1)
+    {
+        [MTLCaptureManager.sharedCaptureManager stopCapture];
+        fprintf(stderr, "MGL: the process ended during the capture of frame %ld; %s holds what was "
+                        "committed until then\n", gCaptureTarget + 1, gCapturePath.UTF8String);
+        gCaptureState = 2;
     }
 }
 
-// Stop the capture.
-- (void)stopCapture
+- (long) countSwap
 {
-    [MTLCaptureManager.sharedCaptureManager stopCapture];
+    return ++_swapsSeen;
+}
+
+- (void) captureAroundSwap
+{
+    MTLCaptureManager *m;
+    long swap;
+
+    if (gCaptureTarget == -2)
+    {
+        const char *v = getenv("MGL_CAPTURE_FRAME");
+
+        gCaptureTarget = -1;
+        if (v && *v)
+        {
+            char *end;
+            long n = strtol(v, &end, 10);
+
+            if (*end || n < 1)
+                fprintf(stderr, "MGL: MGL_CAPTURE_FRAME=%s: want a swap number of 1 or more; no capture\n", v);
+            else
+            {
+                gCaptureTarget = n;
+                atexit(mglCaptureAtExit);
+            }
+        }
+    }
+    if (gCaptureTarget < 0 || gCaptureState == 2)
+        return;
+
+    swap = ++gCaptureSwaps;
+    m = MTLCaptureManager.sharedCaptureManager;
+    if (swap == gCaptureTarget && gCaptureState == 0)
+    {
+        MTLCaptureDescriptor *d = [[MTLCaptureDescriptor alloc] init];
+        const char *file = getenv("MGL_CAPTURE_FILE");
+        NSString *path = file && *file ? @(file)
+            : [NSTemporaryDirectory() stringByAppendingPathComponent:
+               [NSString stringWithFormat: @"moogl-frame-%ld-%d.gputrace", gCaptureTarget + 1, getpid()]];
+        NSError *err = nil;
+
+        gCaptureState = 2;
+        if (![m supportsDestination: MTLCaptureDestinationGPUTraceDocument])
+        {
+            fprintf(stderr, "MGL: MGL_CAPTURE_FRAME needs MTL_CAPTURE_ENABLED=1 in the environment; no capture\n");
+            return;
+        }
+        if (m.isCapturing)
+        {
+            fprintf(stderr, "MGL: MGL_CAPTURE_FRAME: a capture is already running; no capture\n");
+            return;
+        }
+        d.captureObject = _device;
+        d.destination = MTLCaptureDestinationGPUTraceDocument;
+        d.outputURL = [NSURL fileURLWithPath: path];
+        if ([m startCaptureWithDescriptor: d error: &err])
+        {
+            gCapturePath = path;
+            gCaptureState = 1;
+            fprintf(stderr, "MGL: capturing frame %ld to %s\n", gCaptureTarget + 1, path.UTF8String);
+        }
+        else
+            fprintf(stderr, "MGL: GPU capture did not start: %s\n", err.localizedDescription.UTF8String);
+    }
+    else if (swap == gCaptureTarget + 1 && gCaptureState == 1)
+    {
+        // the frame's last command buffer is committed by now; the capture
+        // takes what was committed while it ran
+        [m stopCapture];
+        gCaptureState = 2;
+        fprintf(stderr, "MGL: wrote %s\n", gCapturePath.UTF8String);
+    }
 }
 
 // CRITICAL FIX: Proper resource cleanup to prevent memory leaks and crashes
@@ -18074,11 +24447,30 @@ static CGFloat viewScale(NSView *view)
     @try {
         // Stop any ongoing capture
         [MTLCaptureManager.sharedCaptureManager stopCapture];
+        if (gCaptureState == 1)
+        {
+            gCaptureState = 2;
+            fprintf(stderr, "MGL: a context was destroyed during the capture of frame %ld; wrote %s\n",
+                    gCaptureTarget + 1, gCapturePath.UTF8String);
+        }
 
         // Teardown is the last chance to hand the GPU's work back. Dropping an
         // uncommitted buffer here strands its mappings, and the unmap that
         // follows the process dying times out in firmware and panics the machine.
-        [self cleanupCommandBufferWaiting: true];
+        // A renderer whose context is gone did this in contextGone already.
+        if (ctx)
+            [self cleanupCommandBufferWaiting: true];
+        _arenaChunk = nil;
+        _arenaCommandBuffer = nil;
+        [self releaseStandInBuffers];
+        free(_shadowStore);
+        _shadowStore = NULL;
+        _slotShadow = NULL;
+        _sizesShadow = NULL;
+        _tableShadow = NULL;
+        _texShadow = NULL;
+        _rs = NULL;
+        _pipeMemo = NULL;
 
         // Cleanup sync objects
         if (_currentEvent) {
@@ -18157,42 +24549,6 @@ static CGFloat viewScale(NSView *view)
         if (!_commandQueue) {
             MGL_NSERR(@"MGL ERROR: Metal command queue is nil during validation");
             return NO;
-        }
-
-        // GPU ERROR THROTTLING: Track recent GPU failures to prevent error cascades
-        static NSUInteger consecutiveGpuErrors = 0;
-        static NSTimeInterval lastErrorTime = 0;
-        static NSTimeInterval throttleWindow = 2.0; // 2 second throttle window
-        static NSUInteger maxErrorsPerWindow = 3;
-
-        // Get current error tracking from command buffer if available
-        if (_currentCommandBuffer && _currentCommandBuffer.error) {
-            NSTimeInterval currentTime = [[NSDate date] timeIntervalSince1970];
-
-            // Check if this is within the throttle window
-            if (currentTime - lastErrorTime < throttleWindow) {
-                consecutiveGpuErrors++;
-                MGL_NSINFO(@"MGL GPU THROTTLING: %lu consecutive GPU errors detected", (unsigned long)consecutiveGpuErrors);
-
-                // If we've exceeded the error threshold, temporarily disable operations
-                if (consecutiveGpuErrors > maxErrorsPerWindow) {
-                    MGL_NSERR(@"MGL CRITICAL: GPU error threshold exceeded - throttling operations for %.1f seconds", throttleWindow);
-
-                    // Force a reset and temporary pause
-                    [self resetMetalState];
-
-                    // Reset counter after pause
-                    if (currentTime - lastErrorTime > throttleWindow) {
-                        consecutiveGpuErrors = 0;
-                    } else {
-                        return NO; // Skip this operation to prevent more errors
-                    }
-                }
-            } else {
-                // Reset counter if outside throttle window
-                consecutiveGpuErrors = 1;
-                lastErrorTime = currentTime;
-            }
         }
 
         // Check for virtualization environment changes
@@ -18274,9 +24630,7 @@ static CGFloat viewScale(NSView *view)
                 // can. Left outstanding they get tied to whichever buffer closes
                 // next, and go back to the free list while the GPU still reads
                 // them. A completion handler cannot be added after the commit.
-                [_scratchPool recycleWhenComplete: _currentCommandBuffer];
-
-                [_currentCommandBuffer commit];
+                [self commitCurrentCommandBuffer];
             }
 
             _currentCommandBuffer = nil;
@@ -18302,10 +24656,186 @@ static CGFloat viewScale(NSView *view)
     @try {
         if (spent.status >= MTLCommandBufferStatusCommitted &&
             spent.status < MTLCommandBufferStatusCompleted)
+        {
+            ctx->stats.gpu_waits++;
             [spent waitUntilCompleted];
+        }
     } @catch (NSException *exception) {
         MGL_NSERR(@"MGL ERROR: waiting on a retired command buffer failed: %@", exception);
     }
+}
+
+// The queue to make the next live command buffer on. After a few GPU errors
+// close together Metal stops taking work from a queue: every later command
+// buffer on it completes at once with MTLCommandBufferErrorAccessRevoked
+// ("Ignored (for causing prior/excessive GPU errors)"), for as long as the
+// queue lives, while a new queue takes work at once. A completion handler
+// only notes which queue that was (_ignoredQueue); the queue is replaced
+// here, on the GL thread. Every command buffer the renderer makes comes from
+// here (the live one, after the outgoing one is committed, and every side
+// buffer: uploads, zero fills, remakes, stand-in clears, re-sent signals),
+// except the present thread's, which takes the queue under _queueLock. So no
+// buffer made after a report goes to the ignored queue. One test of a word
+// per command buffer made; nothing per draw.
+- (id<MTLCommandQueue>) workQueue
+{
+    if (__builtin_expect(__atomic_load_n(&_ignoredQueue, __ATOMIC_ACQUIRE) != NULL, 0))
+    {
+        void *ignored = __atomic_exchange_n(&_ignoredQueue, NULL, __ATOMIC_ACQ_REL);
+
+        // A handler of a queue already replaced (one that completed during
+        // or after the drain below) reports it late: nothing to do. The old
+        // queue lives until its drain returns, after the new one is made, so
+        // the current queue cannot have its address.
+        if (ignored == (__bridge void *)_commandQueue)
+            [self replaceCommandQueue];
+    }
+
+    return _commandQueue;
+}
+
+// What hangs on the old queue, and what becomes of it:
+// - command buffers already committed, and their completion handlers: they
+//   keep the old queue alive and complete (ignored) on it; waited for below,
+//   so no work on the new queue overtakes them;
+// - fences and frame events they were to signal: raised by their handlers
+//   (raiseLostSignal), whatever queue waits on them;
+// - scratch memory tied to them: recycled by their handlers, as ever;
+// - uploads in flight (noteUpload): keyed by the queue they went to, and
+//   complete before the wait below returns;
+// - the present thread: makes and commits its buffer under _queueLock, which
+//   the swap below takes, so its frame goes to the old queue ahead of the
+//   drain, or to the new queue;
+// - side buffers (uploads, zero fills, remakes, stand-in clears, re-sent
+//   signals): made through workQueue, so none made after the report goes to
+//   the old queue;
+// - an upload batch (_uploadBatch) or live buffer already open on the old
+//   queue: lost with it, as all work sent to an ignored queue is (counted in
+//   MGL_STAT_IGNORED_QUEUE_COMMITS). Neither is cut short here: a caller may
+//   be encoding into it, or hold scratch tied to its completion;
+// - handlers of old-queue buffers that complete during or after the drain:
+//   they may report the old queue ignored again, which workQueue passes over,
+//   since it is no longer the current one.
+- (void) replaceCommandQueue
+{
+    id<MTLCommandQueue> old = _commandQueue;
+    id<MTLCommandQueue> q = [_device newCommandQueueWithMaxCommandBufferCount: _queueDepth ? _queueDepth : 64];
+
+    if (q == nil)
+    {
+        MGL_NSERR(@"MGL: a new command queue could not be made; work stays on the old one");
+        return;
+    }
+
+    os_unfair_lock_lock(&_queueLock);
+    _commandQueue = q;
+    os_unfair_lock_unlock(&_queueLock);
+
+    // Command buffers on two queues are not ordered against each other: what
+    // the GL thread sends next waits for everything on the old queue. On an
+    // ignored queue this wait is over at once.
+    if (old)
+    {
+        id<MTLCommandBuffer> drain = [old commandBuffer];
+
+        [drain commit];
+        ctx->stats.gpu_waits++;
+        [drain waitUntilCompleted];
+    }
+
+    ctx->stats.queue_resets++;
+    MGL_NSERR(@"MGL: Metal stopped taking work from the command queue after GPU errors; it was replaced");
+}
+
+// Runs on Metal's completion thread for every command buffer sent: tells lost
+// work on stderr once per run of failures, and notes an ignored queue.
+- (void) noteCompletion: (NSError *) error queue: (id<MTLCommandQueue>) queue
+{
+    if (error)
+    {
+        if (__atomic_add_fetch(&_lostCommandBuffers, 1, __ATOMIC_RELAXED) == 1)
+            MGL_NSERR(@"MGL: a command buffer failed on the GPU and its work is lost: %@",
+                      error.localizedDescription);
+        MGL_NSINFO(@"MGL AGX ERROR: Command buffer completed with error: %@", error);
+        if ([error.domain isEqualToString: MTLCommandBufferErrorDomain] &&
+            error.code == MTLCommandBufferErrorAccessRevoked)
+            __atomic_store_n(&_ignoredQueue, (__bridge void *)queue, __ATOMIC_RELEASE);
+    }
+    else
+    {
+        uint32_t lost = __atomic_exchange_n(&_lostCommandBuffers, 0, __ATOMIC_RELAXED);
+
+        if (lost)
+            MGL_NSERR(@"MGL: the GPU takes work again; the work of %u command buffers was lost", lost);
+    }
+}
+
+// A command buffer going to a queue Metal was reported to ignore (the report
+// not yet acted on: workQueue), or to one already replaced, is lost: counted
+// (MGL_STAT_IGNORED_QUEUE_COMMITS). Every buffer made through workQueue after
+// a report is on the new queue, so this stays at zero but for a buffer that
+// was open on the old queue when the report came.
+- (void) noteCommitQueue: (id<MTLCommandBuffer>) cb
+{
+    void *q = (__bridge void *)cb.commandQueue;
+
+    if (__builtin_expect(q != (__bridge void *)_commandQueue ||
+                         q == __atomic_load_n(&_ignoredQueue, __ATOMIC_ACQUIRE), 0))
+    {
+        ctx->stats.ignored_queue_commits++;
+        MGL_NSINFO(@"MGL: a command buffer went to a queue Metal ignores; its work is lost");
+    }
+}
+
+// Every side command buffer (made through workQueue, committed outside the
+// live buffer's path: zero fills, remakes, stand-in clears, re-sent signals)
+// is committed here: checked against an ignored queue, then timed
+// (commitTimed:). An upload, whose handler adds its own time, does the same
+// in commitUpload:.
+- (void) commitSide: (id<MTLCommandBuffer>) cb
+{
+    // a side path can reach its commit with no buffer (no queue yet): its
+    // nil queue is not a lost commit
+    if (cb == nil)
+        return;
+    [self noteCommitQueue: cb];
+    [self commitTimed: cb];
+}
+
+// The live command buffer is to signal e with v; see signal:value:
+- (void) promise: (id<MTLSharedEvent>) e value: (uint64_t) v
+{
+    if (_promises == nil)
+        _promises = [NSMutableArray new];
+    [_promises addObject: @[ e, @(v) ]];
+}
+
+// The one way an event value goes on the live command buffer. Whatever
+// becomes of the buffer, the value is reached:
+// - run: the GPU signals it;
+// - failed or ignored: its completion handler raises it from the CPU
+//   (commitCommandBufferWithAGXRecovery, raiseLostSignal);
+// - its commit throws: raised at once;
+// - dropped uncommitted: sent again on a buffer of its own (newCommandBuffer),
+//   whose handler raises it if that one fails too.
+// A new kind of signal (a shared event other code waits on) goes through here
+// and needs nothing else. Raising is only ever upwards, so a value the GPU
+// signalled after all is never lowered.
+- (void) signal: (id<MTLSharedEvent>) e value: (uint64_t) v
+{
+    if (![self liveBufferIgnoredByTest])
+        [[self idleCommandBuffer] encodeSignalEvent: e value: v];
+    [self promise: e value: v];
+}
+
+// MGL_TEST_FAIL_COMPLETION_CODE 4: the live buffer is to be reported ignored.
+// Metal never runs an ignored buffer, but this one does run, so what it would
+// not do is left out: its signals (signal:value:), and its waits for events
+// (orderAfterAtomics), which could wait for a signal of its own left out.
+- (bool) liveBufferIgnoredByTest
+{
+    return __builtin_expect(ctx->test_fail_completions > 0, 0) &&
+           ctx->test_fail_code == MTLCommandBufferErrorAccessRevoked;
 }
 
 - (void)resetMetalState
@@ -18315,15 +24845,7 @@ static CGFloat viewScale(NSView *view)
 
     [self cleanupCommandBuffer];
 
-    // CRITICAL: Recreate command queue to clear AGX driver error state
-    MGL_NSINFO(@"MGL AGX RECOVERY: Recreating command queue to clear GPU error state");
-    _commandQueue = nil;
-    _commandQueue = [_device newCommandQueue];
-    if (!_commandQueue) {
-        MGL_NSERR(@"MGL CRITICAL: Failed to recreate command queue during AGX recovery");
-    } else {
-        MGL_NSINFO(@"MGL AGX RECOVERY: Command queue successfully recreated");
-    }
+    [self replaceCommandQueue];
 
     // Reset pipeline state
     _pipelineState = nil;
@@ -18335,6 +24857,149 @@ static CGFloat viewScale(NSView *view)
     MGL_NSINFO(@"MGL INFO: AGX Metal state reset completed");
 }
 
+// What has to ride on the current command buffer before it goes to the GPU:
+// the fences recorded on it. Runs once per command buffer, just before its
+// commit. Metal takes no signal while an encoder is open.
+- (void) sealCurrentCommandBuffer
+{
+    id<MTLCommandBuffer> cb = _currentCommandBuffer;
+
+    if (cb == nil || cb.status != MTLCommandBufferStatusNotEnqueued)
+        return;
+
+    [self endComputeEncoding];
+    [self endRenderEncoding];
+
+    if (_pendingSignalValue && _currentEvent)
+        [self signal: _currentEvent value: _pendingSignalValue];
+
+    // image atomics on it: what follows in later buffers may have to wait for
+    // them (orderAfterAtomics)
+    if (_atomicsUnsignalled && _atomicEvent)
+        [self signalAtomics];
+
+    _pendingSignalValue = 0;
+    _sealCount++;
+    ctx->work_since_commit = 0;
+}
+
+// GPU time (MGL_STAT_GPU_UNION_NS). Every command buffer
+// this renderer commits is counted: those of commitCommandBufferWithAGXRecovery
+// (the frame's work), and the side buffers of uploads, texture remakes, zero
+// fills, fence signals and the present copy, each of which commits through
+// commitSide:, which times it with commitTimed: (or adds its time from a
+// handler it already has and calls oweGPUTime after its commit).
+//
+// A buffer's time is GPUEndTime - GPUStartTime, which Metal sets before its
+// completed handlers run. Buffers overlap on the GPU (the next one's
+// GPUStartTime comes before the last one's end), so a sum of the intervals
+// grows with the number of buffers rather than the work, and is not kept;
+// the union of the intervals is the time the GPU was busy. It is kept by extending the
+// latest end seen: exact when buffers complete in the order they started. A
+// buffer completing out of that order adds only its part past the latest end;
+// that happens even on one queue, when a short side buffer inside a long one
+// completes first (game_frame: 0.05% low).
+//
+// _gpuTimesOwed counts buffers committed whose handler has not added its time
+// yet; it goes up on the committing thread once the commit has returned (see
+// oweGPUTime) and down in the handler after the time is added. gpuTime waits for it to reach zero, which
+// is what lets glFinish followed by MGLget see every buffer committed before
+// it: glFinish waits until the last buffer has completed, but Metal does not
+// promise that a buffer's completed handlers have run when waitUntilCompleted
+// returns, so the read itself waits for them.
+- (void) addGPUTimeOf: (id<MTLCommandBuffer>) cb owed: (bool) owed
+{
+    CFTimeInterval start = cb.GPUStartTime, end = cb.GPUEndTime;
+
+    // a buffer that failed or did nothing on the GPU reports zeros
+    if (start > 0 && end > start)
+    {
+        os_unfair_lock_lock(&_gpuTimeLock);
+        if (end > _gpuUnionEnd)
+        {
+            _gpuUnionNs += (uint64_t) llround((end - (start > _gpuUnionEnd ? start : _gpuUnionEnd)) * 1e9);
+            _gpuUnionEnd = end;
+        }
+        os_unfair_lock_unlock(&_gpuTimeLock);
+    }
+    mglGPUReportAdd(start, end, owed);
+    if (owed)
+        __atomic_sub_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELEASE);
+}
+
+// Commits a buffer that has no completed handler of its own, with one that
+// adds its GPU time
+- (void) commitTimed: (id<MTLCommandBuffer>) cb
+{
+    // a side path can reach its commit with no buffer (no queue yet); a
+    // message to nil does nothing, so nothing is owed for it
+    if (cb == nil)
+        return;
+    [cb addCompletedHandler: ^(id<MTLCommandBuffer> done) {
+        [self addGPUTimeOf: done owed: true];
+    }];
+    [cb commit];
+    [self oweGPUTime];
+}
+
+// A committed buffer's time is owed once its commit has returned: a commit
+// that throws runs no handler, and a count raised before it would make every
+// later read wait two seconds for it. The handler may run first and take the
+// count below zero for a moment. A read on the committing thread cannot see
+// that; one on another thread (the present copy commits off the GL thread)
+// could stop waiting a moment early and miss that buffer's time.
+- (void) oweGPUTime
+{
+    __atomic_add_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELAXED);
+    mglGPUReportOwe(1);
+}
+
+// The totals so far, once every buffer committed before this call has added
+// its time. A buffer still running is waited for; a GPU fault could leave one
+// hanging, so the wait gives up after two seconds, as contextGone's does.
+- (uint64_t) gpuTimeWaited: (bool *) waited
+{
+    uint64_t give_up = 0, uni;
+
+    *waited = false;
+    for (int i = 0; __atomic_load_n(&_gpuTimesOwed, __ATOMIC_ACQUIRE) > 0; i++)
+    {
+        *waited = true;
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+        if (give_up == 0)
+            give_up = now + 2000000000ull;
+        else if (now > give_up)
+        {
+            MGL_NSERR(@"MGL WARNING: GPU time read gave up waiting for %d command buffers",
+                      __atomic_load_n(&_gpuTimesOwed, __ATOMIC_ACQUIRE));
+            break;
+        }
+        if (i < 64)
+            sched_yield();
+        else
+            usleep(50);
+    }
+
+    os_unfair_lock_lock(&_gpuTimeLock);
+    uni = _gpuUnionNs;
+    os_unfair_lock_unlock(&_gpuTimeLock);
+    return uni;
+}
+
+// Every commit of the current command buffer outside flushCommandBuffer goes
+// through here: fences sealed, scratch tied to it, counted, AGX handler added.
+- (void) commitCurrentCommandBuffer
+{
+    id<MTLCommandBuffer> cb = _currentCommandBuffer;
+
+    if (cb == nil || cb.status != MTLCommandBufferStatusNotEnqueued)
+        return;
+
+    [_scratchPool recycleWhenComplete: cb];
+    [self commitCommandBufferWithAGXRecovery: cb];
+}
+
 // AGX Driver Compatibility: Specialized command buffer commit with recovery
 - (void)commitCommandBufferWithAGXRecovery:(id<MTLCommandBuffer>)commandBuffer
 {
@@ -18343,146 +25008,118 @@ static CGFloat viewScale(NSView *view)
         return;
     }
 
+    // MGL_TEST_FAIL_COMPLETIONS: reported as a buffer the system killed
+    // (MTLCommandBufferErrorTimeout), or with MGL_TEST_FAIL_COMPLETION_CODE 4
+    // as one it ignored, whose fence signal never comes
+    bool fail = ctx->test_fail_completions > 0;
+    NSInteger failCode = ctx->test_fail_code ? (NSInteger)ctx->test_fail_code : MTLCommandBufferErrorTimeout;
+    NSArray<NSArray *> *promises = nil;
+
+    // a fence recorded on the current command buffer rides on it; it and the
+    // frame events it signals are raised from the CPU if it fails
+    if (commandBuffer == _currentCommandBuffer)
+    {
+        [self sealCurrentCommandBuffer];
+        promises = _promises;
+        _promises = nil;
+    }
+    _lastCommitted = commandBuffer;
+
     // Pre-commit validation for AGX driver
     if (commandBuffer.error) {
         MGL_NSINFO(@"MGL AGX WARNING: Command buffer has pre-commit error: %@", commandBuffer.error);
         [self recordGPUError];
     }
 
-    // Add completion handler for AGX error detection
-    __block typeof(self) blockSelf = self;
-    GLMContext doneCtx = ctx;
-    uint64_t doneEpoch = ctx->gpu_epoch;
-    [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-        mglNoteIdleEpoch(doneCtx, doneEpoch);
-
-        if (buffer.error) {
-            MGL_NSINFO(@"MGL AGX ERROR: Command buffer completed with error: %@", buffer.error);
-            [blockSelf recordGPUError];
-
-            // Specific handling for AGX driver rejection
-            if ([buffer.error.domain isEqualToString:@"MTLCommandBufferErrorDomain"] &&
-                buffer.error.code == 4) { // "Ignored (for causing prior/excessive GPU errors)"
-                MGL_NSINFO(@"MGL AGX RECOVERY: Triggering reset due to driver rejection");
-
-                // Force more aggressive recovery for AGX driver
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [NSThread sleepForTimeInterval:0.2]; // Brief pause for AGX driver
-                    [blockSelf resetMetalState];
-                });
-            }
-        } else {
-            [blockSelf recordGPUSuccess];
-
-            // AGX Recovery: Clear recovery mode on success
-            if (blockSelf->_gpuErrorRecoveryMode) {
-                MGL_NSINFO(@"MGL AGX RECOVERY: Exiting GPU recovery mode after successful completion");
-                blockSelf->_gpuErrorRecoveryMode = NO;
-            }
-        }
-    }];
-
-    // CRITICAL FIX: Enhanced command buffer validation before commit
-    // Prevents MTLReleaseAssertionFailure in AGX driver
-    if (!commandBuffer) {
-        MGL_NSINFO(@"MGL AGX ERROR: Cannot commit nil command buffer");
-        return;
-    }
-
-    // Check command buffer status before commit
+    // a buffer that cannot be committed gets no handler, so none is owed
     MTLCommandBufferStatus status = [commandBuffer status];
     if (status >= MTLCommandBufferStatusCommitted) {
         MGL_NSINFO(@"MGL AGX WARNING: Command buffer already committed (status: %ld) - skipping commit", (long)status);
         return;
     }
 
-    // Validate command buffer is in a valid state for commit
-    if (status == MTLCommandBufferStatusError) {
-        MGL_NSINFO(@"MGL AGX ERROR: Command buffer in error state - skipping commit");
-        [self recordGPUError];
-        return;
-    }
+    __block typeof(self) blockSelf = self;
+    uint64_t doneEpoch = ctx->gpu_epoch;
 
-    // Commit with exception handling
+    // the buffer's completion stands for everything up to doneEpoch; a draw
+    // or dispatch whose setup committed it is encoded after
+    [self restampAtomics];
+    // the handler and a failed commit each let go of the count, whichever
+    // comes first; the other does nothing
+    __block int released = 0;
+
+    if (fail)
+        ctx->test_fail_completions--;
+
+    // contextGone waits for the count to reach zero before freeing the
+    // context, and forgets it (ctx = NULL) once that wait is over or given up
+    __atomic_add_fetch(&_handlersInFlight, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELAXED);
+    mglGPUReportOwe(1);
+    [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        GLMContext doneCtx = __atomic_load_n(&blockSelf->ctx, __ATOMIC_ACQUIRE);
+        bool first = __atomic_exchange_n(&released, 1, __ATOMIC_ACQ_REL) == 0;
+        NSError *error = buffer.error;
+
+        if (error == nil && fail)
+            error = [NSError errorWithDomain: MTLCommandBufferErrorDomain code: failCode userInfo: nil];
+
+        // A buffer the system killed for hanging the GPU, or one of its
+        // victims, has lost its work. Under the default reset strategy,
+        // NO_RESET_NOTIFICATION, GL reports nothing and recommends that context
+        // state is not lost (GL 4.6 core section 2.3.2, footnote 7). The loss is told on
+        // stderr once per run of failed buffers. A buffer the system ignored
+        // marks its queue for replacement before the next command buffer
+        // (workQueue); nothing else is reset or refused. Noted before the
+        // signals below are raised, so a thread woken by one finds the queue
+        // already marked.
+        [blockSelf noteCompletion: error queue: buffer.commandQueue];
+
+        // before the idle epoch moves on: nothing waiting on this buffer is
+        // to find its fences still unsignalled
+        if (error)
+            for (NSArray *p in promises)
+                raiseLostSignal(p[0], [p[1] unsignedLongLongValue]);
+
+        if (doneCtx)
+            mglNoteIdleEpoch(doneCtx, doneEpoch);
+        // its GPU time is added before the counts let go of it
+        [blockSelf addGPUTimeOf: buffer owed: first];
+        if (first)
+            __atomic_sub_fetch(&blockSelf->_handlersInFlight, 1, __ATOMIC_RELEASE);
+
+        if (error)
+            [blockSelf recordGPUError];
+        else
+            [blockSelf recordGPUSuccess];
+    }];
+
     @try {
         MGL_NSINFO(@"MGL AGX: Committing command buffer (status: %ld)", (long)status);
+        ctx->stats.commits++;
+        [self noteCommitQueue: commandBuffer];
         [commandBuffer commit];
-        MGL_NSINFO(@"MGL AGX: Command buffer committed successfully");
     } @catch (NSException *exception) {
-        MGL_NSINFO(@"MGL AGX ERROR: Command buffer commit exception: %@", exception);
+        MGL_NSERR(@"MGL: a command buffer could not be committed: %@", exception);
         [self recordGPUError];
 
-        // AGX-specific recovery for commit failures
-        if ([[exception name] containsString:@"CommandBuffer"] ||
-            [[exception name] containsString:@"GPU"]) {
-            MGL_NSINFO(@"MGL AGX RECOVERY: Immediate reset due to commit exception");
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [self resetMetalState];
-            });
+        // the handler of a buffer that was never committed will not run
+        if (__atomic_exchange_n(&released, 1, __ATOMIC_ACQ_REL) == 0)
+        {
+            __atomic_sub_fetch(&_handlersInFlight, 1, __ATOMIC_RELEASE);
+            __atomic_sub_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELEASE);
+            mglGPUReportOwe(-1);
         }
+        for (NSArray *p in promises)
+            raiseLostSignal(p[0], [p[1] unsignedLongLongValue]);
     }
 }
 
-// AGX GPU Error Throttling - Prevent command queue from entering error state
-- (BOOL)shouldSkipGPUOperations
-{
-    NSTimeInterval currentTime = [[NSDate date] timeIntervalSince1970];
-
-    // PROPER FIX: More realistic recovery window based on actual AGX behavior
-    if (currentTime - _lastGPUErrorTime > 15.0) {
-        if (_consecutiveGPUErrors > 0) {
-            MGL_NSINFO(@"MGL AGX: Recovery timeout - attempting GPU operations (had %lu errors)", (unsigned long)_consecutiveGPUErrors);
-        }
-        _consecutiveGPUErrors = 0;
-        _gpuErrorRecoveryMode = NO;
-        return NO;
-    }
-
-    // PROPER FIX: Threshold based on actual AGX driver tolerance
-    // AGX driver starts rejecting after just a few errors in virtualization
-    if (_consecutiveGPUErrors >= 3 || _gpuErrorRecoveryMode) {
-        if (!_gpuErrorRecoveryMode) {
-            MGL_NSINFO(@"MGL AGX: Entering recovery mode after %lu consecutive errors", (unsigned long)_consecutiveGPUErrors);
-            _gpuErrorRecoveryMode = YES;
-
-            // PROPER FIX: Clear problematic state but don't give up completely
-            [self clearProblematicGPUState];
-        }
-        return YES;
-    }
-
-    return NO;
-}
-
-// PROPER FIX: Clear problematic state without giving up on GPU operations entirely
-- (void)clearProblematicGPUState
-{
-    MGL_NSINFO(@"MGL AGX: Clearing problematic GPU state for recovery");
-
-    // Close the encoders and hand the buffer back rather than dropping it.
-    [self cleanupCommandBuffer];
-
-    // Don't recreate command queue immediately - let it rest
-    // The AGX driver needs time to recover from error state
-}
-
-// AGX DRIVER COMPATIBILITY: Accept virtualization limitations and provide minimal functionality
-- (void)enableMinimalFunctionalityMode
-{
-    MGL_NSINFO(@"MGL AGX: Enabling minimal functionality mode for AGX virtualization compatibility");
-
-    // Stop fighting the AGX driver - accept virtualization limitations
-    // Don't recreate command queues - they will continue to fail
-    // Don't submit command buffers - they will continue to be rejected
-
-    // Provide minimal framebuffer clearing without GPU operations
-    // This prevents magenta screens while accepting virtualization constraints
-}
-
+// The count only feeds the log (MGL_LOG_LEVEL=2): a failed command buffer is
+// no reason to refuse later work.
 - (void)recordGPUError
 {
     _consecutiveGPUErrors++;
-    _lastGPUErrorTime = [[NSDate date] timeIntervalSince1970];
     MGL_NSINFO(@"MGL AGX: Recorded GPU error (%lu consecutive)", (unsigned long)_consecutiveGPUErrors);
 }
 
@@ -18491,7 +25128,6 @@ static CGFloat viewScale(NSView *view)
     if (_consecutiveGPUErrors > 0) {
         MGL_NSINFO(@"MGL AGX: GPU operation succeeded, resetting error count (was %lu)", (unsigned long)_consecutiveGPUErrors);
         _consecutiveGPUErrors = 0;
-        _gpuErrorRecoveryMode = NO;
     }
 }
 
