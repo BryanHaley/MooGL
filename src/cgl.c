@@ -263,6 +263,9 @@ CGLError CGLDescribePixelFormat(CGLPixelFormatObj pix, GLint pix_num, CGLPixelFo
         case kCGLPFAOpenGLProfile: *value = pix->profile; break;
         case kCGLPFAAccelerated: *value = 1; break;
         case kCGLPFAVirtualScreenCount: *value = 1; break;
+        case kCGLPFARendererID: *value = MGL_RENDERER_ID; break;
+        case kCGLPFADisplayMask: *value = 0x1f; break;
+        case kCGLPFANoRecovery: *value = 1; break;
         default: *value = 0; break;
     }
     return kCGLNoError;

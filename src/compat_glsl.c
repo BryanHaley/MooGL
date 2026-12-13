@@ -292,6 +292,8 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
         return NULL;
 
     clip_vertex = stage == ST_VS && strstr(src, "gl_ClipVertex") != NULL;
+    // both named (Core Image's header #defines gl_FragData writes): one output array
+    bool frag_data = stage == ST_FS && strstr(src, "gl_FragColor") && strstr(src, "gl_FragData");
 
     // the leading #version and #extension lines stay ahead of everything added
     insert = src;
@@ -393,11 +395,18 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
                     }
                 }
 
+                bool color_as_data = frag_data && !strcmp(word, "gl_FragColor");
+
+                if (color_as_data)
+                    strcpy(word, "gl_FragData");
+
                 for (int i = 0; !done && i < RENAMES; i++)
                 {
                     if ((renames[i].stage == ST_ANY || renames[i].stage == stage) && !strcmp(word, renames[i].name))
                     {
                         puts_(&body, renames[i].to);
+                        if (color_as_data)
+                            puts_(&body, "[0]");
                         used[i] = true;
                         done = true;
                     }

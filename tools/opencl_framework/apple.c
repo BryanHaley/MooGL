@@ -732,7 +732,7 @@ static int build_log(cl_program p, cl_device_id d, const char *what, int err)
     return err;
 }
 
-/* openclc's GPU bitcode, which MooCL translates for each of its devices */
+/* openclc's GPU bitcode (gpu_32 in 32-bit apps), which MooCL translates for each of its devices */
 int gclBuildProgramBinaryAPPLE(const char *filename, const char *bundle_id, block_kernel_map *map,
                                const char *build_opts)
 {
@@ -746,7 +746,7 @@ int gclBuildProgramBinaryAPPLE(const char *filename, const char *bundle_id, bloc
 
     if (!context())
         return CL_DEVICE_NOT_FOUND;
-    snprintf(name, sizeof name, "%s.gpu_64.bc", filename);
+    snprintf(name, sizeof name, "%s.gpu_%d.bc", filename, (int)sizeof(void *) * 8);
     if (!(bc = bundle_file(bundle_id, name, &size))) {
         fprintf(stderr, "MooCL: %s is missing\n", name);
         return CL_INVALID_BINARY;
