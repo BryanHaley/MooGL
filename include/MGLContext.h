@@ -82,6 +82,9 @@ enum {
     MGL_TEST_PAGE_CHECKS_OFF,       // 1: every stage takes its function without the sparse-page checks, even where an image unit needs them
     MGL_TEST_FAIL_FN_VARIANTS,      // 1: every function variant compile fails with a compiler error; 2: with an internal error (retried)
     MGL_TEST_TEX_WRAP_OFF,          // 1: every stage takes its function without the texture-parameter wrapper, even where a texture needs it
+    MGL_TEST_COMPLETION_DELAY_MS,   // n: each completion handler waits n ms before it notes its context's idle epoch
+    MGL_TEST_HOLD_QUEUE,            // 1: the current command queue stops at a wait only 0 releases
+    MGL_TEST_RESET_METAL,           // any: runs the recovery reset that follows a Metal error
 
     // context options, for MGLset and MGLget. Public: each has a fixed value
     // that is never renumbered, so counters and test switches added above

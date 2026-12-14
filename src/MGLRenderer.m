@@ -690,6 +690,8 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     id<MTLCommandBuffer> _lastCommitted;  // the last of MGL's main command buffers committed, for glFinish
     bool _frontDrawn;                     // FRONT of a double-buffered window was written since it was last shown
     bool _frontQueued;                    // FRONT's image went to the present queue, which hands it back
+    id<MTLSharedEvent> _testHold;         // MGL_TEST_HOLD_QUEUE's
+    uint64_t      _testHoldValue;
     id<MTLSharedEvent> _shownEvent;       // signalled once a vsync swap has copied its frame to the drawable
     uint64_t _shownValue;
     // the default framebuffer's draw buffer the last window pass was made for
@@ -19043,6 +19045,36 @@ bool mtlBindProgram(GLMContext glm_ctx, Program *ptr)
     }
 }
 
+// MGL_TEST_HOLD_QUEUE and MGL_TEST_RESET_METAL
+- (void) testAction: (GLenum) which value: (GLuint) value
+{
+    if (which == MGL_TEST_RESET_METAL)
+    {
+        [self resetMetalState];
+        return;
+    }
+
+    if (value)
+    {
+        if (_testHold == nil)
+            _testHold = [_device newSharedEvent];
+
+        id<MTLCommandBuffer> cb = [_commandQueue commandBuffer];
+
+        [cb encodeWaitForEvent: _testHold value: ++_testHoldValue];
+        [cb commit];
+    }
+    else
+        _testHold.signaledValue = _testHoldValue;
+}
+
+void mtlTestAction(void *obj, GLenum which, GLuint value)
+{
+    @autoreleasepool {
+        [(__bridge MGLRenderer *)obj testAction: which value: value];
+    }
+}
+
 void mtlContextGone(void *obj)
 {
     @autoreleasepool {
@@ -20263,13 +20295,16 @@ static const char *presentMSL =
             {
                 [self turnBackToFront: back queued: false];
 
-                // the next frame's work starts once this one is on its way to
-                // the screen, as when both were drawn into one texture: a
-                // GPU-bound frame overlapping the copy makes it miss the vsync
-                if (_shownEvent == nil)
-                    _shownEvent = [_device newSharedEvent];
-                [self signal: _shownEvent value: ++_shownValue];
-                shownSignalled = true;
+                // MGL_SWAP_WAIT_SHOWN: the next frame's work starts once this
+                // one is on its way to the screen. It helps a GPU-bound frame
+                // keep its vsync, and costs the overlap between frames.
+                if (ctx->swap_wait_shown)
+                {
+                    if (_shownEvent == nil)
+                        _shownEvent = [_device newSharedEvent];
+                    [self signal: _shownEvent value: ++_shownValue];
+                    shownSignalled = true;
+                }
             }
 
         } @catch (NSException *exception) {
@@ -24688,11 +24723,14 @@ static void mglCaptureAtExit(void)
         // queue lives until its drain returns, after the new one is made, so
         // the current queue cannot have its address.
         if (ignored == (__bridge void *)_commandQueue)
-            [self replaceCommandQueue];
+            [self replaceCommandQueueDraining: true];
     }
 
     return _commandQueue;
 }
+
+// how long replacing an ignored queue waits for the old one
+#define MGL_QUEUE_DRAIN_LIMIT_NS (2 * NSEC_PER_SEC)
 
 // What hangs on the old queue, and what becomes of it:
 // - command buffers already committed, and their completion handlers: they
@@ -24716,7 +24754,7 @@ static void mglCaptureAtExit(void)
 // - handlers of old-queue buffers that complete during or after the drain:
 //   they may report the old queue ignored again, which workQueue passes over,
 //   since it is no longer the current one.
-- (void) replaceCommandQueue
+- (void) replaceCommandQueueDraining: (bool) drainOld
 {
     id<MTLCommandQueue> old = _commandQueue;
     id<MTLCommandQueue> q = [_device newCommandQueueWithMaxCommandBufferCount: _queueDepth ? _queueDepth : 64];
@@ -24733,14 +24771,17 @@ static void mglCaptureAtExit(void)
 
     // Command buffers on two queues are not ordered against each other: what
     // the GL thread sends next waits for everything on the old queue. On an
-    // ignored queue this wait is over at once.
-    if (old)
+    // ignored queue this wait is over at once; a hung one is given up on.
+    if (old && drainOld)
     {
         id<MTLCommandBuffer> drain = [old commandBuffer];
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
 
+        [drain addCompletedHandler: ^(id<MTLCommandBuffer> cb) { dispatch_semaphore_signal(done); }];
         [drain commit];
         ctx->stats.gpu_waits++;
-        [drain waitUntilCompleted];
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, MGL_QUEUE_DRAIN_LIMIT_NS)) != 0)
+            MGL_NSERR(@"MGL: the old command queue did not finish in time; work goes to the new one anyway");
     }
 
     ctx->stats.queue_resets++;
@@ -24845,7 +24886,8 @@ static void mglCaptureAtExit(void)
 
     [self cleanupCommandBuffer];
 
-    [self replaceCommandQueue];
+    // the GPU may be hung, so the old queue is not waited for
+    [self replaceCommandQueueDraining: false];
 
     // Reset pipeline state
     _pipelineState = nil;
@@ -25047,6 +25089,7 @@ static void mglCaptureAtExit(void)
     // the handler and a failed commit each let go of the count, whichever
     // comes first; the other does nothing
     __block int released = 0;
+    uint32_t delay_ms = ctx->test_completion_delay_ms;
 
     if (fail)
         ctx->test_fail_completions--;
@@ -25057,7 +25100,6 @@ static void mglCaptureAtExit(void)
     __atomic_add_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELAXED);
     mglGPUReportOwe(1);
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-        GLMContext doneCtx = __atomic_load_n(&blockSelf->ctx, __ATOMIC_ACQUIRE);
         bool first = __atomic_exchange_n(&released, 1, __ATOMIC_ACQ_REL) == 0;
         NSError *error = buffer.error;
 
@@ -25081,8 +25123,16 @@ static void mglCaptureAtExit(void)
             for (NSArray *p in promises)
                 raiseLostSignal(p[0], [p[1] unsignedLongLongValue]);
 
-        if (doneCtx)
-            mglNoteIdleEpoch(doneCtx, doneEpoch);
+        if (__builtin_expect(delay_ms != 0, 0))
+            usleep(delay_ms * 1000);
+
+        // contextGone forgets the context under this lock before it is freed
+        @synchronized (blockSelf) {
+            GLMContext doneCtx = __atomic_load_n(&blockSelf->ctx, __ATOMIC_ACQUIRE);
+
+            if (doneCtx)
+                mglNoteIdleEpoch(doneCtx, doneEpoch);
+        }
         // its GPU time is added before the counts let go of it
         [blockSelf addGPUTimeOf: buffer owed: first];
         if (first)

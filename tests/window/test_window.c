@@ -211,6 +211,58 @@ static int backKept(void)
     return !undefined;
 }
 
+// MGL_SWAP_WAIT_SHOWN, read when the context is made: each vsync frame's GPU
+// work waits for the last one to be on its way to the screen. The frames
+// still arrive whole and in order.
+static void swapWaitShownFrames(void)
+{
+    static const unsigned char colours[][4] = {
+        { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 255, 255, 0 }, { 0, 255, 255 }, { 255, 0, 255 },
+    };
+    const int frames = (int)(sizeof colours / sizeof colours[0]);
+    GLuint vao, prog, before;
+    int w, h, ok = 1;
+
+    setenv("MGL_SWAP_WAIT_SHOWN", "1", 1);
+    glfwDefaultWindowHints();
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+    GLFWwindow *win = glfwCreateWindow(160, 120, "MooGL swap wait shown", NULL, NULL);
+    unsetenv("MGL_SWAP_WAIT_SHOWN");
+    check(win != NULL, "a window made with MGL_SWAP_WAIT_SHOWN");
+    if (!win)
+        return;
+
+    glfwMakeContextCurrent(win);
+    glfwSwapInterval(1);
+    prog = programOf(vs, solid_fs);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glUseProgram(prog);
+    glfwGetFramebufferSize(win, &w, &h);
+    glViewport(0, 0, w, h);
+
+    before = presented();
+    for (int i = 0; i < frames; i++)
+    {
+        unsigned char got[4];
+
+        setColour(colours[i]);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glfwSwapBuffers(win);
+        frontPixel(w / 2, h / 2, got);
+        ok &= same(got, colours[i]);
+    }
+    check(ok && presented() - before == (GLuint)frames,
+          "with MGL_SWAP_WAIT_SHOWN and vsync on, every frame is shown whole and in order");
+
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glfwDestroyWindow(win);
+}
+
 // Frames the way a double-buffered game draws them: no glDrawBuffer, so into
 // the back buffer, then a swap. GL_FRONT is the frame last shown at any time,
 // also while the next one is being drawn. GL leaves the back buffer undefined
@@ -1541,6 +1593,7 @@ int main(void)
     check(glGetError() == GL_NO_ERROR, "no GL errors");
 
     backBufferFrames();
+    swapWaitShownFrames();
     layerOpacity();
     glfwMakeContextCurrent(window);
 

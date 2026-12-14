@@ -279,6 +279,12 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
         ctx->swap_undefined = mglSwapUndefinedFromEnvironment();
     }
 
+    {
+        const char *wait = getenv("MGL_SWAP_WAIT_SHOWN");
+
+        ctx->swap_wait_shown = wait && *wait && strcmp(wait, "0") != 0;
+    }
+
     ctx->pixel_format.format = format;
     ctx->pixel_format.type = type;
 
@@ -585,6 +591,12 @@ void MGLset(GLMContext ctx, GLenum param, GLuint value)
         case MGL_TEST_FAIL_COMPLETION_CODE: ctx->test_fail_code = value; break;
         case MGL_TEST_FAIL_FN_VARIANTS: ctx->test_fail_fn_variants = value; break;
         case MGL_TEST_TEX_WRAP_OFF: ctx->test_tex_wrap_off = value != 0; ctx->state.dirty_bits |= DIRTY_TEX; break;
+        case MGL_TEST_COMPLETION_DELAY_MS: ctx->test_completion_delay_ms = value; break;
+        case MGL_TEST_HOLD_QUEUE:
+        case MGL_TEST_RESET_METAL:
+            if (ctx->mtl_funcs.mtlObj)
+                mtlTestAction(ctx->mtl_funcs.mtlObj, param, value);
+            break;
         case MGL_SWAP_UNDEFINED: ctx->swap_undefined = value != 0; break;
     }
 }

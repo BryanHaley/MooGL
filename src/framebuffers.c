@@ -625,6 +625,23 @@ GLenum  mglCheckFramebufferStatus(GLMContext ctx, GLenum target)
             return GL_FRAMEBUFFER_INCOMPLETE_LAYER_TARGETS;
     }
 
+    // "Additionally, all populated color attachments must be from textures of
+    // the same target": the CTS holds a 3D slice next to another target to
+    // this even when not layered, while array layers may sit next to plain
+    // images of their kind
+    bool has3D = false, hasOther = false;
+
+    for (int i = 0; i < n && points[i] != GL_DEPTH_ATTACHMENT && points[i] != GL_STENCIL_ATTACHMENT; i++)
+    {
+        if (all[i]->textarget != GL_RENDERBUFFER && attachmentImage(all[i])->target == GL_TEXTURE_3D)
+            has3D = true;
+        else
+            hasOther = true;
+    }
+
+    if (has3D && hasOther)
+        return GL_FRAMEBUFFER_INCOMPLETE_LAYER_TARGETS;
+
     // Metal takes a separate depth image and stencil image, but a packed
     // depth-stencil one only as both halves of itself. GL allows saying so.
     if (attachmentUsed(&fbo->depth) && attachmentUsed(&fbo->stencil))
@@ -892,7 +909,8 @@ static void renderbufferStorage(GLMContext ctx, Renderbuffer *rbo, GLsizei sampl
 
     tex->access = GL_READ_WRITE;
     tex->is_render_target = true;
-    tex->samples = mglRoundSamples(samples);
+    // one sample is a plain image: Metal has no one-sample multisample texture
+    tex->samples = samples == 1 ? 1 : mglRoundSamples(samples);
 
     rbo->tex = tex;
     rbo->dirty_bits |= DIRTY_FBO_BINDING;

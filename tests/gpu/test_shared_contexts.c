@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 
@@ -4498,3 +4499,36 @@ out:
     MGLsetCurrentContext(was);
 }
 #endif
+
+// A command buffer that completes after its context is destroyed, past the
+// two seconds contextGone waits: its handler finds the context forgotten and
+// leaves it alone. Run under Guard Malloc, so a write into the freed context
+// faults.
+GPU_TEST(shared_contexts, a_completion_after_its_context_is_gone_leaves_it_alone)
+{
+    static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
+    GLMContext h = MGLgetCurrentContext();
+    GLMContext a;
+    MGLTestTarget t;
+
+    if (!mgl_run_in_child("shared_contexts.a_completion_after_its_context_is_gone_leaves_it_alone", guard))
+        return;
+
+    a = newContext(NULL);
+    CHECK(a);
+    MGLsetCurrentContext(a);
+    mgl_target_create(&t, W, H, GL_RGBA8, 0);
+    glFinish();
+
+    MGLset(a, MGL_TEST_COMPLETION_DELAY_MS, 2500);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glFlush();
+
+    MGLsetCurrentContext(h);
+    destroyGLMContext(a);
+
+    // the handler held back above runs in here
+    usleep(2000 * 1000);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}

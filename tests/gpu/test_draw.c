@@ -9,6 +9,8 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <time.h>
 
 #include "mgl_test.h"
 #include "harness.h"
@@ -2923,4 +2925,100 @@ GPU_TEST(draw, a_draw_with_no_program_after_the_last_was_deleted_draws_nothing)
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     mgl_target_destroy(&t);
+}
+
+typedef struct {
+    GLMContext ctx;
+    unsigned ms;
+} HoldRelease;
+
+static void *releaseHoldLater(void *arg)
+{
+    HoldRelease *r = (HoldRelease *)arg;
+
+    usleep(r->ms * 1000);
+    MGLset(r->ctx, MGL_TEST_HOLD_QUEUE, 0);
+    return NULL;
+}
+
+static double secondsNow(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+// The reset after a Metal error moves to a new queue without waiting for the
+// old one, which may be hung: here it is stuck behind a wait released only
+// four seconds later, and the reset returns at once. Drawing goes on after it.
+GPU_TEST(draw, a_reset_after_an_error_does_not_wait_for_a_stuck_queue)
+{
+    HoldRelease rel = { MGLgetCurrentContext(), 4000 };
+    MGLTestTarget t;
+    unsigned char *px, c[4];
+    pthread_t th;
+    double t0, waited;
+
+    mgl_target_create(&t, 8, 8, GL_RGBA8, 0);
+    glFinish();
+
+    MGLset(NULL, MGL_TEST_HOLD_QUEUE, 1);
+    pthread_create(&th, NULL, releaseHoldLater, &rel);
+    t0 = secondsNow();
+    MGLset(NULL, MGL_TEST_RESET_METAL, 1);
+    waited = secondsNow() - t0;
+
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    px = mgl_read_rgba8(&t);
+    mgl_pixel_at(px, &t, 4, 4, c);
+    free(px);
+    pthread_join(th, NULL);
+    glFinish();
+
+    CHECK_MSG(waited < 2.0, "the reset waited %.1f s for the stuck queue", waited);
+    CHECK_MSG(c[0] < 5 && c[1] > 250, "drew %u,%u,%u after the reset, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    mgl_target_destroy(&t);
+}
+
+// Replacing a queue Metal ignores waits for the old queue so that work stays
+// in order, but not for ever: here the old queue is stuck for six seconds,
+// and the replacement gives up after its two.
+GPU_TEST(draw, replacing_an_ignored_queue_gives_up_on_a_stuck_one)
+{
+    HoldRelease rel = { MGLgetCurrentContext(), 6000 };
+    GLuint reset0 = 0, reset1 = 0;
+    pthread_t th;
+    double t0, waited;
+    GLsync s;
+
+    glClear(GL_COLOR_BUFFER_BIT);
+    glFinish();
+
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETION_CODE, 4);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+    glClientWaitSync(s, 0, 2000000000ull);
+    glDeleteSync(s);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, 0);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETION_CODE, 0);
+
+    MGLget(NULL, MGL_STAT_QUEUE_RESETS, &reset0);
+    MGLset(NULL, MGL_TEST_HOLD_QUEUE, 1);
+    pthread_create(&th, NULL, releaseHoldLater, &rel);
+    t0 = secondsNow();
+    glClear(GL_COLOR_BUFFER_BIT);
+    glFlush();
+    waited = secondsNow() - t0;
+    MGLget(NULL, MGL_STAT_QUEUE_RESETS, &reset1);
+    pthread_join(th, NULL);
+    glFinish();
+
+    CHECK_MSG(reset1 - reset0 == 1, "%u queues replaced, want 1", reset1 - reset0);
+    CHECK_MSG(waited > 1.0 && waited < 5.0, "the replacement waited %.1f s, want about 2", waited);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }

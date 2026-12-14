@@ -5710,3 +5710,61 @@ GPU_TEST(invalidation, an_invalidation_after_binding_away_from_an_open_pass_acts
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
     invKitFree(&k);
 }
+
+// GL 4.6 9.4.2: the sample counts of all attachments agree. A renderbuffer
+// asked for one sample keeps one, so one beside two samples is incomplete.
+GPU_TEST(framebuffer, renderbuffers_of_one_and_two_samples_are_incomplete)
+{
+    GLuint fbo, rbo[2];
+    GLint samples = 0;
+
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glGenRenderbuffers(2, rbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, rbo[0]);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, 1, GL_R8, 1, 1);
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES, &samples);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo[0]);
+    CHECK_EQ_INT(samples, 1);
+    CHECK_EQ_UINT(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+
+    glBindRenderbuffer(GL_RENDERBUFFER, rbo[1]);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, 2, GL_R8, 1, 1);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_RENDERBUFFER, rbo[1]);
+    CHECK_EQ_UINT(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteRenderbuffers(2, rbo);
+}
+
+// GL 4.6 9.4.2: "all populated color attachments must be from textures of the
+// same target", read for any colour attachment of a texture with layers
+// (as the CTS reads it). Two 2D textures, or two faces of cube maps, are fine.
+GPU_TEST(framebuffer, colour_attachments_of_a_3d_slice_and_a_2d_texture_are_incomplete)
+{
+    GLuint fbo, tex[3];
+
+    glGenTextures(3, tex);
+    glBindTexture(GL_TEXTURE_3D, tex[0]);
+    glTexStorage3D(GL_TEXTURE_3D, 1, GL_R8, 2, 2, 2);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R8, 1, 1);
+    glBindTexture(GL_TEXTURE_2D, tex[2]);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R8, 1, 1);
+
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[1], 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, tex[2], 0);
+    CHECK_EQ_UINT(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+
+    glFramebufferTexture3D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_3D, tex[0], 0, 0);
+    CHECK_EQ_UINT(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_INCOMPLETE_LAYER_TARGETS);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(3, tex);
+}

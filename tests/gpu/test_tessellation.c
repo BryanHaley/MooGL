@@ -1566,3 +1566,72 @@ GPU_TEST(tessellation, a_plain_draw_after_a_tessellated_one_sends_its_own_unifor
 {
     tessThenPlain(0);
 }
+
+// An evaluation stage that reads gl_in and adds to a storage buffer with an
+// atomic. Atomics put the stage's device memory in coherent(device), which
+// the raw input buffer it reads gl_in from had to agree with, or Metal
+// refused the shader.
+GPU_TEST(tessellation, evaluation_stage_reads_gl_in_and_adds_to_a_buffer_atomically)
+{
+    static const char *TCS1 =
+        "#version 430\n"
+        "layout(vertices = 1) out;\n"
+        "void main() {\n"
+        "    gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;\n"
+        "    gl_TessLevelOuter[0] = 1.0; gl_TessLevelOuter[1] = 1.0;\n"
+        "    gl_TessLevelOuter[2] = 1.0; gl_TessLevelInner[0] = 1.0;\n"
+        "}\n";
+    static const char *TES1 =
+        "#version 430\n"
+        "layout(triangles, point_mode) in;\n"
+        "layout(std430, binding = 0) buffer Count { uint n; };\n"
+        "void main() {\n"
+        "    atomicAdd(n, 1u);\n"
+        "    gl_Position = gl_in[0].gl_Position;\n"
+        "}\n";
+    static const char *FS1 =
+        "#version 430\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(1.0); }\n";
+    static const GLfloat pt[2] = { 0, 0 };
+    GLuint prog, buf, vao, vbo, zero = 0, got = 0;
+    char log[2048];
+    MGLTestTarget t;
+
+    prog = linkStages(VS, TCS1, TES1, FS1, log, sizeof log);
+    CHECK_MSG(prog != 0, "link: %s", log);
+    if (!prog || !mgl_target_create(&t, 4, 4, GL_RGBA8, 0))
+        return;
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof zero, &zero, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 4, 4);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof pt, pt, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+
+    glUseProgram(prog);
+    glPatchParameteri(GL_PATCH_VERTICES, 1);
+    glDrawArrays(GL_PATCHES, 0, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, &got);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    // level 1 triangles in point mode: three points, each run at least once
+    CHECK_MSG(got >= 3, "the evaluation stage ran %u times, want at least 3", got);
+
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}

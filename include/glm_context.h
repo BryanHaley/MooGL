@@ -1082,6 +1082,7 @@ void  mglForgetContextLabels(GLMContext ctx);
 void  mtlReleaseRetained(void *obj);
 void  mtlContextGone(void *obj);
 uint64_t mtlGPUTime(void *obj, bool *waited);
+void  mtlTestAction(void *obj, GLenum which, GLuint value);
 void  mglSweepRetiredTextures(GLMContext ctx);
 void  mglSweepRetiredRenderbuffers(GLMContext ctx);
 void  mglFreeTextureObject(GLMContext ctx, Texture *tex);
@@ -2434,6 +2435,10 @@ typedef struct GLMContextRec_t {
     // allow; the window then copies no frame back into it
     bool swap_undefined;
 
+    // MGL_SWAP_WAIT_SHOWN: after a vsync swap the next frame's GPU work waits
+    // until this one is on its way to the screen
+    bool swap_wait_shown;
+
     // the GL version to report, when not 4.6: Apple's legacy CGL contexts
     // said 2.1, and old apps take the paths that number leads them down
     int reported_major, reported_minor;
@@ -2492,6 +2497,7 @@ typedef struct GLMContextRec_t {
     // buffers committed are reported complete with an error, the way the
     // system reports one it killed for hanging the GPU
     uint32_t    test_fail_completions;
+    uint32_t    test_completion_delay_ms;
     // MGL_TEST_PAGE_CHECKS_OFF (MGLset): pageCheckStages: answers none,
     // the wrong choice the page-check tests must catch
     bool        test_page_checks_off;
@@ -2718,6 +2724,9 @@ enum {
     MGL_TEST_PAGE_CHECKS_OFF,       // 1: every stage takes its function without the sparse-page checks, even where an image unit needs them
     MGL_TEST_FAIL_FN_VARIANTS,      // 1: every function variant compile fails with a compiler error; 2: with an internal error (retried)
     MGL_TEST_TEX_WRAP_OFF,          // 1: every stage takes its function without the texture-parameter wrapper, even where a texture needs it
+    MGL_TEST_COMPLETION_DELAY_MS,   // n: each completion handler waits n ms before it notes its context's idle epoch
+    MGL_TEST_HOLD_QUEUE,            // 1: the current command queue stops at a wait only 0 releases
+    MGL_TEST_RESET_METAL,           // any: runs the recovery reset that follows a Metal error
 
     // context options, for MGLset and MGLget. Public: each has a fixed value
     // that is never renumbered, so counters and test switches added above
