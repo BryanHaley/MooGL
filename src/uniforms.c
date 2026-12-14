@@ -22,6 +22,7 @@
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include "spirv_cross_c.h"
 
 #include "shaders.h"
@@ -83,6 +84,8 @@ GLint mglArrayOfArraysElement(const char *subs, const GLint *dims, GLint dim_cou
     return flat;
 }
 
+GLint mglUniformLocationOf(Program *ptr, const GLchar *name);
+
 GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
 {
     if (isProgram(ctx, program) == GL_FALSE)
@@ -99,13 +102,24 @@ GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
     // this used to assert on the name and then dereference the pointer
     ERROR_CHECK_RETURN_VALUE(ptr, GL_INVALID_OPERATION, -1);
 
-    if (!ptr->executable)
+    // a link that failed assigns no locations (GL 4.6 7.3.1), even while an
+    // executable from before runs on where it is in use
+    if (ptr->link_status != GL_TRUE)
     {
-        ERROR_RETURN_VALUE(GL_INVALID_OPERATION, 0);
+        ERROR_RETURN_VALUE(GL_INVALID_OPERATION, -1);
 
         return -1;
     }
 
+    return mglUniformLocationOf(ptr, name);
+}
+
+// A uniform's location in the executable the program runs: after a failed
+// relink, the one it kept. For MGL's own copies of a program's state, which
+// a failed link does not take from it (GL 4.6 7.3); glGetUniformLocation
+// refuses then.
+GLint mglUniformLocationOf(Program *ptr, const GLchar *name)
+{
 
     {
         // "u[3]" names the fourth element of an array uniform, whose location
@@ -219,7 +233,7 @@ GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
         char flat[256];
 
         if (strncmp(name, "mglS_", 5) && mglOpaqueStructUniformName(name, flat, sizeof flat))
-            return mglGetUniformLocation(ctx, program, flat);
+            return mglUniformLocationOf(ptr, flat);
     }
 
     return -1;
@@ -294,6 +308,8 @@ void mglBuildOpaqueViews(Program *ptr)
     GLuint cap = 0;
 
     mglFreeOpaqueViews(ptr);
+    // a link has just rebuilt the resource lists
+    mglForgetUniformSlots(ptr);
 
     for (int stage = _VERTEX_SHADER; stage < _MAX_SHADER_TYPES; stage++)
         for (int t = 0; t < MGL_OPAQUE_RES_COUNT; t++)
@@ -395,7 +411,24 @@ static SpirvResource *opaqueAt(Program *ptr, GLuint index)
     return NULL;
 }
 
-SpirvResource *mglOpaqueUniformByLocation(Program *ptr, GLint location)
+// Where one location's uniform sits in the resource lists, by index so a list
+// that is reallocated cannot leave a stale pointer behind. stage is -1 for none.
+typedef struct {
+    GLshort stage, type;
+    GLuint index;
+} MglResRef;
+
+typedef struct MglUniformSlot_t {
+    MglResRef exact;    // the first UNIFORM_CONSTANT entry declared at exactly this location
+    MglResRef plain;    // the plain uniform (not a struct owner) whose elements cover it
+    MglResRef opaque;   // the sampler or image whose elements cover it
+    GLint element;      // which element of plain
+} MglUniformSlot;
+
+static const MglUniformSlot *uniformSlot(Program *ptr, GLint location, bool *usable);
+static SpirvResource *slotResource(Program *ptr, MglResRef r);
+
+static SpirvResource *opaqueUniformScan(Program *ptr, GLint location)
 {
     int n = opaqueCount(ptr);
 
@@ -414,6 +447,17 @@ SpirvResource *mglOpaqueUniformByLocation(Program *ptr, GLint location)
     }
 
     return NULL;
+}
+
+SpirvResource *mglOpaqueUniformByLocation(Program *ptr, GLint location)
+{
+    bool usable;
+    const MglUniformSlot *slot = uniformSlot(ptr, location, &usable);
+
+    if (!usable)
+        return opaqueUniformScan(ptr, location);
+
+    return slot ? slotResource(ptr, slot->opaque) : NULL;
 }
 
 
@@ -470,9 +514,15 @@ int mglActiveUniformCount(Program *ptr)
     return uniformCount(ptr);
 }
 
+// These walk what the application may query. A failed link leaves nothing
+// to report (GL 4.6 7.3: "any information about a previous link ... is
+// lost"), even when the program in use keeps running its old executable.
 static int uniformCount(Program *ptr)
 {
     int n = 0;
+
+    if (ptr->link_status != GL_TRUE)
+        return 0;
 
     for (int stage = _VERTEX_SHADER; stage < _MAX_SHADER_TYPES; stage++)
         n += plainUniformCount(ptr, stage);
@@ -567,6 +617,9 @@ static int uniformIndexByName(Program *ptr, const char *name)
 {
     GLuint seen = 0;
 
+    if (ptr->link_status != GL_TRUE)
+        return -1;
+
     for (int stage = _VERTEX_SHADER; stage < _MAX_SHADER_TYPES; stage++)
     {
         GLuint n = plainUniformCount(ptr, stage);
@@ -656,7 +709,9 @@ static GLint blockInstances(const SpirvResource *r)
     return r->array_size > 1 ? r->array_size : 1;
 }
 
-static int uniformBlockCount(Program *ptr)
+// every uniform block of the executable the program runs, the one kept
+// after a failed relink
+static int keptUniformBlockCount(Program *ptr)
 {
     int n = 0;
 
@@ -670,6 +725,12 @@ static int uniformBlockCount(Program *ptr)
     }
 
     return n;
+}
+
+// what the application may query: nothing after a failed link
+static int uniformBlockCount(Program *ptr)
+{
+    return ptr->link_status == GL_TRUE ? keptUniformBlockCount(ptr) : 0;
 }
 
 // The resource holding block `index`, and which element of an instance array
@@ -758,6 +819,7 @@ GLboolean isShader(GLMContext ctx, GLuint shader);
         ERROR_CHECK_RETURN((ptr), mglProgramNameError(ctx, program)); \
     } while (0)
 static SpirvResource *plainUniformByLocation(Program *ptr, GLint location, GLint *element);
+static SpirvResource *uniformByLocation(Program *ptr, GLint location);
 static GLsizei glTypeSizeBytes(GLenum type);
 static size_t storedElementSize(Program *pp, SpirvResource *res);
 static GLuint boolComponentsFor(GLenum gl_type);
@@ -1111,7 +1173,9 @@ GLint mglUniformBlockBindingOf(Program *ptr, GLuint index)
     GLint element = -1;
     SpirvResource *blk;
 
-    if (index >= (GLuint)uniformBlockCount(ptr))
+    // MGL's own copies of the program's state read this: a failed relink
+    // leaves the bindings of the executable it kept (GL 4.6 7.3)
+    if (index >= (GLuint)keptUniformBlockCount(ptr))
         return -1;
 
     blk = uniformBlockAtElement(ptr, index, &element);
@@ -1159,7 +1223,8 @@ void mglUniformBlockBinding(GLMContext ctx, GLuint program, GLuint uniformBlockI
         }
     }
 
-    // bindings are read at draw time
+    // bindings are read at draw time, by every context using the program
+    ptr->maps_serial = mglNextMapsSerial();
     ctx->state.dirty_bits |= DIRTY_BUFFER_BASE_STATE;
 }
 
@@ -1194,7 +1259,7 @@ Program *programForUniform(GLMContext ctx, GLuint program)
 
     ERROR_CHECK_RETURN_VALUE(pptr, mglProgramNameError(ctx, program), NULL);
 
-    ERROR_CHECK_RETURN_VALUE(pptr->link_status == GL_TRUE && pptr->executable,
+    ERROR_CHECK_RETURN_VALUE((pptr->link_status == GL_TRUE || ctx->uniform_kept_write) && pptr->executable,
                              GL_INVALID_OPERATION, NULL);
 
     return pptr;
@@ -1261,7 +1326,7 @@ static size_t storedElementSize(Program *pp, SpirvResource *res)
 }
 
 // The uniform declared at this location, or NULL if the program has none.
-static SpirvResource *uniformByLocation(Program *ptr, GLint location)
+static SpirvResource *uniformByLocationScan(Program *ptr, GLint location)
 {
     if (location < 0)
         return NULL;
@@ -1302,7 +1367,7 @@ static bool uniformWriteFits(Program *ptr, GLint location, GLsizei size)
 
 // The plain uniform that owns a location, or NULL. An array uniform owns
 // array_size consecutive locations, one per element.
-static SpirvResource *plainUniformByLocation(Program *ptr, GLint location, GLint *element)
+static SpirvResource *plainUniformByLocationScan(Program *ptr, GLint location, GLint *element)
 {
     if (element)
         *element = 0;
@@ -1331,6 +1396,205 @@ static SpirvResource *plainUniformByLocation(Program *ptr, GLint location, GLint
     }
 
     return NULL;
+}
+
+static const MglResRef mgl_no_ref = { -1, 0, 0 };
+
+static SpirvResource *slotResource(Program *ptr, MglResRef r)
+{
+    SpirvResourceList *list;
+
+    if (r.stage < 0)
+        return NULL;
+
+    list = &ptr->spirv_resources_list[r.stage][r.type];
+
+    return r.index < list->count ? &list->list[r.index] : NULL;
+}
+
+void mglForgetUniformSlots(Program *ptr)
+{
+    free(ptr->uniform_slots);
+    ptr->uniform_slots = NULL;
+    ptr->uniform_slot_count = 0;
+    ptr->uniform_slots_built = GL_FALSE;
+}
+
+// The first entry, in the order the scans walk, wins each location, so the
+// table answers exactly what uniformByLocationScan, plainUniformByLocationScan
+// and opaqueUniformScan would for every location below MAX_UNIFORM_LOCATIONS.
+static void buildUniformSlots(Program *ptr)
+{
+    GLint highest = -1;
+
+    mglForgetUniformSlots(ptr);
+    ptr->uniform_slots_built = GL_TRUE;
+
+    for (int stage = _VERTEX_SHADER; stage < _MAX_SHADER_TYPES; stage++)
+    {
+        SpirvResourceList *list = &ptr->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
+
+        for (GLuint i = 0; i < list->count; i++)
+        {
+            SpirvResource *r = &list->list[i];
+            GLint n = r->array_size > 1 ? r->array_size : 1;
+
+            if (r->location == MGL_NO_LOCATION || r->location >= MAX_UNIFORM_LOCATIONS)
+                continue;
+
+            if ((GLint)r->location > highest)
+                highest = (GLint)r->location;
+
+            if (!uniformIsStructOwner(r) && (GLint)r->location + n - 1 > highest)
+                highest = (GLint)r->location + n - 1;
+        }
+
+        for (int t = 0; t < MGL_OPAQUE_RES_COUNT; t++)
+        {
+            SpirvResourceList *ol = &ptr->spirv_resources_list[stage][mgl_opaque_res_types[t]];
+
+            for (GLuint i = 0; i < ol->count; i++)
+            {
+                SpirvResource *r = &ol->list[i];
+                GLint n = r->array_size > 1 ? r->array_size : 1;
+
+                if (r->location == MGL_NO_LOCATION || r->location >= MAX_UNIFORM_LOCATIONS)
+                    continue;
+
+                if ((GLint)r->location + n - 1 > highest)
+                    highest = (GLint)r->location + n - 1;
+            }
+        }
+    }
+
+    if (highest >= MAX_UNIFORM_LOCATIONS)
+        highest = MAX_UNIFORM_LOCATIONS - 1;
+
+    if (highest < 0)
+        return;
+
+    MglUniformSlot *slots = (MglUniformSlot *)malloc((size_t)(highest + 1) * sizeof(MglUniformSlot));
+
+    if (slots == NULL)
+    {
+        // the scans still answer
+        ptr->uniform_slots_built = GL_FALSE;
+        return;
+    }
+
+    for (GLint l = 0; l <= highest; l++)
+    {
+        slots[l].exact = slots[l].plain = slots[l].opaque = mgl_no_ref;
+        slots[l].element = 0;
+    }
+
+    for (int stage = _VERTEX_SHADER; stage < _MAX_SHADER_TYPES; stage++)
+    {
+        SpirvResourceList *list = &ptr->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
+
+        for (GLuint i = 0; i < list->count; i++)
+        {
+            SpirvResource *r = &list->list[i];
+            MglResRef ref = { (GLshort)stage, SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT, i };
+            GLint base = (GLint)r->location;
+            GLint n = r->array_size > 1 ? r->array_size : 1;
+
+            if (r->location == MGL_NO_LOCATION || r->location >= MAX_UNIFORM_LOCATIONS)
+                continue;
+
+            if (slots[base].exact.stage < 0)
+                slots[base].exact = ref;
+
+            if (uniformIsStructOwner(r))
+                continue;
+
+            for (GLint e = 0; e < n && base + e <= highest; e++)
+                if (slots[base + e].plain.stage < 0)
+                {
+                    slots[base + e].plain = ref;
+                    slots[base + e].element = e;
+                }
+        }
+    }
+
+    for (int stage = _VERTEX_SHADER; stage < _MAX_SHADER_TYPES; stage++)
+        for (int t = 0; t < MGL_OPAQUE_RES_COUNT; t++)
+        {
+            SpirvResourceList *ol = &ptr->spirv_resources_list[stage][mgl_opaque_res_types[t]];
+
+            for (GLuint i = 0; i < ol->count; i++)
+            {
+                SpirvResource *r = &ol->list[i];
+                MglResRef ref = { (GLshort)stage, (GLshort)mgl_opaque_res_types[t], i };
+                GLint base = (GLint)r->location;
+                GLint n = r->array_size > 1 ? r->array_size : 1;
+
+                if (r->location == MGL_NO_LOCATION || r->location >= MAX_UNIFORM_LOCATIONS)
+                    continue;
+
+                for (GLint e = 0; e < n && base + e <= highest; e++)
+                    if (slots[base + e].opaque.stage < 0)
+                        slots[base + e].opaque = ref;
+            }
+        }
+
+    ptr->uniform_slots = slots;
+    ptr->uniform_slot_count = highest + 1;
+}
+
+// the table again for lists that have just changed
+void mglBuildUniformSlots(Program *ptr)
+{
+    buildUniformSlots(ptr);
+}
+
+// The slot for a location, or NULL when nothing is declared there. usable is
+// false when the table cannot answer (a location past MAX_UNIFORM_LOCATIONS,
+// or no table), and the caller then scans as it always did.
+static const MglUniformSlot *uniformSlot(Program *ptr, GLint location, bool *usable)
+{
+    *usable = false;
+
+    if (location < 0 || location >= MAX_UNIFORM_LOCATIONS)
+        return NULL;
+
+    // built where the lists change (link, translation), never from here: a
+    // draw on another thread may be reading the program, and a build frees
+    // the old table
+    if (!ptr->uniform_slots_built)
+        return NULL;
+
+    *usable = true;
+
+    return location < ptr->uniform_slot_count ? &ptr->uniform_slots[location] : NULL;
+}
+
+static SpirvResource *uniformByLocation(Program *ptr, GLint location)
+{
+    bool usable;
+    const MglUniformSlot *slot = uniformSlot(ptr, location, &usable);
+
+    if (!usable)
+        return uniformByLocationScan(ptr, location);
+
+    return slot ? slotResource(ptr, slot->exact) : NULL;
+}
+
+static SpirvResource *plainUniformByLocation(Program *ptr, GLint location, GLint *element)
+{
+    bool usable;
+    const MglUniformSlot *slot = uniformSlot(ptr, location, &usable);
+    SpirvResource *res;
+
+    if (!usable)
+        return plainUniformByLocationScan(ptr, location, element);
+
+    res = slot ? slotResource(ptr, slot->plain) : NULL;
+
+    if (element)
+        *element = res ? slot->element : 0;
+
+    return res;
 }
 
 static GLuint boolComponentsFor(GLenum gl_type)
@@ -1401,6 +1665,276 @@ static GLsizei packStructBools(GLenum gl_type, const void *src, GLsizei size, GL
     return total;
 }
 
+// The uniforms the driver writes at draw time -- the alpha test, the depth
+// range, gl_NumSamples, the sample-mask switch, the feedback, geometry,
+// tessellation and mesh emulation, the compatibility built-ins -- carry state
+// of the context that draws, not of the program. Kept in the program's
+// storage, two contexts drawing one program on two threads wrote each other's
+// values under each other's draws. They live in the drawing context instead:
+// at link each gets an id, one per name for the process (driverIdFor), and
+// mglUniformStorageSlot hands out the context's buffer for it wherever the
+// program's would have been, to the writes here and to the renderer's map of
+// what a draw sends. A context's buffer for a name serves every program it
+// draws: each writes the value before it draws.
+enum { MGL_DRIVER_FIXED_IDS = 6, MGL_DRIVER_STORE_FIRST = 64 };
+
+static pthread_mutex_t driver_id_lock = PTHREAD_MUTEX_INITIALIZER;
+static char **driver_id_names;
+static GLuint driver_id_count, driver_id_room;
+
+// The six driver_cache keeps have the first ids, fixed, so they never fail
+// to get one; with the context's storage made with room for them
+// (mglMakeDriverStore), it is always where they live, which is what lets a
+// draw trust driver_cache without asking the program
+static const char *const fixed_driver_names[MGL_DRIVER_FIXED_IDS] = {
+    MGL_NUM_SAMPLES_NAME, MGL_INDEXED_DRAW_NAME, MGL_SAMPLE_MASK_FORCE, MGL_DEPTH_RANGE_NAME,
+#ifdef MGL_COMPAT_PROFILE
+    MGL_ALPHA_FUNC_NAME, MGL_ALPHA_REF_NAME,
+#else
+    // no alpha test without the compatibility profile: the two ids stay
+    // reserved, under names no uniform can have
+    "", "",
+#endif
+};
+
+static GLushort driverIdFor(const char *name)
+{
+    GLuint id = 0;
+
+    for (GLuint i = 0; i < MGL_DRIVER_FIXED_IDS; i++)
+        if (!strcmp(fixed_driver_names[i], name))
+            return (GLushort)(i + 1);
+
+    pthread_mutex_lock(&driver_id_lock);
+
+    for (GLuint i = 0; i < driver_id_count && id == 0; i++)
+        if (!strcmp(driver_id_names[i], name))
+            id = MGL_DRIVER_FIXED_IDS + i + 1;
+
+    if (id == 0 && driver_id_count < 0xffff - MGL_DRIVER_FIXED_IDS)
+    {
+        if (driver_id_count == driver_id_room)
+        {
+            GLuint room = driver_id_room ? driver_id_room * 2 : 64;
+            char **grown = (char **)realloc(driver_id_names, room * sizeof(char *));
+
+            if (grown)
+            {
+                driver_id_names = grown;
+                driver_id_room = room;
+            }
+        }
+
+        if (driver_id_count < driver_id_room && (driver_id_names[driver_id_count] = strdup(name)) != NULL)
+            id = MGL_DRIVER_FIXED_IDS + ++driver_id_count;
+    }
+
+    pthread_mutex_unlock(&driver_id_lock);
+
+    return (GLushort)id;
+}
+
+// Where the value at location lives: the program's own storage, or for a
+// uniform the driver writes, this context's. location is in range.
+Buffer **mglUniformStorageSlot(GLMContext ctx, Program *pptr, GLint location)
+{
+    GLuint id = pptr->driver_ids ? pptr->driver_ids[location] : 0;
+
+    if (id == 0)
+        return &pptr->uniform_constants.buf[location];
+
+    if (id > ctx->driver_store_count)
+    {
+        GLuint count = id > 32 ? id + 32 : 64;
+        Buffer **grown = (Buffer **)realloc(ctx->driver_store, count * sizeof(Buffer *));
+
+        // without room the program's own storage still works, for one
+        // context; never for the fixed ids, which the store was made with
+        if (grown == NULL)
+            return &pptr->uniform_constants.buf[location];
+
+        memset(grown + ctx->driver_store_count, 0, (count - ctx->driver_store_count) * sizeof(Buffer *));
+        ctx->driver_store = grown;
+        ctx->driver_store_count = count;
+    }
+
+    return &ctx->driver_store[id - 1];
+}
+
+// Puts made, with its storage already made, in an empty slot, or gives it up
+// for the buffer another context put there first: two contexts may write a
+// program's uniform, or draw it unwritten, at once (the values are then the
+// application's race, but neither may lose a buffer the other is using, or
+// write into storage the other is still making).
+static Buffer *installStorage(GLMContext ctx, Buffer **slot, Buffer *made)
+{
+    Buffer *none = NULL;
+
+    if (__atomic_compare_exchange_n(slot, &none, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return made;
+
+    mglReleaseBufferStorage(ctx, made);
+    free(made);
+    return none;
+}
+
+// Made with the context, with room for the fixed ids, which then never fall
+// back to a program's own storage (mglUniformStorageSlot).
+bool mglMakeDriverStore(GLMContext ctx)
+{
+    ctx->driver_store = (Buffer **)calloc(MGL_DRIVER_STORE_FIRST, sizeof(Buffer *));
+    ctx->driver_store_count = ctx->driver_store ? MGL_DRIVER_STORE_FIRST : 0;
+
+    return ctx->driver_store != NULL;
+}
+
+// The context's storage goes with the context.
+void mglFreeDriverStore(GLMContext ctx)
+{
+    for (GLuint i = 0; i < ctx->driver_store_count; i++)
+        if (ctx->driver_store[i])
+        {
+            mglReleaseBufferStorage(ctx, ctx->driver_store[i]);
+            free(ctx->driver_store[i]);
+        }
+
+    free(ctx->driver_store);
+    ctx->driver_store = NULL;
+    ctx->driver_store_count = 0;
+    ctx->driver_cache.valid = 0;
+}
+
+// The storage location of the uniform at location, and the name its storage
+// is known by in every program: the variable's own, without an element or a
+// member. A struct member lives in the buffer of the whole variable, an
+// array of structs too (writeStructLeaf), whose layout is its type's, the
+// same in every program (the compatibility built-ins are declared once, in
+// compat_glsl.c).
+static void markDriverStorage(Program *pptr, GLint location)
+{
+    GLint element = 0, at, count;
+    SpirvResource *res;
+    char key[192];
+    GLushort id;
+
+    if (location < 0 || location >= MAX_UNIFORM_LOCATIONS)
+        return;
+
+    res = plainUniformByLocation(pptr, location, &element);
+
+    if (res == NULL || res->name == NULL)
+        return;
+
+    snprintf(key, sizeof key, "%s", res->name);
+    key[strcspn(key, "[.")] = 0;
+
+    if (res->offset >= 0)
+    {
+        at = (GLint)res->binding;
+        count = 1;
+    }
+    else
+    {
+        at = (GLint)res->location;
+        count = res->array_size > 1 ? res->array_size : 1;
+    }
+
+    if (at < 0 || at >= MAX_UNIFORM_LOCATIONS)
+        return;
+
+    if (pptr->driver_ids == NULL &&
+        (pptr->driver_ids = (GLushort *)calloc(MAX_UNIFORM_LOCATIONS, sizeof(GLushort))) == NULL)
+        return;
+
+    if ((id = driverIdFor(key)) == 0)
+        return;
+
+    // an array's elements share its first element's buffer
+    for (GLint k = 0; k < count && at + k < MAX_UNIFORM_LOCATIONS; k++)
+        pptr->driver_ids[at + k] = id;
+}
+
+#ifdef MGL_COMPAT_CONTEXTS
+void mglCompatMarkBuiltins(Program *prog, void (*mark)(Program *, GLint));
+#endif
+
+// the driver uniforms driver_cache keeps, a bit each
+enum {
+    MGL_DRIVER_NUM_SAMPLES = 1u << 0,
+    MGL_DRIVER_INDEXED = 1u << 1,
+    MGL_DRIVER_SAMPLE_MASK_OFF = 1u << 2,
+    MGL_DRIVER_DEPTH_RANGE = 1u << 3,
+    MGL_DRIVER_ALPHA_FUNC = 1u << 4,
+    MGL_DRIVER_ALPHA_REF = 1u << 5,
+};
+
+// whether a driver_cache uniform the link found has the context's storage
+static bool driverCacheStored(const Program *pptr, GLint location)
+{
+    return location < 0 || (location < MAX_UNIFORM_LOCATIONS && pptr->driver_ids && pptr->driver_ids[location]);
+}
+
+// At the end of a link, once every location is known: which of the program's
+// uniforms the driver writes. By name, since a location field a link path did
+// not set may hold anything.
+void mglAssignDriverStorage(Program *pptr)
+{
+    static const char *const names[] = {
+        MGL_NUM_SAMPLES_NAME, MGL_SAMPLE_MASK_FORCE, MGL_INDEXED_DRAW_NAME, MGL_DEPTH_RANGE_NAME,
+        MGL_NV_TASK_FIRST_NAME, MGL_NV_MESH_FIRST_NAME,
+#ifdef MGL_COMPAT_PROFILE
+        MGL_ALPHA_FUNC_NAME, MGL_ALPHA_REF_NAME,
+#endif
+        "mglXfbOnU", "mglXfbBaseU", "mglXfbCountU", "mglPatchesU",
+        "mglGsPrimsU", "mglGsIndexedU", "mglGsFirstU", "mglGsStrideU", "mglGsPerInstanceU",
+    };
+
+    bool any = false;
+
+    free(pptr->driver_ids);
+    pptr->driver_ids = NULL;
+
+    if (pptr->link_status != GL_TRUE)
+        return;
+
+    // every one of them is named mgl...; most programs have none, and a look
+    // up of each name (a hundred and more, with the built-ins) costs a link
+    for (int stage = 0; stage < _MAX_SHADER_TYPES && !any; stage++)
+    {
+        SpirvResourceList *list = &pptr->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
+
+        for (GLuint i = 0; i < list->count && !any; i++)
+            any = list->list[i].name && !strncmp(list->list[i].name, "mgl", 3);
+    }
+
+    if (!any)
+        return;
+
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        markDriverStorage(pptr, mglFindUniformByName(pptr, names[i]));
+
+#ifdef MGL_COMPAT_CONTEXTS
+    mglCompatMarkBuiltins(pptr, markDriverStorage);
+#endif
+
+    // A draw skips writing one of these while driver_cache says the
+    // context's storage holds its value, so each must live there; only
+    // memory for driver_ids can be missing, and then the link fails
+    // (GL_OUT_OF_MEMORY may be generated by any command, GL 4.6 2.3.1)
+    bool stored = driverCacheStored(pptr, pptr->num_samples_loc) && driverCacheStored(pptr, pptr->indexed_draw_loc) &&
+                  driverCacheStored(pptr, pptr->sample_mask_off_loc) && driverCacheStored(pptr, pptr->depth_range_loc);
+#ifdef MGL_COMPAT_PROFILE
+    stored = stored && driverCacheStored(pptr, pptr->alpha_func_loc) && driverCacheStored(pptr, pptr->alpha_ref_loc);
+#endif
+
+    if (!stored)
+    {
+        pptr->link_status = GL_FALSE;
+        free(pptr->log);
+        pptr->log = strdup("link failed: out of memory for the driver's uniforms");
+    }
+}
+
 // A uniform inside a plain struct shares one buffer with the rest of the
 // struct, so it is written in place rather than replacing the whole thing.
 // Metal pads each three-row column of a float matrix in a struct to 16 bytes
@@ -1428,7 +1962,9 @@ static bool writeStructLeaf(GLMContext ctx, Program *pptr, SpirvResource *res,
     if (owner < 0 || owner >= MAX_UNIFORM_LOCATIONS || res->block_size <= 0)
         return false;
 
-    buf = pptr->uniform_constants.buffers[owner].buf;
+    Buffer **slot = mglUniformStorageSlot(ctx, pptr, owner);
+
+    buf = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
 
     if (buf == NULL)
     {
@@ -1437,7 +1973,9 @@ static bool writeStructLeaf(GLMContext ctx, Program *pptr, SpirvResource *res,
         if (buf == NULL)
             return false;
 
-        pptr->uniform_constants.buffers[owner].buf = buf;
+        // the whole struct, zeroed, before another context can write it
+        initBufferData(ctx, buf, res->block_size, NULL, true);
+        buf = installStorage(ctx, slot, buf);
     }
 
     // the whole struct has to be there before a member lands in the middle
@@ -1448,6 +1986,11 @@ static bool writeStructLeaf(GLMContext ctx, Program *pptr, SpirvResource *res,
         return false;
 
     buf->size = res->block_size;
+
+    // a recorded draw may still read the struct's Metal storage; the column
+    // loop below writes several spots, so the whole struct is made safe
+    if (buf->data.mtl_data)
+        mglBufferPrepareCPUWrite(ctx, buf, 0, (size_t)res->block_size);
 
     if (boolComponentsFor(res->gl_type))
     {
@@ -1622,14 +2165,77 @@ void mglWriteProgramUniform(GLMContext ctx, Program *pptr, GLint location, GLint
     programUniformWrite(ctx, pptr, location, &value, sizeof(GLint));
 }
 
+// Floats of a vecN (cols 0) or a cols x rows matrix, written into the program
+// a context draws with: the compatibility built-ins. Through the struct and
+// never by its name, which after a relink in another context names the
+// struct that replaced it (publishRelink, program.c), while this context may
+// still draw with the old one.
+void mglWriteProgramUniformFloats(GLMContext ctx, Program *pptr, GLint location, const GLfloat *v, int cols, int rows)
+{
+    if (pptr == NULL || location < 0)
+        return;
+
+    ctx->uniform_setter = MGL_UNIFORM_SETTER(1, cols, rows);
+    programUniformWrite(ctx, pptr, location, v, (GLsizei)((cols ? cols : 1) * rows * (int)sizeof(GLfloat)));
+}
+
+
+
+// True when the plain uniform at location holds exactly value in its storage
+// and a write of this size would pass programUniformWrite's checks, so writing
+// the same value again could only end in its "same value" early return.
+static bool driverUniformHolds(GLMContext ctx, Program *pptr, GLint location, const void *value, GLsizei size)
+{
+    GLint element = 0;
+    SpirvResource *res = plainUniformByLocation(pptr, location, &element);
+    Buffer *buf;
+
+    if (res == NULL || element != 0 || res->offset >= 0 || boolComponentsFor(res->gl_type) ||
+        res->location != (GLuint)location || storedElementSize(pptr, res) == 0)
+        return false;
+
+    if (res->array_size <= 1 && size > glTypeSizeBytes(res->gl_type))
+        return false;
+
+    buf = *mglUniformStorageSlot(ctx, pptr, location);
+
+    return buf && buf->data.buffer_data && (size_t)size <= (size_t)buf->size &&
+           !memcmp((const void *)buf->data.buffer_data, value, (size_t)size);
+}
+
+// The driver writes its per-draw uniforms before every draw, almost always
+// with the value they already hold. They live in the context's storage
+// (mglUniformStorageSlot), so the value last written is kept on the context,
+// for every program it draws, and the write skipped while that storage is
+// known to still hold it; noteUniformStorageWrite drops that knowledge. The
+// context's storage is the only place these six live (fixed ids,
+// driverIdFor), so the cache is the context's word alone.
+static void driverUniformWrite(GLMContext ctx, Program *pptr, GLint location, GLuint bit,
+                               void *cached, const void *value, GLsizei size)
+{
+    ctx->uniform_setter = 0;
+
+    if ((ctx->driver_cache.valid & bit) && !memcmp(cached, value, (size_t)size))
+        return;
+
+    ctx->driver_cache.valid &= ~bit;
+    programUniformWrite(ctx, pptr, location, value, size);
+
+    if (driverUniformHolds(ctx, pptr, location, value, size))
+    {
+        memcpy(cached, value, (size_t)size);
+        ctx->driver_cache.valid |= bit;
+    }
+}
+
 // gl_BaseVertex is only the Metal base vertex for an element draw
 void mglWriteIndexedDraw(GLMContext ctx, Program *pptr, GLint indexed)
 {
     if (pptr == NULL || pptr->indexed_draw_loc < 0)
         return;
 
-    ctx->uniform_setter = 0;
-    programUniformWrite(ctx, pptr, pptr->indexed_draw_loc, &indexed, sizeof(GLint));
+    driverUniformWrite(ctx, pptr, pptr->indexed_draw_loc, MGL_DRIVER_INDEXED,
+                       &ctx->driver_cache.indexed, &indexed, sizeof(GLint));
 }
 
 // GL_NV_mesh_shader's first group goes to the first stage that runs
@@ -1654,8 +2260,8 @@ void mglWriteNumSamples(GLMContext ctx, Program *pptr, GLint samples)
     if (pptr == NULL || pptr->num_samples_loc < 0)
         return;
 
-    ctx->uniform_setter = 0;
-    programUniformWrite(ctx, pptr, pptr->num_samples_loc, &samples, sizeof(GLint));
+    driverUniformWrite(ctx, pptr, pptr->num_samples_loc, MGL_DRIVER_NUM_SAMPLES,
+                       &ctx->driver_cache.num_samples, &samples, sizeof(GLint));
 }
 
 void mglWriteDepthRange(GLMContext ctx, Program *pptr)
@@ -1669,8 +2275,8 @@ void mglWriteDepthRange(GLMContext ctx, Program *pptr)
     r[1] = (GLfloat)ctx->state.depth_range[0].zfar;
     r[2] = r[1] - r[0];
 
-    ctx->uniform_setter = 0;
-    programUniformWrite(ctx, pptr, pptr->depth_range_loc, r, sizeof r);
+    driverUniformWrite(ctx, pptr, pptr->depth_range_loc, MGL_DRIVER_DEPTH_RANGE,
+                       ctx->driver_cache.depth_range, r, sizeof r);
 }
 
 // One means the draw target has a single sample, where GL ignores whatever the
@@ -1680,8 +2286,8 @@ void mglWriteSampleMaskOff(GLMContext ctx, Program *pptr, GLint off)
     if (pptr == NULL || pptr->sample_mask_off_loc < 0)
         return;
 
-    ctx->uniform_setter = 0;
-    programUniformWrite(ctx, pptr, pptr->sample_mask_off_loc, &off, sizeof(GLint));
+    driverUniformWrite(ctx, pptr, pptr->sample_mask_off_loc, MGL_DRIVER_SAMPLE_MASK_OFF,
+                       &ctx->driver_cache.sample_mask_off, &off, sizeof(GLint));
 }
 
 #ifdef MGL_COMPAT_PROFILE
@@ -1707,17 +2313,39 @@ void mglWriteAlphaTest(GLMContext ctx, Program *pptr, GLint func, GLfloat ref)
     ctx->uniform_setter = 0;
 
     if (pptr->alpha_func_loc >= 0)
-        programUniformWrite(ctx, pptr, pptr->alpha_func_loc, &func, sizeof(GLint));
+        driverUniformWrite(ctx, pptr, pptr->alpha_func_loc, MGL_DRIVER_ALPHA_FUNC,
+                           &ctx->driver_cache.alpha_func, &func, sizeof(GLint));
 
     if (pptr->alpha_ref_loc >= 0)
-        programUniformWrite(ctx, pptr, pptr->alpha_ref_loc, &ref, sizeof(GLfloat));
+        driverUniformWrite(ctx, pptr, pptr->alpha_ref_loc, MGL_DRIVER_ALPHA_REF,
+                           &ctx->driver_cache.alpha_ref, &ref, sizeof(GLfloat));
 }
 #endif
 
+// A write landing on a driver uniform's storage means the values the driver
+// remembers writing there no longer say what it holds.
+static void noteUniformStorageWrite(GLMContext ctx, Program *pptr, GLint location)
+{
+    GLuint drop = 0;
+
+    if (ctx->driver_cache.valid == 0)
+        return;
+
+    drop |= location == pptr->num_samples_loc ? MGL_DRIVER_NUM_SAMPLES : 0;
+    drop |= location == pptr->indexed_draw_loc ? MGL_DRIVER_INDEXED : 0;
+    drop |= location == pptr->sample_mask_off_loc ? MGL_DRIVER_SAMPLE_MASK_OFF : 0;
+    drop |= location == pptr->depth_range_loc ? MGL_DRIVER_DEPTH_RANGE : 0;
+#ifdef MGL_COMPAT_PROFILE
+    drop |= location == pptr->alpha_func_loc ? MGL_DRIVER_ALPHA_FUNC : 0;
+    drop |= location == pptr->alpha_ref_loc ? MGL_DRIVER_ALPHA_REF : 0;
+#endif
+    ctx->driver_cache.valid &= ~drop;
+}
+
+static void programUniformWritePlain(GLMContext ctx, Program *pptr, GLint location, const void *ptr, GLsizei size);
+
 void programUniformWrite(GLMContext ctx, Program *pptr, GLint location, const void *ptr, GLsizei size)
 {
-    Buffer *buf;
-
     // GL says an unknown uniform is silently ignored
     if (location == -1)
     {
@@ -1732,31 +2360,46 @@ void programUniformWrite(GLMContext ctx, Program *pptr, GLint location, const vo
     if (writeOpaqueUniform(ctx, pptr, location, ptr, size))
         return;
 
+    programUniformWritePlain(ctx, pptr, location, ptr, size);
+}
+
+// programUniformWrite once the location is known not to be a sampler or image
+static void programUniformWritePlain(GLMContext ctx, Program *pptr, GLint location, const void *ptr, GLsizei size)
+{
+    Buffer *buf;
+
+    // GL says an unknown uniform is silently ignored
+    if (location == -1)
     {
-        SpirvResource *plain = plainUniformByLocation(pptr, location, NULL);
-
-        if (plain && !setterMatches(ctx, plain->gl_type))
-            ERROR_RETURN(GL_INVALID_OPERATION);
-
-        // a count past 1 is only for an array; past an array's end it is ignored
-        if (plain && plain->array_size <= 1 && glTypeSizeBytes(plain->gl_type) &&
-            size > glTypeSizeBytes(plain->gl_type))
-            ERROR_RETURN(GL_INVALID_OPERATION);
-
         ctx->uniform_setter = 0;
+        return;
     }
 
-    {
-        GLint element = 0;
-        SpirvResource *leaf = plainUniformByLocation(pptr, location, &element);
-
-        if (leaf && leaf->offset >= 0 &&
-            writeStructLeaf(ctx, pptr, leaf, element, ptr, size))
-            return;
-    }
+    ERROR_CHECK_RETURN(location >= 0, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(location < MAX_UNIFORM_LOCATIONS, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(size > 0, GL_INVALID_VALUE);
 
     GLint element = 0;
     SpirvResource *res = plainUniformByLocation(pptr, location, &element);
+
+    if (res && !setterMatches(ctx, res->gl_type))
+        ERROR_RETURN(GL_INVALID_OPERATION);
+
+    // a count past 1 is only for an array; past an array's end it is ignored
+    if (res && res->array_size <= 1 && glTypeSizeBytes(res->gl_type) &&
+        size > glTypeSizeBytes(res->gl_type))
+        ERROR_RETURN(GL_INVALID_OPERATION);
+
+    ctx->uniform_setter = 0;
+
+    if (res && res->offset >= 0)
+    {
+        noteUniformStorageWrite(ctx, pptr, (GLint)res->binding);
+
+        if (writeStructLeaf(ctx, pptr, res, element, ptr, size))
+            return;
+    }
+
     size_t offset = 0;
 
     // an array lives in its first element's buffer, packed tight, so a write
@@ -1770,14 +2413,9 @@ void programUniformWrite(GLMContext ctx, Program *pptr, GLint location, const vo
         location = (GLint)res->location;
     }
 
-    buf = pptr->uniform_constants.buffers[location].buf;
+    Buffer **slot = mglUniformStorageSlot(ctx, pptr, location);
 
-    if (buf == NULL)
-    {
-        buf = newBuffer(ctx, GL_UNIFORM_BUFFER, location);
-        ERROR_CHECK_RETURN(buf, GL_OUT_OF_MEMORY);
-        pptr->uniform_constants.buffers[location].buf = buf;
-    }
+    buf = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
 
     {
         GLubyte packed[256];
@@ -1788,15 +2426,43 @@ void programUniformWrite(GLMContext ctx, Program *pptr, GLint location, const vo
 
         const void *data = packed_size ? (const void *)packed : ptr;
         size_t n = packed_size ? (size_t)packed_size : (size_t)size;
+
+        // A first write: the storage is made, and zeroed up to the end of
+        // this write as the write would leave it, before the buffer is put in
+        // place, where another context may write it at the same moment.
+        if (buf == NULL)
+        {
+            void *zeros = calloc(1, offset + n);
+
+            buf = zeros ? newBuffer(ctx, GL_UNIFORM_BUFFER, location) : NULL;
+            if (buf)
+                initBufferData(ctx, buf, (GLsizeiptr)(offset + n), zeros, true);
+            free(zeros);
+            ERROR_CHECK_RETURN(buf, GL_OUT_OF_MEMORY);
+            buf = installStorage(ctx, slot, buf);
+        }
+
         size_t have = buf->data.buffer_data ? (size_t)buf->size : 0;
 
         // the same value again changes nothing, and rebinding costs a draw
         if (offset + n <= have && !memcmp((const GLubyte *)buf->data.buffer_data + offset, data, n))
             return;
 
+        noteUniformStorageWrite(ctx, pptr, location);
+
         if (offset == 0 && n >= have)
         {
             initBufferData(ctx, buf, n, (void *)data, true);
+        }
+        else if (offset + n <= have)
+        {
+            // inside what the buffer holds: initBufferData would copy the
+            // merged bytes back over this same storage, so write just these;
+            // a buffer with Metal storage may still be read by a recorded draw
+            if (buf->data.mtl_data)
+                mglBufferPrepareCPUWrite(ctx, buf, offset, offset + n);
+            memcpy((GLubyte *)buf->data.buffer_data + offset, data, n);
+            buf->data.dirty_bits |= DIRTY_BUFFER_DATA;
         }
         else
         {
@@ -1879,6 +2545,41 @@ static size_t defaultUniformBytes(Program *pptr, GLint location)
     return most;
 }
 
+// GL 4.6 §7.6: a successful link starts every default-block uniform over, at
+// its GLSL initialiser or zero (the link applies the initialisers after
+// this). The buffers are kept and zeroed the way a write would, so a draw
+// already recorded keeps the values it was given, and an inline copy is sent
+// again. Subroutine selections start over too, sized for the new link.
+void mglResetProgramUniforms(GLMContext ctx, Program *pptr)
+{
+    for (int l = 0; l < MAX_UNIFORM_LOCATIONS; l++)
+    {
+        Buffer *buf = pptr->uniform_constants.buf[l];
+
+        pptr->uniform_constants.elem_size[l] = 0;
+
+        // an array's buffer is at its first element's location only
+        if (buf == NULL || buf->data.buffer_data == 0 || buf->size <= 0)
+            continue;
+
+        void *zeros = calloc(1, (size_t)buf->size);
+
+        if (zeros == NULL)
+            continue;
+        initBufferData(ctx, buf, buf->size, zeros, true);
+        free(zeros);
+    }
+
+    // the driver's own uniforms live in each drawing context (driver_ids),
+    // which writes them before every draw
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+    {
+        free(pptr->subroutine_values[s]);
+        pptr->subroutine_values[s] = NULL;
+    }
+}
+
 // A uniform the app never wrote still reads as zero in GL, so hand the draw a
 // zero filled buffer instead of failing it
 Buffer *programUniformDefaultBuffer(GLMContext ctx, Program *pptr, GLint location)
@@ -1893,7 +2594,9 @@ Buffer *programUniformDefaultBuffer(GLMContext ctx, Program *pptr, GLint locatio
     if (location < 0 || location >= MAX_UNIFORM_LOCATIONS)
         return NULL;
 
-    buf = pptr->uniform_constants.buffers[location].buf;
+    Buffer **slot = mglUniformStorageSlot(ctx, pptr, location);
+
+    buf = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
 
     if (buf)
         return buf;
@@ -1903,14 +2606,13 @@ Buffer *programUniformDefaultBuffer(GLMContext ctx, Program *pptr, GLint locatio
     if (buf == NULL)
         return NULL;
 
-    pptr->uniform_constants.buffers[location].buf = buf;
-
+    // filled before it is put in place, where another context may take it
     bytes = defaultUniformBytes(pptr, location);
     zeros = calloc(1, bytes);
     initBufferData(ctx, buf, bytes, zeros, true);
     free(zeros);
 
-    return buf;
+    return installStorage(ctx, slot, buf);
 }
 
 void mglUniform(GLMContext ctx, GLint location, void *ptr, GLsizei size)
@@ -2012,7 +2714,8 @@ static void mglUniformFixed(GLMContext ctx, GLint location, void *ptr, GLsizei s
 
     ERROR_CHECK_RETURN(uniformWriteFits(pptr, location, size), GL_INVALID_OPERATION);
 
-    programUniformWrite(ctx, pptr, location, ptr, size);
+    // the opaque check above already said no
+    programUniformWritePlain(ctx, pptr, location, ptr, size);
 }
 
 static void mglUniformFixedD(GLMContext ctx, GLint location, void *ptr, GLsizei size)
@@ -3067,7 +3770,8 @@ static void getUniformFrom(GLMContext ctx, Program *pp, GLint location,
     GLint element = 0;
     SpirvResource *res = plainUniformByLocation(pp, location, &element);
     GLint base = res ? (GLint)res->location : location;
-    const Buffer *buf = pp->uniform_constants.buffers[base].buf;
+    // a uniform the driver writes reads as this context's value
+    const Buffer *buf = *mglUniformStorageSlot(ctx, pp, base);
     size_t stored = pp->uniform_constants.elem_size[base] ? pp->uniform_constants.elem_size[base]
                                                          : sizeof(GLfloat);
     size_t per = res ? storedElementSize(pp, res) : 0;
@@ -3087,7 +3791,7 @@ static void getUniformFrom(GLMContext ctx, Program *pp, GLint location,
         {
             GLint owner = (GLint)res->binding;
 
-            buf = (owner >= 0 && owner < MAX_UNIFORM_LOCATIONS) ? pp->uniform_constants.buffers[owner].buf : NULL;
+            buf = (owner >= 0 && owner < MAX_UNIFORM_LOCATIONS) ? *mglUniformStorageSlot(ctx, pp, owner) : NULL;
             have = (buf && buf->data.buffer_data) ? (size_t)buf->size : 0;
             at = (size_t)res->offset + (size_t)element * (size_t)res->array_stride;
             width = 2;
@@ -3126,7 +3830,7 @@ static void getUniformFrom(GLMContext ctx, Program *pp, GLint location,
     {
         GLint owner = (GLint)res->binding;
 
-        buf = (owner >= 0 && owner < MAX_UNIFORM_LOCATIONS) ? pp->uniform_constants.buffers[owner].buf : NULL;
+        buf = (owner >= 0 && owner < MAX_UNIFORM_LOCATIONS) ? *mglUniformStorageSlot(ctx, pp, owner) : NULL;
         have = (buf && buf->data.buffer_data) ? (size_t)buf->size : 0;
         per = (size_t)glTypeSizeBytes(res->gl_type);
         offset = (size_t)res->offset + (size_t)element * (size_t)res->array_stride;

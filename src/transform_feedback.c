@@ -15,8 +15,11 @@ Buffer *findBuffer(GLMContext ctx, GLuint buffer);
 Program *findProgram(GLMContext ctx, GLuint program);
 bool validate_vao(GLMContext ctx, bool uses_elements);
 bool validate_program(GLMContext ctx, GLenum mode);
+bool mglNoProgramToDrawWith(GLMContext ctx);
 #include "buffers.h"
 #include "programs.h"
+
+void mglNoteCopiedWritable(GLMContext ctx, Buffer *ptr);
 
 TransformFeedback *findTransformFeedback(GLMContext ctx, GLuint name);
 
@@ -124,7 +127,8 @@ void mglGetTransformFeedbackVarying(GLMContext ctx, GLuint program, GLuint index
 
     ERROR_CHECK_RETURN(prog, mglProgramNameError(ctx, program));
     ERROR_CHECK_RETURN(bufSize >= 0, GL_INVALID_VALUE);
-    ERROR_CHECK_RETURN(index < (GLuint)prog->xfb_varying_count, GL_INVALID_VALUE);
+    // the varyings of the last link, not those set for the next one
+    ERROR_CHECK_RETURN(index < (GLuint)prog->linked_xfb_count, GL_INVALID_VALUE);
 
     {
         GLenum t;
@@ -145,12 +149,12 @@ void mglGetTransformFeedbackVarying(GLMContext ctx, GLuint program, GLuint index
     if (name == NULL || bufSize == 0)
         return;
 
-    n = (GLsizei)strlen(prog->xfb_varyings[index]);
+    n = (GLsizei)strlen(prog->linked_xfb_varyings[index]);
 
     if (n > bufSize - 1)
         n = bufSize - 1;
 
-    memcpy(name, prog->xfb_varyings[index], (size_t)n);
+    memcpy(name, prog->linked_xfb_varyings[index], (size_t)n);
     name[n] = '\0';
 
     if (length)
@@ -197,7 +201,9 @@ static void bindXfbBuffer(GLMContext ctx, GLuint xfb, GLuint index, GLuint buffe
     t->buffers[index].offset = offset;
     t->buffers[index].size = size;
     t->buffers[index].buf = buf;
-    buf->data.gpu_written = GL_TRUE;
+    buf->data.gpu_written = buf->data.shader_bound = buf->data.writable_bound = GL_TRUE;
+    __atomic_store_n(&ctx->cpu_lag_epoch, UINT64_MAX, __ATOMIC_RELAXED);
+    mglNoteCopiedWritable(ctx, buf);
     t->buffers[index].whole = ranged ? GL_FALSE : GL_TRUE;
 
     // the bound object's bindings are the ones glGetIntegeri_v reads
@@ -302,11 +308,13 @@ static void drawTransformFeedbackCommon(GLMContext ctx, GLenum mode, GLuint id, 
     if (count == 0 || instancecount == 0)
         return;
 
-    if (mglConditionalRenderSkips(ctx))
+    if (mglConditionalRenderSkips(ctx) || mglNoProgramToDrawWith(ctx))
         return;
 
     ctx->state.draw_indexed = GL_FALSE;
+    mglSyncCPUReadsForDraw(ctx, mode, 0, NULL, 0);
     ctx->mtl_funcs.mtlDrawArraysInstanced(ctx, mode, 0, count, instancecount);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .opaque = true });
 }
 
 void mglDrawTransformFeedback(GLMContext ctx, GLenum mode, GLuint id)
@@ -327,4 +335,38 @@ void mglDrawTransformFeedbackStream(GLMContext ctx, GLenum mode, GLuint id, GLui
 void mglDrawTransformFeedbackStreamInstanced(GLMContext ctx, GLenum mode, GLuint id, GLuint stream, GLsizei instancecount)
 {
     drawTransformFeedbackCommon(ctx, mode, id, stream, instancecount);
+}
+
+// Feedback writes its buffers in command order, so a draw after End or Pause
+// reads them with no barrier (§13.3). An RGB32 buffer texture's copy is taken
+// by the CPU, so before it can be made again the capture has to have landed.
+// Nothing to do unless a capture buffer is the source of such a copy.
+void mglCapturedIntoCopiedBuffers(GLMContext ctx)
+{
+    TransformFeedback *xfb = ctx->state.transform_feedback;
+    Buffer *copied[MAX_TF_BUFFERS];
+    int n = 0;
+
+    if (xfb == NULL)
+        return;
+
+    for (int b = 0; b < MAX_TF_BUFFERS; b++)
+    {
+        Buffer *buf = xfb->buffers[b].buf ? xfb->buffers[b].buf :
+                      ctx->state.buffer_base[_TRANSFORM_FEEDBACK_BUFFER].buffers[b].buf;
+
+        if (buf && buf->data.texture_copied)
+            copied[n++] = buf;
+    }
+
+    if (n == 0)
+        return;
+
+    ctx->mtl_funcs.mtlFlush(ctx, true);
+
+    for (int i = 0; i < n; i++)
+    {
+        copied[i]->data.version++;
+        mglBufferContentsChanged(ctx, copied[i]);
+    }
 }

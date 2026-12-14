@@ -26,7 +26,8 @@
 #define MAX_VIEWPORTS 16
 #define MAX_MAPPED_BUFFERS 160
 #define MAX_COLOR_ATTACHMENTS 8
-#define TEXTURE_UNITS 128
+// what desktop drivers give: 32 for each of six stages
+#define TEXTURE_UNITS 192
 #define TEX_OBJ_RES_NAME    0xcafebeef  // for tex objects.. renderbuffers
 #define MAX_CLIP_DISTANCES  8
 #define MAX_VERTEX_BUFFER_BINDINGS 64
