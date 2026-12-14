@@ -1397,7 +1397,8 @@ static int locationsFor(const char *type)
 // what every generated geometry kernel has to do before the shader's own code
 #define MGL_GS_PROLOGUE \
     "\n  mglGsPrims = mglGsPrimsU;\n" \
-    "  mglGsIndexed = mglGsIndexedU;\n" \
+    "  mglGsIndexed = mglGsIndexedU & 1;\n" \
+    "  mglGsLast = mglGsIndexedU >> 1;\n" \
     "  mglGsFirst = mglGsFirstU;\n" \
     "  mglGsStride = mglGsStrideU;\n" \
     "  mglGsPerInstance = mglGsPerInstanceU;\n" \
@@ -2288,7 +2289,7 @@ bool mglRewriteGeometryShader(const char *src, GeometryInfo *gi, bool stand_in)
         // only those are read below.
         "uniform int mglGsPrimsU;\nuniform int mglGsIndexedU;\nuniform int mglGsFirstU;\nuniform int mglGsStrideU;\n"
         "uniform int mglGsPerInstanceU;\n"
-        "int mglGsPrims;\nint mglGsIndexed;\nint mglGsFirst;\nint mglGsStride;\nint mglGsPerInstance;\n\n"
+        "int mglGsPrims;\nint mglGsIndexed;\nint mglGsLast;\nint mglGsFirst;\nint mglGsStride;\nint mglGsPerInstance;\n\n"
         "const int mglGsInPerPrim = %d;\nconst int mglGsOutVerts = %d;\n"
         "const int mglGsCap = %d;\nconst int mglGsInvocations = %d;\n\n",
         in_verts, out_verts, cap, gi->invocations);
@@ -2325,8 +2326,7 @@ bool mglRewriteGeometryShader(const char *src, GeometryInfo *gi, bool stand_in)
 
     if (!bufAdd(&out,
         "int mglPrimitiveID;\nint mglInvocationID;\nint mglInstance;\nint mglBase;\nint mglWritten;\n"
-        // 1 marks a vertex drawn, 2 one recorded for transform feedback but
-        // culled: feedback comes before culling
+        // 1 marks a vertex drawn, 2 one kept for transform feedback but culled
         "float mglKeep = 1.0;\n"
         "MglGsOutV mglCur;\nMglGsOutV mglStrip[3];\nint mglStripLen;\nbool mglStripFlip;\n\n"
         // a triangle strip with adjacency takes its six vertices in the
@@ -2352,7 +2352,7 @@ bool mglRewriteGeometryShader(const char *src, GeometryInfo *gi, bool stand_in)
         "  if (mglGsStride == -2) v = (p + i) % mglGsPrims;\n"
         "  if (mglGsStride == -3) v = i == 0 ? 0 : p + i;\n"
         "  if (mglGsStride == -4) v = (p & 1) == 0 ? p + i : \n"
-        "    mglGsStripFirst ? (i == 0 ? p : p + 3 - i) : (i < 2 ? p + 1 - i : p + i);\n"
+        "    mglGsStripFirst && mglGsLast == 0 ? (i == 0 ? p : p + 3 - i) : (i < 2 ? p + 1 - i : p + i);\n"
         "  return (mglGsIndexed != 0 ? int(mglGsIdx[v]) : v) + mglInstance * mglGsPerInstance;\n}\n\n"
         "void mglPut(MglGsOutV v)\n{\n"
         "  if (mglWritten >= mglGsCap) return;\n"
@@ -2409,11 +2409,14 @@ bool mglRewriteGeometryShader(const char *src, GeometryInfo *gi, bool stand_in)
         "  if (mglStripLen < mglGsOutVerts - 1) { mglStrip[mglStripLen] = mglCur; mglStripLen++; return; }\n"
         "  if (mglGsOutVerts == 2)\n  {\n"
         "    mglKeep = mglCulled(mglStrip[0], mglCur, mglCur, 2) ? 2.0 : 1.0;\n"
-        "    mglPut(mglStrip[0]); mglPut(mglCur);\n    mglKeep = 1.0;\n"
+        "    if (mglGsLast != 0) { mglPut(mglCur); mglPut(mglStrip[0]); }\n"
+        "    else { mglPut(mglStrip[0]); mglPut(mglCur); }\n    mglKeep = 1.0;\n"
         "    mglStrip[0] = mglCur;\n    return;\n  }\n"
         "  mglKeep = mglCulled(mglStrip[0], mglStrip[1], mglCur, 3) ? 2.0 : 1.0;\n"
-        "  if (mglStripFlip) { mglPut(mglStrip[1]); mglPut(mglStrip[0]); mglPut(mglCur); }\n"
-        "  else { mglPut(mglStrip[0]); mglPut(mglStrip[1]); mglPut(mglCur); }\n"
+        "  if (mglGsLast != 0) mglPut(mglCur);\n"
+        "  if (mglStripFlip) { mglPut(mglStrip[1]); mglPut(mglStrip[0]); }\n"
+        "  else { mglPut(mglStrip[0]); mglPut(mglStrip[1]); }\n"
+        "  if (mglGsLast == 0) mglPut(mglCur);\n"
         "  mglKeep = 1.0;\n"
         "  mglStrip[0] = mglStrip[1];\n  mglStrip[1] = mglCur;\n"
         "  mglStripFlip = !mglStripFlip;\n}\n\n"
@@ -3064,8 +3067,7 @@ static bool hasWord(const char *src, const char *w)
 static int implicitBuiltinSize(const char *src, const char *builtin);
 
 // GL leaves an input the stage before never writes undefined, so its copy is
-// dropped rather than naming something that does not exist; so is a clip or
-// cull distance past the size the writer gave the array.
+// dropped; so is a clip or cull distance past the writer's array size.
 static char *dropUnwrittenInputs(char *capture, const char *writer_src)
 {
     static const char *const distances[2] = { "gl_ClipDistance", "gl_CullDistance" };
@@ -4208,9 +4210,8 @@ static int blockMembers(const char *body, char names[][64], int max)
     return n;
 }
 
-// How many elements an undeclared gl_ClipDistance or gl_CullDistance has: GLSL
-// sizes one by the constant indices written to it, so the largest literal one
-// says. 0 when the source never names it, and 1 for a built-in named bare.
+// GLSL sizes an undeclared gl_ClipDistance or gl_CullDistance by the largest
+// constant index written. 0 when never named, 1 when named bare.
 static int implicitBuiltinSize(const char *src, const char *builtin)
 {
     size_t n = strlen(builtin);
@@ -4268,12 +4269,8 @@ static int implicitBuiltinSize(const char *src, const char *builtin)
     return size;
 }
 
-// input is points, lines, triangles, lines with adjacency or triangles with
-// adjacency, 0 to 4; a primitive with adjacency goes on without it. wide
-// draws lines as quads, and primitive_id hands gl_PrimitiveIDIn on.
-// A vertex stage's gl_Layer and gl_ViewportIndex (ARB_shader_viewport_layer_array)
-// are no input of a geometry stage. A twin's vertex stage writes them to these
-// outputs instead (mglTwinVertexSource), and its geometry stage passes them on.
+// A vertex stage's gl_Layer and gl_ViewportIndex aren't geometry stage inputs,
+// so a twin's vertex stage writes them to these outputs (mglTwinVertexSource).
 static const char *const vs_routed[2] = { "gl_Layer", "gl_ViewportIndex" };
 static const char *const vs_route[2] = { "mglVsLayer", "mglVsViewportIndex" };
 
@@ -4286,9 +4283,8 @@ static bool mentions(const char *src, const char *word)
     return false;
 }
 
-// The vertex stage of a program drawn through a geometry stage MGL adds: its
-// gl_Layer and gl_ViewportIndex renamed to outputs the geometry stage reads.
-// NULL when it writes neither and goes as it is.
+// Renames gl_Layer and gl_ViewportIndex to outputs the added geometry stage
+// reads. NULL when the stage writes neither.
 char *mglTwinVertexSource(const char *src)
 {
     bool uses[2] = { mentions(src, vs_routed[0]), mentions(src, vs_routed[1]) };
@@ -4362,6 +4358,8 @@ fail:
     return NULL;
 }
 
+// input is 0 (points) to 4 (triangles with adjacency); adjacency is dropped.
+// wide draws lines as quads, and primitive_id hands gl_PrimitiveIDIn on.
 static char *passThrough(const char *tes_src, int input, bool wide, bool primitive_id, bool from_vs)
 {
     Buf out = {0};
@@ -4473,8 +4471,8 @@ static char *passThrough(const char *tes_src, int input, bool wide, bool primiti
         }
     }
 
-    // A distance the stage writes without declaring it goes on as if declared
-    // at the size its indices give it, as the rasteriser would have taken it.
+    // an undeclared distance goes on sized by its indices, as the rasteriser
+    // would have taken it
     {
         static const char *const distances[2] = { "gl_ClipDistance", "gl_CullDistance" };
 
@@ -4510,11 +4508,9 @@ static char *passThrough(const char *tes_src, int input, bool wide, bool primiti
         "#version 430 core\nlayout(lines_adjacency) in;\nlayout(line_strip, max_vertices = 2) out;\n",
         "#version 430 core\nlayout(triangles_adjacency) in;\nlayout(triangle_strip, max_vertices = 3) out;\n",
     };
-    // which of gl_in each emitted vertex is: a primitive with adjacency keeps
-    // its own vertices, 1 and 2 of a line's four and 0, 2 and 4 of a
+    // adjacency keeps vertices 1 and 2 of a line's four and 0, 2 and 4 of a
     // triangle's six
     static const int picks[5][3] = { { 0 }, { 0, 1 }, { 0, 1, 2 }, { 1, 2 }, { 0, 2, 4 } };
-    // a point's size, when the stage before sets one
     bool point_size = input == 0 && !wide && implicitBuiltinSize(tes_src, "gl_PointSize") > 0;
 
 #define WIDE_STR2(x) #x
@@ -4774,9 +4770,7 @@ char *mglWideLineGeometry(const char *vs_src, bool triangles)
     return passThrough(vs_src, triangles ? 2 : 1, true, false, true);
 }
 
-// The geometry stage a vertex stage's cull distances are applied behind, for
-// primitives of class input (see passThrough); primitive_id when the
-// fragment stage reads gl_PrimitiveID.
+// primitives of class input (see passThrough)
 char *mglCullGeometry(const char *vs_src, int input, bool primitive_id)
 {
     return passThrough(vs_src, input, false, primitive_id, true);

@@ -259,8 +259,8 @@ CGLError CGLDescribePixelFormat(CGLPixelFormatObj pix, GLint pix_num, CGLPixelFo
         case kCGLPFADepthSize: *value = pix->depth > 0 ? 32 : 0; break;
         case kCGLPFAStencilSize: *value = pix->stencil > 0 ? 8 : 0; break;
         case kCGLPFADoubleBuffer: *value = pix->double_buffer; break;
-        // BACK keeps the frame shown across a swap unless MGL_SWAP_UNDEFINED
-        // is set, and a format that asks for it keeps it even then
+        // BACK survives a swap unless MGL_SWAP_UNDEFINED is set and the format didn't
+        // ask for it
         case kCGLPFABackingStore: *value = pix->backing_store || !mglSwapUndefinedFromEnvironment(); break;
         case kCGLPFAOpenGLProfile: *value = pix->profile; break;
         case kCGLPFAAccelerated: *value = 1; break;
@@ -322,9 +322,7 @@ CGLError CGLCreateContext(CGLPixelFormatObj pix, CGLContextObj share, CGLContext
     c->surface_order = 1;
     MGLsetSwapInterval(c->glm, 1);
     mglSetPresentOnFlush(c->glm, !pix->double_buffer);
-    // kCGLPFABackingStore asks for BACK to survive a swap ("back buffer
-    // contents are valid after swap", CGLTypes.h), which MGL_SWAP_UNDEFINED
-    // would take away: the application's explicit request wins
+    // an explicit kCGLPFABackingStore request beats MGL_SWAP_UNDEFINED
     if (pix->backing_store && mglSwapUndefinedFromEnvironment())
     {
         static bool said;
@@ -407,10 +405,8 @@ CGLContextObj CGLGetCurrentContext(void)
     return current;
 }
 
-// The frame a swap shows -- BACK, or the one buffer of a single-buffered
-// context -- into the CGLSetOffScreen memory. The read goes by the window and
-// neutral pack state, and every piece of the application's state it touches
-// is put back; nothing it does raises a GL error.
+// Copies the shown frame into the CGLSetOffScreen memory. Every bit of the
+// app's state it touches is put back, and it raises no GL error.
 static void copyOffScreen(CGLContextObj ctx)
 {
     static const GLenum pack[] = {
@@ -454,8 +450,8 @@ CGLError CGLFlushDrawable(CGLContextObj ctx)
     if (ctx == NULL)
         return kCGLBadContext;
 
-    // offscreen, the frame goes to the application's memory, bottom row last,
-    // and on a double-buffered context the flush is a swap
+    // offscreen, the frame goes to the app's memory bottom row last; on a
+    // double-buffered context the flush is a swap
     if (ctx->off_base && ctx->glm == MGLgetCurrentContext())
     {
         copyOffScreen(ctx);
@@ -534,8 +530,7 @@ CGLError CGLSetParameter(CGLContextObj ctx, CGLContextParameter pname, const GLi
             return kCGLNoError;
         case kCGLCPSurfaceOpacity:
             ctx->surface_opacity = params[0];
-            // 1 is opaque, the default; 0 lets what is behind the window show
-            // through where alpha is below 1 (CGLTypes.h)
+            // 0 lets what is behind the window show through where alpha is below 1
             mglSetSurfaceOpaque(ctx->glm, params[0] != 0);
             return kCGLNoError;
         case kCGLCPSurfaceOrder:

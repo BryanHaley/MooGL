@@ -632,9 +632,7 @@ static void checkHalves(GLuint prog, int clipped, const char *what)
     mgl_target_destroy(&t);
 }
 
-/* GLSL 4.60 section 7.1.1: a stage may redeclare gl_PerVertex with only the
-   members it uses, on either side of a stage boundary, and size the clip and
-   cull arrays there; the stage on the other side need not do the same. */
+/* Each stage may redeclare gl_PerVertex with only the members it uses (GLSL 4.60 7.1.1). */
 GPU_TEST(geometry_blocks, a_redeclared_per_vertex_block_links_and_draws)
 {
 #define VS_HEAD "#version 460 core\nlayout(location = 0) in vec2 p;\n"
@@ -738,7 +736,6 @@ GPU_TEST(geometry_blocks, a_redeclared_per_vertex_block_links_and_draws)
 #undef GS_HEAD
 }
 
-/* A program that does not link says why, naming what does not match. */
 GPU_TEST(geometry_blocks, a_failed_link_says_why)
 {
     static const char *vs_block =
@@ -802,9 +799,8 @@ GPU_TEST(geometry_blocks, a_failed_link_says_why)
     mgl_drain_errors();
 }
 
-// The info log counts lines as the application wrote them, whatever MGL does
-// to a gl_PerVertex redeclaration that spans several: dropped, shortened to
-// the members it sizes, or filled out.
+// Info log line numbers match the source after MGL rewrites a multi-line
+// gl_PerVertex redeclaration.
 GPU_TEST(geometry_blocks, a_redeclared_per_vertex_block_keeps_the_log_lines)
 {
     static const char *const blocks[3] = {

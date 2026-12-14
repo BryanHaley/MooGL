@@ -138,6 +138,12 @@ static GLsizei expanded_count(GLenum mode, GLsizei inCount)
     case GL_TRIANGLES:
         return (inCount / 3) * 3;
 
+    case GL_TRIANGLE_STRIP:
+        return inCount >= 3 ? 3 * (inCount - 2) : 0;
+
+    case GL_LINE_STRIP:
+        return inCount >= 2 ? 2 * (inCount - 1) : 0;
+
     case GL_LINE_LOOP:
         /* a line list, so several loops can share one draw */
         return inCount >= 2 ? inCount * 2 : 0;
@@ -169,6 +175,8 @@ static unsigned expanded_mtl_type(GLenum mode)
     case GL_TRIANGLE_FAN:            return PEX_MTLTriangle;
     case GL_LINES:                   return PEX_MTLLine;
     case GL_TRIANGLES:               return PEX_MTLTriangle;
+    case GL_TRIANGLE_STRIP:          return PEX_MTLTriangle;
+    case GL_LINE_STRIP:              return PEX_MTLLine;
     case GL_LINE_LOOP:               return PEX_MTLLine;
     case GL_LINES_ADJACENCY:         return PEX_MTLLine;
     case GL_LINE_STRIP_ADJACENCY:    return PEX_MTLLineStrip;
@@ -199,8 +207,7 @@ enum {
 
 static int restart_trust(GLMContext ctx, Buffer *eb, size_t lo, size_t hi)
 {
-    // what a persistent mapping or client storage holds is the memory the
-    // application writes, which the CPU sees as it is
+    // the CPU sees a persistent mapping or client storage as the app writes it
     bool live = (eb->storage_flags & (GL_MAP_PERSISTENT_BIT | GL_CLIENT_STORAGE_BIT)) || eb->mapped ||
                 eb == ctx->state.client_indices;
 
@@ -222,8 +229,7 @@ static bool scan_for_restart(GLMContext ctx, const uint8_t *src, GLsizei count, 
     return holds;
 }
 
-// what the whole-buffer answers say for this version, type and index:
-// -1 when there is none
+// -1 when there is no answer
 static int whole_answer(Buffer *eb, GLenum type, GLuint restart)
 {
     for (int k = 0; k < 4; k++)
@@ -237,10 +243,8 @@ static int whole_answer(Buffer *eb, GLenum type, GLuint restart)
     return -1;
 }
 
-// Whether any index of the element buffer is the restart index. Indirect
-// draws ask this, since their ranges are in a buffer the CPU would have to
-// wait to read; one scan of a buffer the CPU wrote does for every draw until
-// it writes it again.
+// Indirect draws ask this, since their ranges are in a buffer the CPU would
+// have to wait to read. One scan holds until the CPU writes the buffer again.
 bool primitive_buffer_holds_restart(GLMContext ctx, GLenum type)
 {
     Buffer *eb = ctx->state.vao ? ctx->state.vao->element_array.buffer : NULL;
@@ -335,8 +339,86 @@ static bool list_holds_restart(GLMContext ctx, GLsizei count, GLenum type, size_
     return holds;
 }
 
+// Metal's flat inputs take a primitive's first vertex. Compatibility draws
+// are reordered in compat_draw.c.
+static bool provoking_last(GLMContext ctx)
+{
+#ifdef MGL_COMPAT_CONTEXTS
+    if (ctx->compat)
+        return false;
+#endif
+    return ctx->state.var.provoking_vertex == GL_LAST_VERTEX_CONVENTION;
+}
+
+static bool program_has_flat_inputs(Program *p)
+{
+    for (GLuint i = 0; i < p->spirv_resources_list[_FRAGMENT_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT].count; i++)
+        if (p->spirv_resources_list[_FRAGMENT_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT].list[i].flat)
+            return true;
+
+    return false;
+}
+
+static bool fragment_has_flat_inputs(GLMContext ctx)
+{
+    Program *p = ctx->state.program;
+    ProgramPipeline *pp = ctx->state.program_pipeline;
+
+    if (p == NULL && pp)
+    {
+        if (pp->stage_programs[_GEOMETRY_SHADER] || pp->stage_programs[_TESS_EVALUATION_SHADER])
+            return false;
+        p = pp->stage_programs[_FRAGMENT_SHADER];
+    }
+
+    if (p == NULL || mglProgramHasGeometry(p) || p->tess.active)
+        return false;
+
+    return program_has_flat_inputs(p);
+}
+
+// the cull distance stand-in reorders its own output instead
+bool primitive_gs_wants_provoking_order(GLMContext ctx)
+{
+    Program *p = ctx->state.program;
+    TransformFeedback *tf = ctx->state.transform_feedback;
+
+    // feedback records the stand-in's output in the order it is written
+    if (p == NULL || !p->geom.strip_provoking_first || (tf && tf->active))
+        return false;
+
+    return provoking_last(ctx) && program_has_flat_inputs(p);
+}
+
+bool primitive_wants_provoking_order(GLMContext ctx, GLenum mode)
+{
+    if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_LINES && mode != GL_LINE_STRIP)
+        return false;
+
+    return provoking_last(ctx) && fragment_has_flat_inputs(ctx);
+}
+
+// which vertex leads each written primitive: GL's own order, which a geometry
+// stage reads as gl_in[], or the provoking vertex a flat input takes
+enum { KEEP_ORDER, LEAD_FIRST, LEAD_LAST };
+
+static int expand_lead(GLMContext ctx)
+{
+#ifdef MGL_COMPAT_CONTEXTS
+    if (ctx->compat)
+        return KEEP_ORDER;
+#endif
+    if (!fragment_has_flat_inputs(ctx))
+        return KEEP_ORDER;
+
+    return provoking_last(ctx) ? LEAD_LAST : LEAD_FIRST;
+}
+
 bool primitive_mode_needs_expand_ctx(GLMContext ctx, GLenum mode, GLsizei count, GLenum type, size_t offset)
 {
+    if (primitive_wants_provoking_order(ctx, mode))
+        return true;
+
     if (mode == GL_POINTS || mode == GL_LINES || mode == GL_TRIANGLES)
         return list_holds_restart(ctx, count, type, offset);
 
@@ -377,8 +459,25 @@ static GLuint run_get(const RunSource *r, GLsizei i)
     return read_index(r->src, r->type, r->first + i);
 }
 
+// a triangle turned to start at its provoking vertex v[first], keeping its winding
+static GLsizei write_triangle(void *buf, unsigned it, GLsizei k, const GLuint v[3], int first)
+{
+    for (int j = 0; j < 3; j++)
+        write_index(buf, it, k++, v[(first + j) % 3]);
+    return k;
+}
+
+static GLsizei write_line(void *buf, unsigned it, GLsizei k, GLuint a, GLuint b, int lead)
+{
+    write_index(buf, it, k++, lead == LEAD_LAST ? b : a);
+    write_index(buf, it, k++, lead == LEAD_LAST ? a : b);
+    return k;
+}
+
+// GL 4.6 table 13.2: the provoking vertex is the last under the last-vertex
+// convention, else the first, or in a fan the second.
 static GLsizei expand_run(GLenum mode, const RunSource *r, GLsizei count,
-                          void *buf, unsigned it, GLsizei k)
+                          void *buf, unsigned it, GLsizei k, int lead)
 {
     switch (mode) {
 
@@ -386,16 +485,46 @@ static GLsizei expand_run(GLenum mode, const RunSource *r, GLsizei count,
         /* triangles: (0, i, i+1) for i=1..count-2 */
         GLuint i0 = run_get(r, 0);
         for (GLsizei i = 1; i <= count - 2; i++) {
-            write_index(buf, it, k++, i0);
-            write_index(buf, it, k++, run_get(r, i));
-            write_index(buf, it, k++, run_get(r, i + 1));
+            GLuint v[3] = { i0, run_get(r, i), run_get(r, i + 1) };
+            k = write_triangle(buf, it, k, v, lead == LEAD_LAST ? 2 : lead == LEAD_FIRST ? 1 : 0);
         }
         break;
     }
 
-    case GL_POINTS:
-    case GL_LINES:
+    case GL_TRIANGLE_STRIP: {
+        for (GLsizei i = 0; i + 2 < count; i++) {
+            GLuint v[3] = { run_get(r, i), run_get(r, i + 1), run_get(r, i + 2) };
+            if (i & 1) {
+                GLuint t = v[0]; v[0] = v[1]; v[1] = t;
+            }
+            k = write_triangle(buf, it, k, v, lead == LEAD_LAST ? 2 : lead == LEAD_FIRST ? (i & 1) : 0);
+        }
+        break;
+    }
+
+    case GL_LINE_STRIP: {
+        for (GLsizei i = 0; i + 1 < count; i++)
+            k = write_line(buf, it, k, run_get(r, i), run_get(r, i + 1), lead);
+        break;
+    }
+
     case GL_TRIANGLES: {
+        GLsizei n = expanded_count(mode, count);
+        for (GLsizei i = 0; i < n; i += 3) {
+            GLuint v[3] = { run_get(r, i), run_get(r, i + 1), run_get(r, i + 2) };
+            k = write_triangle(buf, it, k, v, lead == LEAD_LAST ? 2 : 0);
+        }
+        break;
+    }
+
+    case GL_LINES: {
+        GLsizei n = expanded_count(mode, count);
+        for (GLsizei i = 0; i < n; i += 2)
+            k = write_line(buf, it, k, run_get(r, i), run_get(r, i + 1), lead);
+        break;
+    }
+
+    case GL_POINTS: {
         /* whole primitives only, so a run's leftovers are dropped */
         GLsizei n = expanded_count(mode, count);
         for (GLsizei i = 0; i < n; i++)
@@ -405,10 +534,8 @@ static GLsizei expand_run(GLenum mode, const RunSource *r, GLsizei count,
 
     case GL_LINE_LOOP: {
         /* (0,1) (1,2) ... (n-1,0) */
-        for (GLsizei i = 0; i < count; i++) {
-            write_index(buf, it, k++, run_get(r, i));
-            write_index(buf, it, k++, run_get(r, (i + 1) % count));
-        }
+        for (GLsizei i = 0; i < count; i++)
+            k = write_line(buf, it, k, run_get(r, i), run_get(r, (i + 1) % count), lead);
         break;
     }
 
@@ -465,7 +592,6 @@ PrimitiveExpansion primitive_expand_arrays(PrimitiveExpander *exp,
                                            GLsizei count)
 {
     PrimitiveExpansion out = {0};
-    (void)ctx;
 
     /* GL_PATCHES without tessellation */
     if (mode == GL_PATCHES) {
@@ -486,7 +612,7 @@ PrimitiveExpansion primitive_expand_arrays(PrimitiveExpander *exp,
     if (!exp->buf) { out.refused = true; return out; }
 
     RunSource r = { NULL, 0, 0 };
-    GLsizei k = expand_run(mode, &r, count, exp->buf, it, 0);
+    GLsizei k = expand_run(mode, &r, count, exp->buf, it, 0, expand_lead(ctx));
 
     out.mtlType    = expanded_mtl_type(mode);
     out.indices    = exp->buf;
@@ -601,7 +727,7 @@ PrimitiveExpansion primitive_expand_elements(PrimitiveExpander *exp,
                 if (strip && runs > 0)
                     write_index(exp->buf, it, k++, mtl_restart_index(it));
                 RunSource r = { src, type, run_start };
-                k = expand_run(mode, &r, len, exp->buf, it, k);
+                k = expand_run(mode, &r, len, exp->buf, it, k, expand_lead(ctx));
                 runs++;
             }
             run_start = i + 1;

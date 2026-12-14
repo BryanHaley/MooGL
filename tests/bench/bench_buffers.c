@@ -36,13 +36,8 @@ static int check_px(const BenchTarget *t, const BenchGrid *g, int tile, const un
 }
 
 /* =====================================================================
- * stream_buffer_*: an 8 MB glBufferStorage(GL_DYNAMIC_STORAGE_BIT) buffer
- * seen as a GL_R8 buffer texture. 200 times a frame: glBufferSubData of a
- * chunk at a moving offset, then a draw whose fragment shader reads the
- * chunk's first three bytes and its last byte with texelFetch. Every chunk's
- * bytes depend on the frame, so stale data shows as a wrong colour.
- * The nowrite variant does the same uniforms and draws without the
- * glBufferSubData, to subtract.
+ * stream_buffer_*: 200 glBufferSubData writes a frame into an 8 MB buffer
+ * texture, each read by the next draw. nowrite skips the writes, as a baseline.
  * ===================================================================== */
 
 #define SB_SIZE (8 * 1024 * 1024)
@@ -227,13 +222,10 @@ const BenchScenario bench_stream_buffer_nowrite = {
 };
 
 /* =====================================================================
- * stream_submit*: the mod's submit. One glBufferStorage(GL_DYNAMIC_STORAGE_BIT)
- * ring written through GL_COPY_WRITE_BUFFER; each submit puts, at the ring
- * head, records read through glTexBufferRange, indirect commands, instance
- * keys read through vertex binding 6 and a palette read as an SSBO range,
- * then one glMultiDrawElementsIndirect of 4 tiles. Every put is read at the
- * offset just written. stream_submit's 8 MB ring never wraps onto bytes a
- * pending draw reads; stream_submit_wrap's 48 KB ring does.
+ * stream_submit*: the mod's submit. Each submit writes records, indirect
+ * commands, instance keys and a palette at the ring head, then one
+ * glMultiDrawElementsIndirect reads them. stream_submit_wrap's 48 KB ring
+ * wraps onto bytes a pending draw reads; the 8 MB one never does.
  * ===================================================================== */
 
 typedef struct { int ring; int submits; } SubmitParam;
@@ -425,10 +417,8 @@ const BenchScenario bench_stream_submit_wrap = {
 };
 
 /* =====================================================================
- * pbo_readback_fence: four readers interleaved with 200 draws. A reader
- * with nothing in flight does glReadPixels of one pixel into its PBO and
- * glFenceSync; on later frames it polls glClientWaitSync(s, 0, 0) once per
- * frame and, once signalled, glGetBufferSubData and starts again next frame.
+ * pbo_readback_fence: four PBO readbacks among 200 draws, each polled with
+ * glClientWaitSync(s, 0, 0) once a frame until its fence signals.
  * ===================================================================== */
 
 #define RB_DRAWS 200
@@ -483,9 +473,7 @@ static void rb_reader(Readback *s, int r, int tile, int frame)
     {
         int x, y;
 
-        // Readers start on alternate frames, so every frame has two issuing and
-        // two collecting instead of all four doing the same thing (a bimodal
-        // frame time whose median jumps between the two modes).
+        // stagger the readers so frame times don't split into two modes
         if ((frame + r) & 1)
             return;
 
@@ -582,9 +570,8 @@ const BenchScenario bench_pbo_readback_fence = {
 };
 
 /* =====================================================================
- * tex_sub_image: 50 x (glTexSubImage2D 64x64 into its own 256x256 texture,
- * a draw that samples the updated region, a draw with another texture).
- * The uploaded colour alternates between two sets on even and odd frames.
+ * tex_sub_image: 50 x (glTexSubImage2D 64x64, a draw sampling it, a draw
+ * with another texture).
  * ===================================================================== */
 
 #define TS_UPLOADS 50
@@ -703,12 +690,8 @@ const BenchScenario bench_tex_sub_image = {
 };
 
 /* =====================================================================
- * copy_into_busy_uniform: 200 x (16 B written to a persistent client-storage
- * buffer, glCopyBufferSubData of those 16 B into a 256 KB uniform buffer the
- * previous draw still reads, a draw reading it). Each copy must give the
- * uniform buffer fresh storage (a rename), not wait for the draw. This is the
- * shape perf.copies_into_a_busy_buffer_stay_fast used to time; the test now
- * counts GPU waits, and this scenario keeps the CPU cost in view.
+ * copy_into_busy_uniform: 200 x (glCopyBufferSubData of 16 B into a uniform
+ * buffer the previous draw still reads, then a draw reading it).
  * ===================================================================== */
 
 #define CB_COPIES 200
@@ -772,8 +755,7 @@ fail:
 static void cb_frame(void *st, int frame)
 {
     CopyBusy *s = st;
-    // two banks of slots, so a frame never writes a slot the one before may
-    // still be copying from
+    // two banks, so a frame never writes a slot the last one may still copy from
     int bank = (frame & 1) * CB_COPIES;
 
     s->last_frame = frame;
@@ -836,12 +818,9 @@ const BenchScenario bench_copy_into_busy_uniform = {
 };
 
 /* =====================================================================
- * sprite_batch_ring: the base game's sprite batches. VAO 0 and a ring of
- * 128 VBO/IBO pairs; 360 batches a frame, each taking the next pair:
- * glBufferData(NULL, GL_STREAM_DRAW) on both, glMapBufferRange(WRITE |
- * INVALIDATE_RANGE | UNSYNCHRONIZED), fill one tile's quad, unmap,
- * re-point the attributes, glDrawRangeElements. The colour depends on the
- * frame, so a draw that reads stale storage shows the wrong one.
+ * sprite_batch_ring: the base game's sprite batches. 360 a frame, each
+ * orphaning and mapping the next of 128 VBO/IBO pairs, then
+ * glDrawRangeElements.
  * ===================================================================== */
 
 #define SR_SLOTS 128

@@ -396,9 +396,7 @@ GPU_TEST(mesh_shader, uniforms_set_between_draws_reach_the_mesh_stage)
     mgl_target_destroy(&t);
 }
 
-// A storage buffer both the mesh and fragment stages read, given new storage
-// by glBufferData between two draws. Updating the fragment stage's buffers
-// cleared the bits the mesh stage decides from, so it kept the old storage.
+// glBufferData between two draws on a buffer both mesh and fragment stages read.
 GPU_TEST(mesh_shader, a_buffer_shared_with_the_fragment_stage_reaches_the_mesh_stage_after_new_storage)
 {
     static const char *m =
@@ -448,7 +446,7 @@ GPU_TEST(mesh_shader, a_buffer_shared_with_the_fragment_stage_reaches_the_mesh_s
     glUseProgram(prog);
     draw(1, 1, 1);
 
-    // new storage, then a write: the write is what marks the context's buffers dirty
+    // new storage, then a write
     glBufferData(GL_SHADER_STORAGE_BUFFER, size, NULL, GL_DYNAMIC_DRAW);
     glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof blue, blue);
     draw(1, 1, 1);
@@ -470,11 +468,8 @@ GPU_TEST(mesh_shader, a_buffer_shared_with_the_fragment_stage_reaches_the_mesh_s
     mgl_target_destroy(&t);
 }
 
-// glDeleteBuffers drops the buffer from every stage's map, the task and mesh
-// stages' too: those were missed, so the next mesh draw read the freed buffer.
-// Run under Guard Malloc, which unmaps freed memory, so reading it faults every
-// time (MallocScribble does not: the block is reused first). GL leaves what the
-// stage reads then undefined; it must not crash.
+// Run under Guard Malloc so reading the freed buffer faults. What the stage
+// reads is undefined; it must not crash.
 GPU_TEST(mesh_shader, a_buffer_deleted_while_a_task_and_mesh_stage_map_it_is_not_read_again)
 {
     static const char *task =
@@ -545,8 +540,7 @@ GPU_TEST(mesh_shader, a_buffer_deleted_while_a_task_and_mesh_stage_map_it_is_not
         free(px);
     }
 
-    // both stages' buffers go, the program stays, and it draws again: twice,
-    // in this pass and in a new one
+    // draw again in this pass and in a new one
     glDeleteBuffers(1, &buf[0]);
     glDeleteBuffers(1, &buf[2]);
     draw(1, 1, 1);
@@ -1069,9 +1063,7 @@ GPU_TEST(mesh_shader, a_shadow_meshlet_draws_the_same_with_a_layer)
 }
 
 
-// A mesh draw binds its own fragment buffers into the slots a plain program
-// uses, on the same render encoder. The plain program drawn again after it,
-// with nothing of its own changed, must still read its own uniform.
+// The mesh draw uses the same fragment buffer slots on the same encoder.
 GPU_TEST(mesh_shader, a_plain_program_after_a_mesh_draw_reads_its_own_uniform)
 {
     static const char *m =
@@ -1151,11 +1143,8 @@ GPU_TEST(mesh_shader, a_plain_program_after_a_mesh_draw_reads_its_own_uniform)
     mgl_target_destroy(&t);
 }
 
-// A mesh draw reads its uniform block on the GPU after the call returns, so a
-// glBufferSubData into the bytes it reads, before that work is done, is done
-// as a GPU copy ordered after it, never in place: the draw sees the old bytes
-// and the next draw the new ones (§7.6, §5.3.3 rule 1). Run for each mesh
-// entry point, which each record the draw's reads.
+// A write into a uniform block a pending mesh draw reads is a GPU copy: that
+// draw sees the old bytes, the next one the new. Run for each mesh entry point.
 
 static GLuint meshStat(GLenum which)
 {
@@ -1254,8 +1243,7 @@ GPU_TEST(mesh_shader, a_write_into_a_block_a_pending_mesh_draw_reads_is_staged)
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
 
-        // the first write after a draw takes the whole buffer as busy; after
-        // the finish the busy ranges are exact
+        // the first write after a draw marks the whole buffer busy; glFinish clears it
         glUniform1f(side, 0.0f);
         meshDrawBy(e);
         glBufferSubData(GL_UNIFORM_BUFFER, (1 << 20) - 16, 16, junk);

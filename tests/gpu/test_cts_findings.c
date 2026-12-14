@@ -365,12 +365,8 @@ GPU_TEST(cts_findings, stride_only_feedback_buffer_needs_no_binding)
 
 /* ---------- depth/stencil blits against a renderbuffer "default" framebuffer ---------- */
 
-// The CTS in FBO surface mode stands its default framebuffer in for a user
-// framebuffer: an RGBA8 colour renderbuffer and one DEPTH24_STENCIL8
-// renderbuffer attached at both DEPTH_ATTACHMENT and STENCIL_ATTACHMENT. Its
-// blit tests then copy depth and stencil between that and DEPTH24_STENCIL8
-// textures made with glTexImage2D. The formats agree (GL 4.6 18.3.1), so the
-// blit must not raise INVALID_OPERATION.
+// The CTS FBO surface mode: an RGBA8 renderbuffer plus one DEPTH24_STENCIL8
+// renderbuffer at both DEPTH and STENCIL, blitted to and from D24S8 textures.
 static GLuint cts_surface_fbo(GLuint rbo[2], int w, int h)
 {
     GLuint fbo;
@@ -491,13 +487,8 @@ GPU_TEST(cts_findings, multisampled_depth_blit_into_a_renderbuffer_framebuffer)
     glDeleteTextures(1, &tex);
 }
 
-// Why the two CTS cases above fail under run-cts.sh's default config: with no
-// --deqp-gl-config-name the CTS's FBO surface picks DEPTH32F_STENCIL8 (first
-// in its list) for its stand-in default framebuffer, while the blit tests
-// assume DEPTH24_STENCIL8 whenever the default framebuffer is an FBO. Blitting
-// depth or stencil between different formats is INVALID_OPERATION (GL 4.6
-// 18.3.1), so those failures are the CTS setup's. With
-// --deqp-gl-config-name=rgba8888d24s8ms0 every framebuffer_blit case passes.
+// Without --deqp-gl-config-name the CTS surface is DEPTH32F_STENCIL8, but its
+// blit tests assume D24S8; a depth/stencil blit between them must fail.
 GPU_TEST(cts_findings, depth_stencil_blit_between_different_formats_is_refused)
 {
     GLuint rbo[2], dst, src, ds;

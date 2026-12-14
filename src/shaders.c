@@ -88,8 +88,7 @@ void initGLSLInput(GLMContext ctx, GLuint type, const char *src, glslang_input_t
     // the fields set below are not all of them, and glslang reads the rest
     memset(input, 0, sizeof(*input));
 
-    // a UTF-8 byte order mark, as Windows editors save, is no token of GLSL's;
-    // drivers skip it, and glslang would refuse the #version after it
+    // skip a UTF-8 BOM: glslang would refuse the #version after it
     if (!strncmp(src, "\xEF\xBB\xBF", 3))
         src += 3;
 
@@ -346,9 +345,7 @@ int isShader(GLMContext ctx, GLuint shader)
     return 0;
 }
 
-// Shaders take their names from the programs' table (mglCreateShader), so
-// that is where a name goes back to; the shaders' own table never hands one
-// out.
+// shader names come from the programs' table (mglCreateShader)
 void mglRemoveShaderName(GLMContext ctx, GLuint shader)
 {
     removeHashElement(&SHARED(shader_table), shader);
@@ -486,8 +483,7 @@ void mglShaderSource(GLMContext ctx, GLuint shader, GLsizei count, const GLchar 
 
     src[len] = 0;
 
-    // GL 4.6 7.14: the source queries give back the strings as given, not the
-    // text the compatibility rewrite below makes of them
+    // GL 4.6 7.14: source queries return the strings as given, not the rewrite
     given = (GLchar *)malloc(len + 1);
 
     if (given == NULL)
@@ -737,16 +733,11 @@ static const char *glslRuleProblem(const char *src)
     return NULL;
 }
 
-// GL_ARB_shader_draw_parameters' three names need its #extension at every
-// desktop version: below 4.60 they exist only through it, and 4.60 core has
-// only the unsuffixed names (the glslang MGL carries declares them from 1.40).
-// glslang only warns about a missing directive, since MGL compiles with
-// relaxed errors, which every other extension still relies on; these three
-// are refused here instead. Directives apply in order, a later one
-// overriding an earlier (GLSL 4.60 3.3): the last one before the first use
-// that names the extension, or names "all" with warn or disable, decides.
-// pp is the preprocessed text: no comments, no #if'd-out code, macros
-// expanded. ES is left to glslang.
+// The three GL_ARB_shader_draw_parameters names need their #extension at every
+// desktop version. glslang only warns (MGL compiles with relaxed errors), so
+// they're refused here. The last directive before the first use that names the
+// extension, or "all" with warn or disable, decides (GLSL 4.60 3.3).
+// pp is the preprocessed text. ES is left to glslang.
 static const char *drawParametersProblem(const char *pp)
 {
     static const char *const names[] = { "gl_DrawIDARB", "gl_BaseVertexARB", "gl_BaseInstanceARB" };
@@ -1591,18 +1582,12 @@ static char *rewriteLimitNames(const char *src, const glslang_resource_t *r)
     return out;
 }
 
-// GLSL 4.60 section 7.1.1 lets a stage redeclare gl_PerVertex with only the
-// members it uses, and the stage on the other side of the boundary need not
-// do the same. glslang links the stages of a program together and refuses
-// two blocks that do not list the same members, so a redeclaration is put
-// back to the built-in block wherever that says the same thing:
-//   - one that only names members goes, as if it were never written;
-//   - an output block (no instance name) whose members only carry a size
-//     or invariant becomes "out float gl_ClipDistance[2];" and
-//     "invariant gl_Position;", which GLSL allows outside the block;
-//   - anything else (an input array sized for variable indexing, a layout)
-//     is filled out to the four members glslang's own block shows, in its
-//     order, what the shader wrote for each member kept.
+// GLSL 4.60 7.1.1 lets a stage redeclare gl_PerVertex with only the members it
+// uses, but glslang refuses linking two stages whose blocks differ. So:
+//   - one that only names members is dropped;
+//   - an output block whose members only carry a size or invariant becomes
+//     "out float gl_ClipDistance[2];" and "invariant gl_Position;";
+//   - anything else is filled out to glslang's four members, in its order.
 // Core profiles only; a compatibility block carries the legacy members too.
 static char *rewritePerVertex(const char *src)
 {
@@ -1675,7 +1660,6 @@ static char *rewritePerVertex(const char *src)
             continue;
         }
 
-        // the members as written, by name
         const char *mine[MEMBERS] = { NULL };
         size_t mine_len[MEMBERS] = { 0 };
         const char *extra[16];
@@ -1826,8 +1810,7 @@ static char *rewritePerVertex(const char *src)
             PV_PUT(close, (size_t)(semi + 1 - close));
         }
 
-        // as many lines as the block took, so the log's line numbers after
-        // it are the application's
+        // keep the line count so log line numbers still match the application's
         {
             size_t had = 0, has = 0;
 
@@ -2596,6 +2579,11 @@ static void compileShaderObject(GLMContext ctx, Shader *ptr)
     mglBuildTimeAdd(MGL_BUILD_GLSL_COMPILE, start);
 }
 
+void mglCompileShaderObject(GLMContext ctx, Shader *ptr)
+{
+    compileShaderObject(ctx, ptr);
+}
+
 // What glslang is handed, with every limit the compile checks against
 static bool compileCacheKey(GLMContext ctx, Shader *ptr, const glslang_input_t *in, char hex[65])
 {
@@ -2955,10 +2943,8 @@ static void compileShaderSource(GLMContext ctx, Shader *ptr)
                     }
                 }
 
-                // glslang links what has its gl_PerVertex put back; the
-                // source MGL reads keeps the redeclarations as written, for
-                // the link to hold two stages that both redeclare to the same
-                // members and for the stages MGL generates from it
+                // glslang links the filled-out source; MGL keeps the redeclarations as written
+                // for its own link checks and the stages it generates
                 char *filled = ptr->glm_type == _VERTEX_SHADER || ptr->glm_type == _TESS_CONTROL_SHADER ||
                                ptr->glm_type == _TESS_EVALUATION_SHADER || ptr->glm_type == _GEOMETRY_SHADER
                                ? rewritePerVertex(fixed) : NULL;
@@ -3328,12 +3314,9 @@ void mglShaderBinary(GLMContext ctx, GLsizei count, const GLuint *shaders, GLenu
         ptr->app_src = NULL;
         ptr->app_src_len = 0;
 
-        // GL 4.6 7.2: COMPILE_STATUS becomes FALSE and any information about
-        // a previous compile is lost. An empty log is how a shader says its
-        // last compile did not succeed with nothing to report: the status
-        // reads FALSE, a link refuses the shader as it does any shader that
-        // did not compile, and only glCompileShader or glSpecializeShader
-        // clears it (a later glShaderSource leaves the status alone, 7.1).
+        // GL 4.6 7.2: COMPILE_STATUS becomes FALSE. An empty log means "failed with
+        // nothing to report": a link refuses it, and only glCompileShader or
+        // glSpecializeShader clears it.
         free(ptr->log);
         ptr->log = strdup("");
     }

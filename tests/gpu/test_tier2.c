@@ -667,8 +667,7 @@ GPU_TEST(xfb, varyings_are_copied_not_referenced)
     memset(name0, 'X', sizeof name0);
     memset(name1, 'X', sizeof name1);
 
-    // the varyings take effect at the next link (GL 4.6 11.1.2.1), which
-    // mgl_build_program left no shaders attached for
+    // the varyings take effect at the next link, so attach shaders again
     vs = glCreateShader(GL_VERTEX_SHADER);
     fs = glCreateShader(GL_FRAGMENT_SHADER);
     glShaderSource(vs, 1, &VS_IO, NULL);
@@ -981,11 +980,8 @@ GPU_TEST(spirv, shader_binary_accepts_a_module)
     glDeleteShader(s);
 }
 
-// GL 4.6 7.2: glShaderBinary removes any source string, and 7.14 then has
-// SHADER_SOURCE_LENGTH 0 and glGetShaderSource an empty string. Specializing
-// turns the module into GLSL for the compiler; that text is not source the
-// application gave and was returned by both queries before the fix, as was the
-// source given before the binary.
+// glShaderBinary removes the source: SHADER_SOURCE_LENGTH 0 and an empty
+// glGetShaderSource, even after specializing (GL 4.6 7.2, 7.14).
 GPU_TEST(spirv, a_module_leaves_the_shader_with_no_source)
 {
     static const char *glsl = "#version 460\nvoid main() {}\n";
@@ -1017,11 +1013,8 @@ GPU_TEST(spirv, a_module_leaves_the_shader_with_no_source)
     glDeleteShader(s);
 }
 
-// GL 4.6 7.2: a module loaded by glShaderBinary sets COMPILE_STATUS to FALSE
-// and loses any information about a previous compile, so the info log is empty
-// (INFO_LOG_LENGTH 0, 7.14) until glSpecializeShader sets the status (7.2.1).
-// Before the fix a shader compiled from GLSL kept COMPILE_STATUS TRUE, and one
-// whose compile had failed kept its log.
+// glShaderBinary sets COMPILE_STATUS FALSE and empties the info log until
+// glSpecializeShader (GL 4.6 7.2).
 GPU_TEST(spirv, a_module_drops_the_previous_compile)
 {
     static const char *good = "#version 460\nvoid main() { gl_Position = vec4(0.0); }\n";
@@ -1064,11 +1057,8 @@ GPU_TEST(spirv, a_module_drops_the_previous_compile)
     glDeleteShader(s[1]);
 }
 
-// GL 4.6 7.1: glShaderSource after glShaderBinary breaks the association
-// (SPIR_V_BINARY FALSE) and does not change the compile status, which the
-// module left FALSE; a link needs a compile first, also when the program was
-// linked with the shader's old GLSL before. Before the fix the status stayed
-// TRUE from the old compile and both links succeeded on the old code.
+// glShaderSource after glShaderBinary sets SPIR_V_BINARY FALSE and leaves the
+// compile status FALSE, so a link needs a compile first (GL 4.6 7.1).
 GPU_TEST(spirv, source_after_a_module_needs_a_compile)
 {
     static const char *vs = "#version 460\nvoid main() { gl_Position = vec4(0.0); }\n";
@@ -1148,8 +1138,7 @@ GPU_TEST(spirv, shader_binary_rejects_bad_input)
     glShaderBinary(1, &s, GL_SHADER_BINARY_FORMAT_SPIR_V, SPIRV_STUB, 0);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
 
-    // GL 4.6 7.2: a program's name is INVALID_OPERATION, not INVALID_VALUE
-    // (it was INVALID_VALUE before the fix)
+    // a program's name is INVALID_OPERATION, not INVALID_VALUE (GL 4.6 7.2)
     GLuint p = glCreateProgram();
     glShaderBinary(1, &p, GL_SHADER_BINARY_FORMAT_SPIR_V, SPIRV_STUB, sizeof SPIRV_STUB);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);

@@ -139,15 +139,10 @@ static MGLShareGroup *joinShareGroup(GLMContext ctx, GLMContext share)
             tables[i]->lock = &g->lock;
     }
 
-    // A buffer may be staged into or made shader-writable by any context of
-    // the group, which only that context's gate would see: with two or more,
-    // every draw takes the checking path for the CPU copies it reads. Only
-    // ever raised (every writer stores UINT64_MAX or does an atomic max), so a
-    // store racing a draw or a staged write on another thread is harmless.
-    // Likewise, from the second context on, a bind in any context of the
-    // group may have to show another's changes (mglNoteBind). Set here, under
-    // the lock that every shared lookup takes from now on, so a bind ordered
-    // after another context's change sees it; never cleared.
+    // With two or more contexts, another context may stage into or make
+    // shader-writable a buffer this one reads, and binds may have to show
+    // another's changes (mglNoteBind). Both are only ever raised, under the
+    // lock every shared lookup takes from now on; never cleared.
     if (g->context_count >= 2)
         for (GLuint i = 0; i < g->context_count; i++)
         {
@@ -257,11 +252,9 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
         return NULL;
     }
 
-    // A context alone in its group keeps its fences with the work still being
-    // recorded; from now on another context may wait on one, which would never
-    // end if the first issued nothing more. Sent now when that context is the
-    // calling thread's (one on another thread is the application's to flush,
-    // GL 4.6 4.1.2); fences made from here on go out as they are made.
+    // A lone context holds back its fences; now another may wait on one, so
+    // flush them if that context is this thread's (otherwise the app must
+    // flush, GL 4.6 4.1.2). New fences go out as they are made.
     if (save && save->state.share == ctx->state.share && ctx->state.share->context_count == 2 &&
         save->mtl_funcs.mtlObj && save->mtl_funcs.mtlFlush)
         save->mtl_funcs.mtlFlush(save, false);
@@ -273,8 +266,7 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
     ctx->swap_interval = 1;
     ctx->max_shader_compiler_threads = -1;
 
-    // an application that redraws the whole window every frame can say it
-    // needs nothing kept in the back buffer across a swap
+    // for apps that redraw the whole window every frame
     {
         ctx->swap_undefined = mglSwapUndefinedFromEnvironment();
     }
@@ -542,8 +534,7 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
         if (ctx->compat)
         {
             STATE_VAR(context_profile_mask) = GL_CONTEXT_COMPATIBILITY_PROFILE_BIT;
-            // forward compatible means the deprecated functions are gone, and a
-            // loader that reads the bit (LWJGL does) leaves them all out
+            // loaders that read this bit (LWJGL) leave out deprecated functions
             ctx->context_flags &= ~GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
             STATE_VAR(context_flags) &= ~GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
         }
@@ -603,11 +594,9 @@ void MGLset(GLMContext ctx, GLenum param, GLuint value)
 
 enum { DECIMAL_OK, DECIMAL_NOT_A_NUMBER, DECIMAL_TOO_PRECISE };
 
-// A number written as digits with at most one decimal point, read the same in
-// every locale: strtod follows LC_NUMERIC, so in a decimal-comma locale it
-// refused "0.67" and took "0,67". Exactly what strtod gives for such a string
-// in the C locale (one correctly rounded division) for up to 15 significant
-// digits; leading zeros do not count, more digits are refused.
+// Digits with at most one decimal point, read the same in every locale
+// (strtod follows LC_NUMERIC). Matches C-locale strtod up to 15 significant
+// digits; more are refused.
 static int parseDecimal(const char *s, double *out)
 {
     uint64_t digits = 0;
@@ -642,8 +631,6 @@ static int parseDecimal(const char *s, double *out)
     return DECIMAL_OK;
 }
 
-// MGL_RENDER_SCALE: read when a windowing layer turns it on for a context, so
-// nothing about a context changes unless both the variable and the layer ask
 float MGLenableRenderScale(GLMContext ctx)
 {
     const char *v = getenv("MGL_RENDER_SCALE"), *filter = getenv("MGL_RENDER_SCALE_FILTER");
@@ -763,18 +750,12 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_STAT_RESTART_INDICES_SCANNED: *data = ctx->stats.restart_indices_scanned; break;
         case MGL_STAT_GS_INDEX_LISTS: *data = ctx->stats.gs_index_lists; break;
         case MGL_STAT_RESERVED_0:
-            // was the summed GPU time, removed; the slot keeps later values in place
             *data = 0;
             break;
 
         case MGL_STAT_GPU_UNION_NS:
-            // Kept by the renderer, whose completed handlers add each command
-            // buffer's time on Metal's thread. The read waits until every
-            // buffer committed before it has added its time, so glFinish then
-            // MGLget sees all the work sent before the glFinish. Without the
-            // glFinish it waits for the committed work to finish on the GPU;
-            // work not yet committed is not counted.
-            // A read that had to wait for the GPU counts in MGL_STAT_GPU_WAITS.
+            // waits for every committed command buffer's time to be added;
+            // uncommitted work isn't counted
             if (ctx->mtl_funcs.mtlObj)
             {
                 bool waited = false;
@@ -855,8 +836,8 @@ void mglSetSurfaceOpaque(GLMContext ctx, bool opaque)
         ctx->mtl_funcs.mtlSetSurfaceOpaque(ctx, opaque);
 }
 
-// Single-buffered: called as the context is made, so its window has no back
-// buffer and starts out drawing and reading the front one
+// single-buffered: called as the context is made; draws and reads the front
+// buffer
 void mglSetPresentOnFlush(GLMContext ctx, bool on)
 {
     GLenum b = on ? GL_FRONT : GL_BACK;
@@ -990,9 +971,8 @@ void destroyGLMContext(GLMContext ctx)
             mglDropPipelineProgram(ctx, pp);
     }
 
-    // and its pipelines let go of their programs, while the group's tables
-    // still hold them: a deleted one, or one a relink replaced, that only
-    // these held goes now
+    // and its pipelines release their programs while the group's tables still
+    // hold them
     mglReleasePipelineStages(ctx);
 
     // feedback still recording lets go of its program, while the group's
@@ -1005,7 +985,6 @@ void destroyGLMContext(GLMContext ctx)
             mglReleaseFeedbackProgram(ctx, tf);
     }
 
-    // the storage of the uniforms the driver writes is this context's own
     mglFreeDriverStore(ctx);
     free(ctx->compat_written);
     ctx->compat_written = NULL;

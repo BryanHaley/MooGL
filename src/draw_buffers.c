@@ -109,8 +109,6 @@ static GLuint64 primitivesIn(GLMContext ctx, GLenum mode, GLuint64 n)
     return 0;
 }
 
-// The CPU copy of a buffer lags while a GPU write into it (a staged
-// glBufferSubData or a shader write) is pending.
 static bool cpuCopyMayLag(GLMContext ctx, Buffer *b)
 {
     return b && b->data.mtl_data && b->data.buffer_data && b->data.gpu_written &&
@@ -122,11 +120,9 @@ static bool restartEnabled(GLMContext ctx)
     return ctx->state.caps.primitive_restart || ctx->state.caps.primitive_restart_fixed_index;
 }
 
-// Whether the renderer reads this draw's indices on the CPU: the geometry
-// emulation (drawGeometry:), the feedback gather (prepareFeedbackGather:),
-// CPU expansion of fans, loops, adjacency and restart-bearing lists
-// (expandDraw:), and the restart-aware statistics count (countDraw).
-// Over-answering only costs a range check; under-answering is the bug.
+// The geometry emulation, feedback gather, CPU expansion (expandDraw:) and
+// restart-aware counting (countDraw) read indices on the CPU. Over-answering
+// only costs a range check.
 static bool indicesReadOnCPU(GLMContext ctx, GLenum mode)
 {
     Program *p = STATE(program);
@@ -145,10 +141,8 @@ static bool indicesReadOnCPU(GLMContext ctx, GLenum mode)
     return false;
 }
 
-// Before a draw: bring the CPU copy up to date for every byte the renderer
-// will read on the CPU while encoding it. This runs between draws, where a
-// wait is safe; inside the renderer it would cut the draw's own command
-// buffer in two. type == 0 means no index range (arrays or indirect draws).
+// Runs between draws, where a wait is safe; inside the renderer it would split
+// the draw's command buffer. type == 0 means no index range.
 void mglSyncCPUReadsForDrawLagging(GLMContext ctx, GLenum mode, GLenum type, const void *indices, GLsizei count)
 {
     VertexArray *vao = STATE(vao);
@@ -506,19 +500,15 @@ GLsizei getTypeSize(GLenum type)
     return 0;
 }
 
-// GL 4.6 7.3: with no current program and no pipeline object, the results of
-// a draw are undefined, but it is not an error. It draws nothing: the Metal
-// pipeline and the buffers the renderer holds are the last program's, which
-// may have been freed since (deleted and unbound, or replaced by another
-// context's relink and let go of). The compatibility profile's draws put the
-// fixed-function program in place before they get here.
+// GL 4.6 7.3: a draw with no program and no pipeline is undefined but not an
+// error. Draw nothing: the Metal pipeline and buffers the renderer holds may
+// belong to a freed program.
 bool mglNoProgramToDrawWith(GLMContext ctx)
 {
     return ctx->state.program == NULL && ctx->state.program_pipeline == NULL;
 }
 
-// Metal culls one face or none, so GL_FRONT_AND_BACK skips polygon draws here;
-// and a draw with no program draws nothing (mglNoProgramToDrawWith)
+// Metal culls one face or none
 static bool cullsEverything(GLMContext ctx, GLenum mode)
 {
     Program *p = ctx->state.program;

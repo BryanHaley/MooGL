@@ -52,10 +52,8 @@ enum {
 
 void mglGetFramebufferAttachmentParameteriv(GLMContext ctx, GLenum target, GLenum attachment, GLenum pname, GLint *params);
 
-// The legacy *_BITS queries, answered from the attachments of the bound draw
-// framebuffer. GL 4.6 core E.2.2 removed them; a core context answers them
-// anyway (docs/ai/core-profile-leniency.md), and answers what is there rather
-// than 0.
+// GL 4.6 core E.2.2 removed the *_BITS queries; core contexts answer them anyway,
+// from the bound draw framebuffer's attachments.
 GLint mglFramebufferBits(GLMContext ctx, GLenum pname)
 {
     GLint v = 0;
@@ -739,14 +737,9 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         case 0x821C: RET_TYPE_VAR(type, minor_version); break; // GL_MINOR_VERSION
         case 0x821D: RET_TYPE_VAR(type, num_extensions); break; // GL_NUM_EXTENSIONS
         case 0x821E: RET_TYPE_VAR(type, context_flags); break; // GL_CONTEXT_FLAGS
-        // GL 4.6 section 2.3.2 and table 23.74: fixed at context creation. MooGL
-        // makes no robust contexts, so it never reports a reset
-        // (GetGraphicsResetStatus is always NO_ERROR, CONTEXT_FLAGS has no
-        // robust-access bit); KHR_robustness allows exactly this strategy.
+        // no robust contexts, so never a reset (GL 4.6 2.3.2, KHR_robustness)
         case 0x8256: RET_TYPE_CONST(type, GL_NO_RESET_NOTIFICATION); break; // GL_RESET_NOTIFICATION_STRATEGY
-        // KHR_robustness, "New Tokens": accepted by GetBooleanv, GetIntegerv
-        // and GetFloatv in GL as in ES; issue 7: the way to ask whether robust
-        // access is on, which is the CONTEXT_FLAGS bit (issue 5d aliases them)
+        // KHR_robustness issue 7: the same as the CONTEXT_FLAGS robust-access bit
         case 0x90F3: RET_TYPE_CONST(type, (ctx->state.var.context_flags & GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT) ? GL_TRUE : GL_FALSE); break; // GL_CONTEXT_ROBUST_ACCESS
         case 0x88FF: RET_TYPE_VAR(type, max_array_texture_layers); break; // GL_MAX_ARRAY_TEXTURE_LAYERS
         case 0x8904: RET_TYPE_CONST(type, (GLint)ctx->state.var.min_program_texel_offset); break; // GL_MIN_PROGRAM_TEXEL_OFFSET

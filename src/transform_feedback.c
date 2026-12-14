@@ -337,10 +337,8 @@ void mglDrawTransformFeedbackStreamInstanced(GLMContext ctx, GLenum mode, GLuint
     drawTransformFeedbackCommon(ctx, mode, id, stream, instancecount);
 }
 
-// Feedback writes its buffers in command order, so a draw after End or Pause
-// reads them with no barrier (§13.3). An RGB32 buffer texture's copy is taken
-// by the CPU, so before it can be made again the capture has to have landed.
-// Nothing to do unless a capture buffer is the source of such a copy.
+// Feedback writes land in command order (13.3), but an RGB32 buffer texture's
+// copy is made by the CPU, so the capture must land before it's remade.
 void mglCapturedIntoCopiedBuffers(GLMContext ctx)
 {
     TransformFeedback *xfb = ctx->state.transform_feedback;

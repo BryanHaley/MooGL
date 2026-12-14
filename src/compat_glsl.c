@@ -258,12 +258,10 @@ static bool identChar(char c)
 }
 
 // Whether a shader with this #version line is old enough, or asks for the
-// compatibility profile. es shaders are left alone. Below GLSL 4.20 a desktop
-// shader may still use the deprecated lookups and outputs, texture2D and
-// gl_FragColor, whatever profile it names, as Mesa takes them and the shaders
-// games ship with rely on; from 4.20 one that names no profile may too, as
-// NVIDIA's compiler takes it. One of those that does is rewritten too
-// (*if_used), and one that does not reaches glslang as written.
+// compatibility profile; es shaders are left alone. Below GLSL 4.20 a desktop
+// shader may use texture2D and gl_FragColor whatever profile it names, as Mesa
+// allows; from 4.20 one that names no profile may too, as NVIDIA allows. Such
+// a shader is only rewritten if it uses them (*if_used).
 static bool wantsRewrite(const char *src, int *version, bool *if_used)
 {
     const char *v = strstr(src, "#version");
@@ -290,8 +288,7 @@ static bool wantsRewrite(const char *src, int *version, bool *if_used)
     return *version < 420 || !memmem(v, n, "core", 4);
 }
 
-// The names a shader #defines itself. Its macro, say texture2D for texture,
-// already says what the name means, so the name is left as it is.
+// Names a shader #defines itself are left alone.
 #define MAX_DEFINES 64
 
 typedef struct {
@@ -362,19 +359,16 @@ static void addOwn(Defines *d, const char *s, size_t n)
     }
 }
 
-// Names that are words of the language from GLSL 4.00, and anyone's to use
-// before it. The rewrite hands glslang a 4.10 shader, so an older shader's
-// use of one is given another name.
+// Words reserved from GLSL 4.00. The rewrite hands glslang a 4.10 shader, so an
+// older shader's use of one gets another name.
 static const char *const later_words[] = { "sample", "patch", "subroutine", "precise" };
 #define LATER_WORDS (int)(sizeof(later_words) / sizeof(later_words[0]))
 
-// One walk over the shader for what it declares itself:
-//
-// - a lookup it writes its own function for, vec4 texture2D(sampler2D s, ...),
-//   which GLSL allows; the name is then the shader's (own), as a #define is
-// - a later word used where the application or another stage may ask for it
-//   by name: a global, a struct or block member. Such a word is left as it
-//   is (global_word), and one used only inside functions may be renamed.
+// Finds what the shader declares itself:
+// - its own lookup function, vec4 texture2D(sampler2D s, ...), which is then
+//   treated like a #define
+// - a later word used as a global or a struct or block member, which the
+//   application or another stage may ask for by name, so it is left as is
 static void findDeclared(const char *src, Defines *own, bool global_word[LATER_WORDS])
 {
     int braces = 0, parens = 0, body_at = 0;   // body_at: the brace depth a function body opened at, 0 outside one
@@ -428,7 +422,6 @@ static void findDeclared(const char *src, Defines *own, bool global_word[LATER_W
             while (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n')
                 after++;
 
-            // a type, then the name, then its parameters
             if (*after == '(' && prev[0] && strcmp(prev, "return") && strcmp(prev, "else") && !body_at)
                 for (int i = 0; i < LOOKUPS; i++)
                     if (strlen(lookups[i].name) == n && !strncmp(lookups[i].name, p, n))
@@ -460,7 +453,6 @@ static void findDeclared(const char *src, Defines *own, bool global_word[LATER_W
         {
             braces++;
 
-            // a brace after a parameter list opens a function
             if (!body_at && last == ')')
                 body_at = braces;
         }
@@ -478,9 +470,8 @@ static void findDeclared(const char *src, Defines *own, bool global_word[LATER_W
     }
 }
 
-// A name for the replacement functions one unit defines. A stage may be made
-// of several units, and two that each defined mgl_texture2D would not link;
-// the same source gets the same name, so the disk cache still finds it.
+// Two units of one stage that each defined mgl_texture2D would not link. The
+// same source gets the same name, so the disk cache still finds it.
 static uint32_t unitHash(const char *src, GLenum type)
 {
     uint32_t h = 2166136261u ^ (uint32_t)type;
@@ -604,8 +595,8 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
                     done = changed = true;
                 }
 
-                // not a change by itself: a shader with nothing else to
-                // rewrite keeps its own version, where the word is a name
+                // a shader with nothing else to rewrite keeps its own version, where the
+                // word is a name
                 for (int i = 0; !done && !own && version < 400 && i < LATER_WORDS; i++)
                 {
                     if (!global_word[i] && !strcmp(word, later_words[i]))
@@ -706,7 +697,6 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
             printf_(&out, "%s\n", renames[i].decl);
     }
 
-    // the functions below are this unit's own, under names no other unit has
     uint32_t unit = unitHash(src, type);
 
     if (ftransform)

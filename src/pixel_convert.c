@@ -1160,9 +1160,8 @@ static void scatter_components(MGLTexel *t, GLenum format,
     }
     #undef PUT
 
-    // GL 4.6 compatibility 8.4.4.4: a luminance group becomes R, G and B,
-    // each the luminance. A destination with only red (LUMINANCE8 is kept as
-    // R8 and swizzled) stores the same red as before.
+    // GL 4.6 compatibility 8.4.4.4: luminance becomes R, G and B. LUMINANCE8 is
+    // stored as swizzled R8, so red is unchanged.
     if (format == GL_LUMINANCE || format == GL_LUMINANCE_ALPHA)
     {
         for (int c = 1; c < 3; c++)

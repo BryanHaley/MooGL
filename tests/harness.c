@@ -124,6 +124,13 @@ void mgl_harness_reset(void)
     mgl_drain_errors();
 }
 
+int mgl_stress_tests(void)
+{
+    const char *v = getenv("MGL_TEST_STRESS");
+
+    return v && *v && strcmp(v, "0") != 0;
+}
+
 GLenum mgl_drain_errors(void)
 {
     GLenum first = GL_NO_ERROR, e;
@@ -352,7 +359,6 @@ void mgl_leave_open(MGLOpenWork how)
     glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &old_vao);
 
-    // waits for the pass that loads it; a dispatch leaves it waiting
     glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -422,11 +428,6 @@ const char *mgl_open_work_check(MGLOpenWork how, const unsigned char *px, int w,
     return NULL;
 }
 
-// Draws a full-screen quad with prog into three columns of a 12x4 target:
-// glDrawArrays, glDrawElements and glMultiDrawElementsIndirect, one column
-// each. Every column must come out as want (RGBA8) and no GL error may be
-// raised. Returns how many columns failed (3 when no target could be made);
-// why says which, and what each held.
 int mgl_draw_three_ways(GLuint prog, const unsigned char want[4], char *why, int why_size)
 {
     static const GLuint idx[6] = { 0, 1, 2, 3, 4, 5 };
@@ -507,11 +508,6 @@ int mgl_draw_three_ways(GLuint prog, const unsigned char want[4], char *why, int
     return failed;
 }
 
-// Commits n command buffers, each carrying one compute dispatch and no draw,
-// that the driver is told completed with the Metal error code
-// (MGL_TEST_FAIL_COMPLETIONS, MGL_TEST_FAIL_COMPLETION_CODE), and waits for
-// them. glFinish returns only once their completion handlers have run, so no
-// sleep is needed after it.
 int mgl_fail_command_buffers(int n, unsigned code)
 {
     static const char *cs =
@@ -539,6 +535,7 @@ int mgl_fail_command_buffers(int n, unsigned code)
         glDispatchCompute(1, 1, 1);
         glFlush();
     }
+    // returns only after the completion handlers have run
     glFinish();
     MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, 0);
     MGLset(NULL, MGL_TEST_FAIL_COMPLETION_CODE, 0);

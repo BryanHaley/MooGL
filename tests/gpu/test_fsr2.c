@@ -388,16 +388,8 @@ GPU_TEST(fsr2, generates_a_reactive_mask)
     sceneFree(&s);
 }
 
-// The dispatch encodes on MGL's command buffer with encoders of its own, so
-// every GL texture it uses is resolved before the first of them opens: a
-// reactive mask just written, with a composition mask folded into it, after
-// a dispatch, a draw, a masked clear or a fence left open and a whole clear
-// left waiting on a framebuffer.
-// A guard, not a regression test for 46b3fd6: it passes with that change
-// reverted, also under Metal validation and Guard Malloc. The second resolve
-// it removed could only do work if the mask changed between the two
-// resolves, and no GL call runs between them, so no GL program can make it
-// fail.
+// Masks just written, after open work and a waiting clear, must be resolved
+// before the dispatch's own encoders open.
 GPU_TEST(fsr2, a_dispatch_with_masks_just_written_after_open_work)
 {
     int how = mgl_open_work_child("fsr2.a_dispatch_with_masks_just_written_after_open_work");

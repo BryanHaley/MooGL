@@ -58,19 +58,17 @@ void programUniformWrite(GLMContext ctx, Program *pptr, GLint location, const vo
 
 #define MGL_MAX_LINE_WIDTH 16.0f
 
-static void addShader(GLMContext ctx, GLuint prog, GLenum type, const char *src, GLuint *made)
+static void addShader(GLMContext ctx, GLuint prog, GLenum type, const char *src)
 {
-    *made = mglCreateShader(ctx, type);
-    mglShaderSource(ctx, *made, 1, &src, NULL);
-    mglCompileShader(ctx, *made);
-    mglAttachShader(ctx, prog, *made);
+    GLuint made = mglCreateShader(ctx, type);
+
+    mglShaderSource(ctx, made, 1, &src, NULL);
+    mglAttachShader(ctx, prog, made);
 }
 
-// A twin is MGL's own: once linked it leaves the share group's tables, so no
-// application call finds it and the name it borrowed for the link is free
-// again. The same for the shaders MGL compiled for it, which stay attached.
-// Also the program a pipeline draws with (pipeline_draw.c) and the copy a
-// program in use links on (program.c).
+// Takes MGL's own program (a twin, a pipeline's program, a relink copy) out of
+// the share group's tables once linked, freeing the name it borrowed; the
+// same for the shaders MGL compiled for it.
 void mglHideProgram(GLMContext ctx, Program *twin)
 {
     if (findProgram(ctx, twin->name) == twin)
@@ -89,12 +87,54 @@ void mglHideProgram(GLMContext ctx, Program *twin)
         }
 }
 
+void mglLinkHiddenLocked(GLMContext ctx, Program *twin)
+{
+    MGLShareGroup *g = ctx->state.share;
+    Program *in_hand = ctx->twin_in_hand;
+
+    // the program's name stays reserved and finds it in this context only;
+    // the shaders are reached through it
+    removeHashElement(&SHARED(program_table), twin->name);
+    ctx->twin_in_hand = twin;
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+        for (int k = -1; k < MGL_STAGE_EXTRA_UNITS; k++)
+        {
+            Shader *sh = k < 0 ? twin->shader_slots[s] : twin->also_attached[s][k];
+
+            if (sh && findShader(ctx, sh->name) == sh)
+            {
+                sh->delete_status = GL_TRUE;
+                mglRemoveShaderName(ctx, sh->name);
+            }
+        }
+
+    if (g)
+        pthread_mutex_unlock(&g->lock);
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+        for (int k = -1; k < MGL_STAGE_EXTRA_UNITS; k++)
+        {
+            Shader *sh = k < 0 ? twin->shader_slots[s] : twin->also_attached[s][k];
+
+            if (sh)
+                mglCompileShaderObject(ctx, sh);
+        }
+
+    mglLinkOwnProgram(ctx, twin->name);
+
+    if (g)
+        pthread_mutex_lock(&g->lock);
+
+    releaseHashName(&SHARED(program_table), twin->name);
+    ctx->twin_in_hand = in_hand;
+}
+
 static Program *makeTwin(GLMContext ctx, Program *p, char *gs);
 
-// The program again with the geometry stage gs, which the twin takes; NULL
-// when it will not link. Shared with cull_distance.c. The share group's lock
-// is held from the twin's first name to its last, so no other context sees
-// the names it borrows on the way.
+// NULL when it won't link. Shared with cull_distance.c. The share group's lock
+// is held while the twin takes and gives back names, so no other context
+// sees them, and let go while it compiles and links.
 Program *mglMakeGeometryTwin(GLMContext ctx, Program *p, char *gs)
 {
     MGLShareGroup *g = ctx->state.share;
@@ -114,7 +154,7 @@ Program *mglMakeGeometryTwin(GLMContext ctx, Program *p, char *gs)
 
 static Program *makeTwin(GLMContext ctx, Program *p, char *gs)
 {
-    GLuint name, shaders[2][1 + MGL_STAGE_EXTRA_UNITS] = { { 0 } };
+    GLuint name;
     Program *twin;
 
     name = mglCreateProgram(ctx);
@@ -129,8 +169,8 @@ static Program *makeTwin(GLMContext ctx, Program *p, char *gs)
     // its inputs and outputs share names, so only the link's rewrite can take it
     twin->wide_line_gs = gs;
 
-    // what each stage was linked from, every shader of it, compiled into
-    // shaders of the twin's own: the application's may have changed or gone
+    // each stage's source compiled into the twin's own shaders: the application's
+    // may have changed or gone
     static const int stages[2] = { _VERTEX_SHADER, _FRAGMENT_SHADER };
 
     for (int i = 0; i < 2; i++)
@@ -151,7 +191,7 @@ static Program *makeTwin(GLMContext ctx, Program *p, char *gs)
             // the layer and viewport a vertex stage picks reach the geometry stage
             char *routed = s == _VERTEX_SHADER ? mglTwinVertexSource(src) : NULL;
 
-            addShader(ctx, name, type, routed ? routed : src, &shaders[i][k]);
+            addShader(ctx, name, type, routed ? routed : src);
             free(routed);
         }
     }
@@ -178,19 +218,11 @@ static Program *makeTwin(GLMContext ctx, Program *p, char *gs)
             mglBindFragDataLocationIndexed(ctx, name, (GLuint)loc, (GLuint)mglFragDataIndexOf(p, n), n);
     }
 
-    // what it records, should feedback be on
     if (p->linked_xfb_count > 0)
         mglTransformFeedbackVaryings(ctx, name, p->linked_xfb_count,
                                      (const GLchar *const *)p->linked_xfb_varyings, p->linked_xfb_mode);
 
-    mglLinkOwnProgram(ctx, name);
-
-    for (int i = 0; i < 2; i++)
-        for (int k = 0; k < 1 + MGL_STAGE_EXTRA_UNITS; k++)
-            if (shaders[i][k])
-                mglDeleteShader(ctx, shaders[i][k]);
-
-    mglHideProgram(ctx, twin);
+    mglLinkHiddenLocked(ctx, twin);
 
     if (twin->link_status != GL_TRUE)
     {
@@ -213,11 +245,9 @@ void mglDropGeometryTwin(GLMContext ctx, Program **twin, GLuint *serial)
     *serial = 0;
 }
 
-// Where ctx keeps its twin of p of this kind, and the serial of the link it
-// was made from; NULL when out of memory. The set is ctx's alone, so only
-// adding one to the program's list takes the share group's lock, and a set
-// is never taken off the list while the program lives: a context that goes
-// leaves its set empty, for the next context to take.
+// NULL when out of memory. The set is ctx's alone, so only adding it to the
+// program's list takes the share group lock. A set stays on the list while
+// the program lives; a context that goes leaves its set empty for the next.
 Program **mglTwinSlot(GLMContext ctx, Program *p, int kind, GLuint **serial)
 {
     MglTwinSet *set;
@@ -264,7 +294,7 @@ static void emptyTwinSet(GLMContext ctx, MglTwinSet *set)
         mglDropGeometryTwin(ctx, &set->twin[k], &set->serial[k]);
 }
 
-// The program is being freed, so no context is drawing with it
+// no context is drawing with the program being freed
 void mglDropTwins(GLMContext ctx, Program *p)
 {
     MglTwinSet *set = p->twins;

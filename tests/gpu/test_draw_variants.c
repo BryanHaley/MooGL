@@ -719,8 +719,7 @@ static void busyPixel(const MGLTestTarget *t, int x, int y, unsigned char out[4]
     free(px);
 }
 
-// The first write after a draw starts the buffer's busy ranges with the
-// whole buffer busy until that draw is done; after glFinish they are exact.
+// The first write after a draw marks the whole buffer busy; glFinish clears it.
 static void primeTracking(GLenum target)
 {
     static const unsigned char junk[16] = { 0 };
@@ -750,8 +749,7 @@ static const char *BUSY_VS =
                   busyStat(MGL_STAT_DIRECT_BUFFER_WRITES) - d0, (want_staged), (want_direct)); \
     } while (0)
 
-// The indices a pending draw reads are written after it; the bytes after
-// them go straight into memory.
+// Bytes past the indices a pending draw reads go straight into memory.
 GPU_TEST(draw_variants, indices_a_draw_still_reads_are_written_after_it)
 {
     static const float v[16] = {
@@ -816,8 +814,7 @@ GPU_TEST(draw_variants, indices_a_draw_still_reads_are_written_after_it)
     mgl_target_destroy(&t);
 }
 
-// A draw the busy ranges cannot follow element by element (here, one with a
-// geometry stage) keeps its whole element buffer busy until it has run.
+// A geometry-stage draw keeps its whole element buffer busy until it has run.
 GPU_TEST(draw_variants, indices_a_geometry_draw_reads_are_written_after_it)
 {
     static const float v[16] = {
@@ -896,9 +893,7 @@ GPU_TEST(draw_variants, indices_a_geometry_draw_reads_are_written_after_it)
     mgl_target_destroy(&t);
 }
 
-// A fan is cut into triangles on the CPU from its indices. A glBufferSubData
-// into indices a pending draw reads is a GPU copy, so the expansion must
-// wait for it or it reads the old indices.
+// Fans are cut into triangles on the CPU, so they must wait for a staged index write.
 GPU_TEST(draw_variants, staged_index_write_reaches_an_expanded_fan)
 {
     static const float v[16] = {
@@ -948,8 +943,7 @@ GPU_TEST(draw_variants, staged_index_write_reaches_an_expanded_fan)
 
     glDrawElements(GL_TRIANGLE_FAN, 4, GL_UNSIGNED_SHORT, NULL);
     CHECK_EQ_UINT(busyStat(MGL_STAT_CPU_EXPANSIONS) - e0, 1);
-    // a bound: the wait counts only if the GPU is still running the copy when
-    // the expansion looks; the right half below is what shows that it waited
+    // at most 1: the wait counts only if the GPU was still busy
     CHECK_MSG(busyStat(MGL_STAT_GPU_WAITS) - w0 <= 1, "the expansion waited %u times, want at most 1",
               busyStat(MGL_STAT_GPU_WAITS) - w0);
 

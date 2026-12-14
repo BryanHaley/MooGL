@@ -437,9 +437,8 @@ static GLuint statsStat(GLenum which)
     return v;
 }
 
-// A restart index splits the count, and the indices are read on the CPU to
-// find them. A glBufferSubData into indices a pending draw reads is a GPU
-// copy, so the count must wait for it or it reads the old indices.
+// Restarts are counted from the indices on the CPU, so the count must wait
+// for a staged index write.
 GPU_TEST(pipeline_statistics, staged_restart_index_counts_in_vertices_submitted)
 {
     static const GLushort run[6] = { 0, 1, 2, 3, 4, 5 }, cut = 0xFFFF;
@@ -467,8 +466,7 @@ GPU_TEST(pipeline_statistics, staged_restart_index_counts_in_vertices_submitted)
     glGenQueries(1, &q);
     glBeginQuery(GL_VERTICES_SUBMITTED, q);
     glDrawElements(GL_TRIANGLE_STRIP, 6, GL_UNSIGNED_SHORT, NULL);
-    // a bound: the wait counts only if the buffer it commits is still running
-    // when checked; the count of 5 below shows it read the new index
+    // at most 1: the wait counts only if the GPU was still busy
     CHECK_MSG(statsStat(MGL_STAT_GPU_WAITS) - w0 <= 1, "the counted draw waited %u times, want at most 1",
               statsStat(MGL_STAT_GPU_WAITS) - w0);
     glEndQuery(GL_VERTICES_SUBMITTED);

@@ -11,24 +11,12 @@
  * Per timed frame:
  *   cpu_ms        wall time from the frame's first GL call until glFlush returns
  *   thread_cpu_ms the same span in CLOCK_THREAD_CPUTIME_ID (work, not waiting)
- *   instr_k       thousands of instructions this thread retired in that span
- *                 (cycles_k: its cycles), from thread_selfcounts. Exact from
- *                 run to run, and blind to clock speed and timing noise, but
- *                 only for the first scenario a process runs: later ones
- *                 inherit state (cache and table fill) that moves the count by
- *                 tens of instructions per draw, so they leave it out.
- *                 --isolate runs every scenario in a process of its own.
- *   frame_ms      wall time from the first GL call until a glFinish after the
- *                 flush returns, so GPU-side cost shows up
- *   gpu_ms        GPU time of the frame: the change of MGL_STAT_GPU_UNION_NS
- *                 from the glFinish before the frame to the one after it, the
- *                 time the GPU spent on the command buffers the frame
- *                 committed, overlaps counted once
- *   stat_*        delta of every MGL_STAT_* counter over the cpu_ms span (the
- *                 glFinish that ends frame_ms is not counted, so gpu_waits is
- *                 only the waits the frame's own calls caused); the GPU
- *                 time counter (stat_gpu_union_ns) is taken over the gpu_ms
- *                 span instead
+ *   instr_k       thousands of instructions retired in that span (cycles_k:
+ *                 cycles); only for a process's first scenario, see --isolate
+ *   frame_ms      wall time until a glFinish after the flush returns
+ *   gpu_ms        GPU time of the frame's command buffers, overlaps counted once
+ *   stat_*        delta of every MGL_STAT_* counter over the cpu_ms span
+ *                 (stat_gpu_union_ns over the gpu_ms span)
  *
  * Usage: mgl_bench [--list] [--filter a,b] [--isolate] [--frames N] [--warmup N]
  *                  [--seconds S] [--save FILE] [--compare FILE]
@@ -44,6 +32,7 @@
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <mach-o/dyld.h>
@@ -98,7 +87,6 @@ extern const BenchScenario bench_pass_switch;
 extern const BenchScenario bench_pass_restart_flush;
 extern const BenchScenario bench_client_arrays_alpha_test;
 extern const BenchScenario bench_client_arrays_range_elements;
-extern const BenchScenario bench_client_arrays_alpha_toggle;
 extern const BenchScenario bench_multi_draw_indirect;
 extern const BenchScenario bench_multi_draw_indirect_rewrite;
 extern const BenchScenario bench_stream_buffer_64;
@@ -138,9 +126,6 @@ extern const BenchScenario bench_gbuffer_commits_6;
 extern const BenchScenario bench_gbuffer_reentry_warm;
 extern const BenchScenario bench_gbuffer_reentry_once_warm;
 extern const BenchScenario bench_gbuffer_reentry_hoisted_warm;
-extern const BenchScenario bench_fill_overdraw_2560;
-extern const BenchScenario bench_fill_overdraw_2560_front_to_back;
-extern const BenchScenario bench_alu_heavy_2560;
 extern const BenchScenario bench_present_vsync;
 extern const BenchScenario bench_upscale_fill_s100;
 extern const BenchScenario bench_upscale_fill_s075;
@@ -198,7 +183,6 @@ static const BenchScenario *const kScenarios[] = {
     &bench_pass_restart_flush,
     &bench_client_arrays_alpha_test,
     &bench_client_arrays_range_elements,
-    &bench_client_arrays_alpha_toggle,
     &bench_multi_draw_indirect,
     &bench_multi_draw_indirect_rewrite,
     &bench_stream_buffer_64,
@@ -243,9 +227,6 @@ static const BenchScenario *const kScenarios[] = {
     &bench_gbuffer_reentry_warm,
     &bench_gbuffer_reentry_once_warm,
     &bench_gbuffer_reentry_hoisted_warm,
-    &bench_fill_overdraw_2560,
-    &bench_fill_overdraw_2560_front_to_back,
-    &bench_alu_heavy_2560,
     &bench_present_vsync,
     &bench_upscale_fill_s100,
     &bench_upscale_fill_s075,
@@ -296,15 +277,11 @@ static const struct { GLenum id; const char *name; } kStats[] = {
     { MGL_STAT_FN_VARIANT_COMPILES, "fn_variant_compiles" },
     { MGL_STAT_FN_VARIANTS_LIVE, "fn_variants_live" },
     { MGL_STAT_IMAGE_BUFFER_STAND_INS, "image_buffer_stand_ins" },
-    { MGL_STAT_COVERAGE_SWAPS, "coverage_swaps" },
     { MGL_STAT_GPU_UNION_NS, "gpu_union_ns" },
 };
 
-// The last kStats entry is GPU time. Reading it waits for the GPU to
-// finish the work committed so far, so read_stats leaves it alone and
-// read_gpu reads it, only once a glFinish has drained the queue.
-// The count comes from the table, so a counter added to it is always reported
-// (a separate constant once fell four short, and clang dropped the rest).
+// The last kStats entry is GPU time; reading it waits for the GPU, so only
+// read_gpu reads it.
 #define NSTATS ((int) (sizeof kStats / sizeof kStats[0]))
 #define GPU_STAT0 (NSTATS - 1)
 #define GPU_UNION_STAT (NSTATS - 1)
@@ -320,9 +297,7 @@ static void read_stats(GLuint out[NSTATS])
 
 static int g_gpu_time = 1;
 // whether the library has MGL_STAT_GPU_UNION_NS: -1 not asked yet. MGLget
-// leaves the value alone for a stat it does not know, so the first read is
-// preset to a value no early read can have. Without it gpu_ms is left out of
-// the output, not written as 0, so --compare and ab.py show no fake change.
+// leaves the value alone for a stat it does not know.
 static int g_gpu_known = -1;
 #define GPU_UNASKED 0xFFFFFFFFu
 
@@ -354,8 +329,7 @@ static int gpu_reported(void)
 static inline uint64_t wall_ns(void)   { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static inline uint64_t thread_ns(void) { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }
 
-// This thread's retired instructions and cycles so far (libsystem_kernel,
-// readable without privileges); zero where the kernel does not count them
+// libsystem_kernel; no privileges needed
 extern int thread_selfcounts(int type, void *buf, size_t nbytes);
 
 static inline void icount(uint64_t c[2])
@@ -364,8 +338,7 @@ static inline void icount(uint64_t c[2])
         c[0] = c[1] = 0;
 }
 
-// scenarios this process has started: only the first one's instruction
-// count is exact (see instr_k above)
+// only the first scenario's instruction count is exact
 static int g_started;
 
 /* ---------- results ---------- */
@@ -446,10 +419,8 @@ static void loud(const char *scenario, const char *what)
 
 /* ---------- clock keeper ---------- */
 
-// Short frames finish inside the glFinish wait of the frame before, so the
-// core idles every frame and the clock it runs the next one at drifts from run
-// to run. A thread spinning on another core of the same cluster holds the
-// cluster's clock up while a scenario runs. On by default; --no-spin turns it off.
+// Spins on another core to hold the cluster's clock up between short frames.
+// --no-spin turns it off.
 static volatile int g_spin_run = 0;
 static pthread_t g_spin_thread;
 
@@ -489,8 +460,7 @@ static double g_seconds = 0.0;
 //   cpu_ms    the frame's GL calls, up to the swap
 //   swap_ms   time spent in the swap call
 //   frame_ms  swap return to swap return
-// fps is frames over the timed seconds (--seconds, default 3) plus the glFinish
-// after the last swap, and drain_ms that glFinish: work queued ahead of the GPU.
+// fps counts the glFinish after the last swap; drain_ms is that glFinish.
 static void run_windowed(const BenchScenario *sc, Result *r)
 {
     GLMContext was = MGLgetCurrentContext();
@@ -534,9 +504,7 @@ static void run_windowed(const BenchScenario *sc, Result *r)
     for (int s = 0; s < NSTATS; s++)
         stv[s] = malloc((size_t)cap * sizeof *stv[s]);
 
-    // Frames here end in a swap, not a glFinish, so GPU time is not split
-    // into frames: the GPU time of the whole loop over the frames drawn. The
-    // read waits for the warm-up frames' work, before the clock starts.
+    // GPU time is for the whole loop, not per frame.
     read_gpu(g0);
     gpu_last = g0[GPU_UNION_STAT];
     loop_start = prev = gpu_read = wall_ns();
@@ -570,10 +538,7 @@ static void run_windowed(const BenchScenario *sc, Result *r)
         for (int s = 0; s < NSTATS; s++)
             stv[s][n] = (double)(s1[s] - s0[s]);
 
-        // the GPU stat is 32 bits of ns and wraps after 4.29 s; a renderer's
-        // union cannot grow faster than the wall clock, so a read every 2 s,
-        // added up in 64 bits, never misses a wrap. The read waits for the
-        // GPU; the next frame's interval starts after it.
+        // the GPU stat is 32-bit ns and wraps after 4.29 s
         if (gpu_reported() && w2 - gpu_read > 2000000000ull)
         {
             GLuint gx[NSTATS];
@@ -587,8 +552,6 @@ static void run_windowed(const BenchScenario *sc, Result *r)
         n++;
         frame++;
     }
-    // a GPU-bound window queues frames ahead of the screen; they count only
-    // once the GPU has drawn them
     glFinish();
     r->drain = (double)(wall_ns() - prev) * 1e-6;
     r->fps = n / ((double)(wall_ns() - loop_start) * 1e-9);
@@ -773,8 +736,7 @@ static void run_one(const BenchScenario *sc, Result *r)
 
         glFinish();
         w2 = wall_ns();
-        // after the clock: waits for the completed handlers of the frame's
-        // last buffers, which can run just after glFinish returns
+        // waits for completion handlers that can run just after glFinish
         read_gpu(s1);
 
         cpu[n] = (double)(w1 - w0) * 1e-6;
@@ -1030,7 +992,6 @@ static void print_compare(const MetricList *now, const MetricList *old, const ch
         if (strncmp(o->metric, "stat_", 5) || metric_find(now, o->scenario, o->metric))
             continue;
         // the GPU stats are missing, not zero, in a run without GPU time
-        // (--no-gpu-time, or a library without the stat); gpu_ms says so
         {
             int gpu = 0;
 
@@ -1061,9 +1022,8 @@ static int matches(const char *name, const char *filter)
     return 0;
 }
 
-// --isolate: run sc in a child process of this binary (--only), with the
-// options that shape a run passed on, and add its BENCH lines to l. Returns
-// 0 when it ran and passed, 1 when it failed or did not finish.
+// --isolate: run sc in a child process and add its BENCH lines to l.
+// Returns 0 when it ran and passed.
 static int run_isolated(const BenchScenario *sc, char **pass, int npass, MetricList *l)
 {
     char self[4096], tmp[1024];
@@ -1102,8 +1062,24 @@ static int run_isolated(const BenchScenario *sc, char **pass, int npass, MetricL
     posix_spawn_file_actions_adddup2(&fa, 2, 1);
     fflush(stdout);
     fflush(stderr);
-    if (posix_spawn(&pid, self, &fa, NULL, args, environ) != 0 || waitpid(pid, &status, 0) != pid)
+    if (posix_spawn(&pid, self, &fa, NULL, args, environ) != 0)
         status = -1;
+    else
+    {
+        // a scenario that hangs is killed after 10 minutes
+        time_t deadline = time(NULL) + 600;
+        pid_t r;
+
+        while ((r = waitpid(pid, &status, WNOHANG)) == 0 && time(NULL) < deadline)
+            usleep(50000);
+        if (r == 0)
+        {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+        }
+        else if (r != pid)
+            status = -1;
+    }
     posix_spawn_file_actions_destroy(&fa);
 
     if (!load_metrics(tmp, &one) || !metric_find(&one, sc->name, "ok"))
@@ -1198,8 +1174,7 @@ int main(int argc, char **argv)
     if (!getenv("MGL_LOG_LEVEL"))
         setenv("MGL_LOG_LEVEL", "0", 1);
 
-    // the render thread of a game is interactive work; keep the scheduler from
-    // putting this one on efficiency cores or letting it drift between them
+    // keep this thread off the efficiency cores, like a game's render thread
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 
     {

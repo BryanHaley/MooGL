@@ -34,7 +34,6 @@
 
 GLuint mglCreateProgram(GLMContext ctx);
 void mglDeleteProgram(GLMContext ctx, GLuint program);
-void mglLinkOwnProgram(GLMContext ctx, GLuint program);
 void mglAttachShader(GLMContext ctx, GLuint program, GLuint shader);
 GLuint mglCreateShader(GLMContext ctx, GLenum type);
 void mglDeleteShader(GLMContext ctx, GLuint shader);
@@ -312,10 +311,8 @@ static char *stageSource(ProgramPipeline *pp, int s)
 
 static Program *linkMergedLocked(GLMContext ctx, ProgramPipeline *pp);
 
-// The stages linked as one program, which is MGL's own: once linked it leaves
-// the share group's tables (mglHideProgram), so no application call finds it
-// by the name it borrowed. The share group's lock is held from that name's
-// first use to its last, so no other context sees it either.
+// Hidden from the share group's tables. The share group's lock is let go while
+// it compiles and links (mglLinkHiddenLocked).
 static Program *linkMerged(GLMContext ctx, ProgramPipeline *pp)
 {
     MGLShareGroup *g = ctx->state.share;
@@ -334,7 +331,6 @@ static Program *linkMergedLocked(GLMContext ctx, ProgramPipeline *pp)
 {
     GLuint name = mglCreateProgram(ctx);
     Program *merged = findProgram(ctx, name);
-    GLuint shaders[_MAX_SHADER_TYPES] = { 0 };
 
     if (merged == NULL)
         return NULL;
@@ -350,11 +346,11 @@ static Program *linkMergedLocked(GLMContext ctx, ProgramPipeline *pp)
         char *text = stageSource(pp, s);
         const GLchar *src = text;
 
-        shaders[s] = mglCreateShader(ctx, glStage(s));
-        mglShaderSource(ctx, shaders[s], 1, &src, NULL);
+        GLuint sh = mglCreateShader(ctx, glStage(s));
+
+        mglShaderSource(ctx, sh, 1, &src, NULL);
         free(text);
-        mglCompileShader(ctx, shaders[s]);
-        mglAttachShader(ctx, name, shaders[s]);
+        mglAttachShader(ctx, name, sh);
     }
 
     Program *last = lastVertexStage(pp);
@@ -374,13 +370,7 @@ static Program *linkMergedLocked(GLMContext ctx, ProgramPipeline *pp)
         mglBindFragDataLocationIndexed(ctx, name, fs->frag_binds[i].location, fs->frag_binds[i].index,
                                        fs->frag_binds[i].name);
 
-    mglLinkOwnProgram(ctx, name);
-
-    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
-        if (shaders[s])
-            mglDeleteShader(ctx, shaders[s]);
-
-    mglHideProgram(ctx, merged);
+    mglLinkHiddenLocked(ctx, merged);
 
     if (merged->link_status != GL_TRUE)
     {

@@ -618,9 +618,8 @@ GPU_TEST(frame, the_default_framebuffer_depth_tests)
 
 /* ---------- a commit between two draws that change nothing else ---------- */
 
-// glFlush and glFinish end the pass and its command buffer. The draw after
-// one changes only the viewport, and its texture, uniforms and vertex buffer
-// all reach the new encoder.
+// After a glFlush or glFinish, a draw that changes only the viewport still
+// sends its texture, uniforms and vertex buffer.
 GPU_TEST(frame, a_draw_after_a_flush_or_finish_sends_everything_again)
 {
     FrameRig r;
@@ -677,9 +676,7 @@ GPU_TEST(frame, a_draw_after_a_flush_or_finish_sends_everything_again)
 
 /* ---------- an upload after a whole clear that is still waiting ---------- */
 
-// A whole glClear waits for the next pass on its framebuffer. An upload into
-// the cleared texture comes after it, whether or not anything else is open,
-// and whichever command buffer the upload is made in.
+// An upload lands after a whole glClear still waiting for its pass.
 GPU_TEST(frame, an_upload_after_a_waiting_clear_is_kept)
 {
     MGLTestTarget t;

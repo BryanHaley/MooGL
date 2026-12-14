@@ -359,9 +359,8 @@ GPU_TEST(query_xfb, query_result_lands_in_the_bound_query_buffer)
 
 /* ---------- query results written into a buffer the GPU still uses ---------- */
 
-// A query result written into a buffer is a CPU write like glBufferSubData: a
-// draw recorded before it reads the old bytes, a staged write recorded before
-// it does not land on top of it, and the next draw sees it.
+// A query result written into a buffer acts like glBufferSubData: earlier
+// draws see the old bytes, the next draw the result.
 
 #define QB_W 32
 #define QB_H 32
@@ -513,8 +512,7 @@ GPU_TEST(query_xfb, a_query_result_in_a_small_uniform_buffer_reaches_the_next_dr
 
     if (!qbSceneMake(&s, 1, 16)) SKIP("no target");
 
-    // a read of the pixels here would end the render pass and forget what
-    // the encoder was sent, so the second draw is checked alone
+    // reading pixels here would end the pass, so the second draw is checked alone
     qbDraw(1);
 
     glBindBuffer(GL_QUERY_BUFFER, s.buf);

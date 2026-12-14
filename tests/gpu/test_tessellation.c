@@ -1317,10 +1317,7 @@ GPU_TEST(tessellation, component_inputs_share_one_attribute)
 
 /* ---------- a texture only the evaluation stage samples ---------- */
 
-// The evaluation stage is bound as the vertex function after the pass for
-// the draw is open. A texture only it samples is made real before then, or
-// an upload pending on it would end that pass under the draw. Two draws in
-// one pass, an upload between them: each sees the texels it was drawn with.
+// Two draws in one pass with an upload between them; each sees its own texels.
 GPU_TEST(tessellation, an_upload_to_a_texture_only_the_evaluation_stage_samples_reaches_the_next_draw)
 {
     static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
@@ -1380,8 +1377,7 @@ GPU_TEST(tessellation, an_upload_to_a_texture_only_the_evaluation_stage_samples_
     glClearColor(0, 0, 1, 1);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    // an update in place, then new storage that is only made real when the
-    // next draw binds it
+    // an update in place, then new storage
     glViewport(0, 0, 21, 64);
     glDrawArrays(GL_PATCHES, 0, 6);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, green);
@@ -1412,14 +1408,8 @@ GPU_TEST(tessellation, an_upload_to_a_texture_only_the_evaluation_stage_samples_
     mgl_target_destroy(&t);
 }
 
-// A tessellated draw sends the evaluation stage's buffers on the vertex
-// stage's slots (the evaluation stage's binding 1 lands where the vertex
-// stage's binding 0 does). A plain draw after it in the same pass sends its
-// own again, even though it sent the same ones before the tessellated draw.
-// Today a tessellation program also turns the buffer shadow off, which covers
-// this on its own; the test holds if that changes. So it is a guard, not a
-// regression test for dbb4930: it passes with that change reverted, and
-// failed without it only when tessellation programs were made shadowable.
+// A tessellated draw puts the evaluation stage's buffers on the vertex slots;
+// a plain draw after it in the same pass must send its own again.
 static int colourEverywhere(const MGLTestTarget *t, int r, int g, int b)
 {
     unsigned char *px = mgl_read_rgba8(t);
@@ -1448,8 +1438,7 @@ static void tessThenPlain(int blocks)
         "uniform vec4 c;\n"
         "out vec4 col;\n"
         "void main() { col = c; gl_Position = vec4(p, 0.0, 1.0); }\n";
-    // the tessellated program's own vertex stage sends binding 0 on the slot
-    // its evaluation stage then takes for binding 1
+    // evaluation binding 1 lands on the slot of vertex binding 0
     static const char *PASS_VS_BLOCK =
         "#version 420\n"
         "layout(location = 0) in vec2 p;\n"
@@ -1567,10 +1556,7 @@ GPU_TEST(tessellation, a_plain_draw_after_a_tessellated_one_sends_its_own_unifor
     tessThenPlain(0);
 }
 
-// An evaluation stage that reads gl_in and adds to a storage buffer with an
-// atomic. Atomics put the stage's device memory in coherent(device), which
-// the raw input buffer it reads gl_in from had to agree with, or Metal
-// refused the shader.
+// Atomics make device memory coherent(device); the gl_in buffer must match or Metal rejects the shader.
 GPU_TEST(tessellation, evaluation_stage_reads_gl_in_and_adds_to_a_buffer_atomically)
 {
     static const char *TCS1 =

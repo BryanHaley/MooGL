@@ -171,9 +171,7 @@ GPU_TEST(pixel_unpack_buffer, a_persistently_mapped_buffer_can_still_be_uploaded
 
 /* ---------- uploads from bytes the GPU has not written yet ---------- */
 
-// A glBufferSubData into a buffer that recorded GPU work still reads is done
-// as a GPU copy, so the CPU copy keeps the old bytes until that copy runs.
-// An upload from the buffer must wait for it.
+// An upload from an unpack buffer must wait for a staged write into it.
 
 static GLuint unpackStat(GLenum which)
 {
@@ -254,8 +252,7 @@ GPU_TEST(pixel_unpack_buffer, staged_write_reaches_a_texture_upload)
     CHECK_EQ_UINT(unpackStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0, 1);
 
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, (const void *)0);
-    // a bound: the wait counts only if the buffer it commits is still running
-    // when checked; texel 0 below shows the upload read the new bytes
+    // at most 1: the wait counts only if the GPU was still busy
     CHECK_MSG(unpackStat(MGL_STAT_GPU_WAITS) - w0 <= 1, "the upload waited %u times, want at most 1",
               unpackStat(MGL_STAT_GPU_WAITS) - w0);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
@@ -324,9 +321,7 @@ GPU_TEST(pixel_unpack_buffer, read_pixels_into_a_buffer_then_upload_from_it)
     mgl_target_destroy(&t);
 }
 
-/* Uploads into the image a dispatch, a draw, a clear or a fence was working
-   on, with its encoder still open: a 2x2 white square from a pixel unpack
-   buffer at 6,6 and one from memory at 6,0 land on top of that work. */
+/* A 2x2 white square from an unpack buffer at 6,6 and one from memory at 6,0. */
 GPU_TEST(pixel_unpack_buffer, uploads_after_work_left_open)
 {
     int how = mgl_open_work_child("pixel_unpack_buffer.uploads_after_work_left_open");

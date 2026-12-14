@@ -147,8 +147,7 @@ GPU_TEST(multisample, edge_resolves_to_partial_coverage)
     mgl_target_destroy(&resolved);
 }
 
-// Drawing into a 4x target, then a 1x one, then the 4x one again: each pass
-// gets the pipeline of its own sample count.
+// 4x, then 1x, then 4x again: each pass gets a pipeline of its sample count.
 GPU_TEST(multisample, alternating_a_4x_and_a_1x_target_keeps_each_right)
 {
     static const GLfloat tri[6] = { -1,-1, 1,-1, -1,1 };
@@ -243,8 +242,7 @@ GPU_TEST(multisample, alternating_a_4x_and_a_1x_target_keeps_each_right)
     mgl_target_destroy(&one);
 }
 
-// A 4x target: draw 1 over all of it, a glFlush, one change, draw 2 over the
-// right half; returns the resolved left and right pixels
+// 4x: draw 1 over all, glFlush, one change, draw 2 over the right half
 static int msPassPair(const char *fs, void (*change)(void), float r1, float g1, float b1, float a1,
                       float r2, float g2, float b2, float a2, unsigned char left[4], unsigned char right[4])
 {
@@ -311,8 +309,7 @@ static int msPassPair(const char *fs, void (*change)(void), float r1, float g1, 
 static const char *FS_UNIFORM_COLOUR =
     "#version 420\nuniform vec4 c;\nout vec4 o;\nvoid main(){ o = c; }\n";
 
-// red where the sample sits right of the pixel's centre: run once per pixel
-// at the centre that is never, run per sample half the samples are
+// red where the sample is right of the pixel centre: half the samples when run per sample
 static const char *FS_SAMPLE_SIDE =
     "#version 420\nuniform vec4 c;\nout vec4 o;\n"
     "void main(){ o = vec4(fract(gl_FragCoord.x) > 0.5 ? 1.0 : 0.0, c.g, 0.0, 1.0); }\n";
@@ -1081,8 +1078,6 @@ GPU_TEST(multisample, sample_shading_gives_each_sample_its_own_value)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 
-// The same through the paths that put a geometry stage in front of the
-// fragment one: a vertex stage writing cull distances, and a geometry shader.
 GPU_TEST(multisample, sample_shading_reaches_culling_and_geometry_programs)
 {
     static const char *what[3] = { "", "a culling program", "a geometry program" };

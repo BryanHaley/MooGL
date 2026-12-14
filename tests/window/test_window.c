@@ -28,6 +28,7 @@
 #include <objc/runtime.h>
 
 #include "MGLContext.h"
+#include "mgl_test_switches.h"
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -120,7 +121,7 @@ static int same(const unsigned char a[4], const unsigned char b[4])
     return 1;
 }
 
-// a pixel of the front buffer; the read buffer goes back to its initial GL_BACK
+// leaves the read buffer at GL_BACK
 static void frontPixel(int x, int y, unsigned char out[4])
 {
     glReadBuffer(GL_FRONT);
@@ -165,7 +166,6 @@ static GLuint presented(void)
     return n;
 }
 
-// Whether the layer MooGL shows a window's frames with is opaque
 static int layerOpaque(GLFWwindow *win)
 {
     id view = glfwGetCocoaView(win);
@@ -176,9 +176,7 @@ static int layerOpaque(GLFWwindow *win)
     return ((signed char (*)(id, SEL))objc_msgSend)(layer, sel_registerName("isOpaque")) ? 1 : 0;
 }
 
-// A GL window is opaque unless the application asked for a transparent
-// framebuffer: alpha in it does not let the desktop through, and in full
-// screen the layer can go to the display directly, not through the compositor
+// a window's layer is opaque unless it asked for a transparent framebuffer
 static void layerOpacity(void)
 {
     glfwDefaultWindowHints();
@@ -201,8 +199,6 @@ static void layerOpacity(void)
 }
 
 // MGL keeps the back buffer across a swap unless MGL_SWAP_UNDEFINED is set
-// (run with it in the environment, the checks that rely on what BACK held
-// before a swap check only what GL promises)
 static int backKept(void)
 {
     GLuint undefined = 0;
@@ -211,9 +207,7 @@ static int backKept(void)
     return !undefined;
 }
 
-// MGL_SWAP_WAIT_SHOWN, read when the context is made: each vsync frame's GPU
-// work waits for the last one to be on its way to the screen. The frames
-// still arrive whole and in order.
+// with MGL_SWAP_WAIT_SHOWN set, frames still arrive whole and in order
 static void swapWaitShownFrames(void)
 {
     static const unsigned char colours[][4] = {
@@ -263,11 +257,8 @@ static void swapWaitShownFrames(void)
     glfwDestroyWindow(win);
 }
 
-// Frames the way a double-buffered game draws them: no glDrawBuffer, so into
-// the back buffer, then a swap. GL_FRONT is the frame last shown at any time,
-// also while the next one is being drawn. GL leaves the back buffer undefined
-// after a swap; MGL keeps it, copying the frame shown back in only when a
-// frame does not start by clearing all of it.
+// Double-buffered frames: GL_FRONT is always the frame last shown, and BACK is
+// kept across a swap.
 static void backBufferFrames(void)
 {
     static const unsigned char colours[][4] = {
@@ -317,9 +308,7 @@ static void backBufferFrames(void)
         frontPixel(w / 4, h / 2, shownL);
         frontPixel(3 * w / 4, h / 2, shownR);
 
-        // each frame draws one half, the left or the right, without clearing:
-        // the other half is still the last frame's, GL_FRONT is the last frame
-        // until the swap and this one after it
+        // each frame draws one half without clearing; the other half is the last frame's
         ok = 1;
         before = presented();
         copies = restores();
@@ -386,7 +375,7 @@ static void backBufferFrames(void)
               interval ? "with vsync on, frames that clear first are shown with no copy into the back buffer"
                        : "with vsync off, frames that clear first are shown with no copy into the back buffer");
 
-        // a swap with no draws shows the same frame again, and GL_FRONT stays it
+        // a swap with no draws shows the same frame again
         {
             const unsigned char *c = colours[3];
 
@@ -443,9 +432,7 @@ static void backBufferFrames(void)
             h = nh;
         }
 
-        // a resize after a swap, then a draw into FRONT: it covers the new
-        // size, in a FRONT of that size (the one the swap showed may still be
-        // at the present queue, at the old size, and must not be written)
+        // a resize after a swap, then a draw into FRONT, covers the new size
         {
             const unsigned char *c = colours[3];
             int nw, nh, ow = w, oh = h;
@@ -475,9 +462,7 @@ static void backBufferFrames(void)
             glfwSwapBuffers(win);
         }
 
-        // drawing into the front buffer: it is there to read at once, the
-        // back buffer keeps its frame, and the swap shows BACK's frame, which
-        // becomes FRONT (17.4.1)
+        // drawing into FRONT: readable at once, and the swap still shows BACK (17.4.1)
         {
             const unsigned char *c = colours[1];
 
@@ -513,8 +498,7 @@ static void backBufferFrames(void)
                            : "with vsync off, a draw into GL_FRONT shows at once to reads, and the swap shows BACK");
         }
 
-        // drawing into both buffers, GL_FRONT_AND_BACK: each has the draw,
-        // blended against its own contents, and the swap shows it
+        // GL_FRONT_AND_BACK: each buffer blends the draw against its own contents
         {
             const unsigned char *c = colours[2];
             unsigned char fb[4], bb[4];
@@ -541,12 +525,7 @@ static void backBufferFrames(void)
                            : "with vsync off, a draw under GL_FRONT_AND_BACK blends into each buffer");
         }
 
-        // the window's one depth buffer is kept across the swap, whichever
-        // texture BACK draws into after it. A guard only: when each colour
-        // buffer had its own depth, BACK's was kept across a swap too. The
-        // check after it, and the GPU test
-        // framebuffer.the_window_has_one_depth_and_stencil_buffer_for_both_colour_buffers,
-        // fail without the one shared depth buffer.
+        // the window's depth buffer is kept across the swap
         {
             static const unsigned char black[4] = { 0, 0, 0 }, yellow[4] = { 255, 255, 0 };
             unsigned char after[4];
@@ -571,10 +550,8 @@ static void backBufferFrames(void)
                            : "with vsync off, the depth buffer is kept across a swap");
         }
 
-        // FRONT and BACK test against one depth buffer across a swap: depth
-        // cleared to 0 under FRONT, then to 1 under BACK, then a swap; a draw
-        // into FRONT at depth 0.5 passes LESS. With a depth buffer per colour
-        // buffer, FRONT's still held 0 and the draw failed.
+        // FRONT and BACK share one depth buffer: cleared to 0 under FRONT, then 1
+        // under BACK, so a draw into FRONT at 0.5 passes LESS
         {
             static const unsigned char yellow[4] = { 255, 255, 0 };
             unsigned char after[4];
@@ -601,11 +578,8 @@ static void backBufferFrames(void)
                            : "with vsync off, FRONT and BACK share one depth buffer across a swap");
         }
 
-        // a glFlush, glFinish or glClientWaitSync with GL_SYNC_FLUSH_COMMANDS_BIT
-        // right after the swap, as fence-paced games do (frames that only
-        // clear, and frames that also draw): with nothing to draw
-        // it opens no pass and BACK keeps its debt, which the next frame's
-        // clear drops -- each frame costs what one without it does
+        // a flush, finish or flushing client wait right after the swap adds no
+        // render pass to the frame
         {
             static const unsigned char white[4] = { 255, 255, 255 };
             GLuint passes[4], restored[4], sent[4];
@@ -662,15 +636,13 @@ static void backBufferFrames(void)
                          "(%u passes, %u commits, %u restores in 20 frames; %u passes, %u commits without it)",
                          interval ? "on" : "off", what[mode], passes[mode], sent[mode], restored[mode],
                          passes[0], sent[0]);
-                // the fence rides on a command buffer of its own: one commit a frame
+                // the fence gets its own command buffer: one commit a frame
                 check(passes[mode] == passes[0] && sent[mode] == sent[0] + (mode == 3 ? 20 : 0) &&
                       restored[mode] == 0 && glGetError() == GL_NO_ERROR, msg);
             }
         }
 
-        // frames that also write FRONT reuse the window's spare textures: once
-        // warm, a frame allocates only while the present queue still holds
-        // the spares, a handful at most -- not one a frame, as it leaked once
+        // frames that also write FRONT reuse the window's spare textures
         {
             static const unsigned char blue[4] = { 0, 0, 255 };
             GLuint made = 0;
@@ -705,7 +677,7 @@ static void backBufferFrames(void)
 
 /* ---------- MGL_RENDER_SCALE ---------- */
 
-// The factor the library applies for MGL_RENDER_SCALE, and its rounding
+// the factor the library applies for MGL_RENDER_SCALE
 static float scaleFrom(const char *v)
 {
     char *end = NULL;
@@ -721,7 +693,6 @@ static int scaledSide(int n, float f)
     return f >= 1.0f ? n : m < 1 ? 1 : m;
 }
 
-// the window's size in pixels: what its drawable is
 static void windowPixels(GLFWwindow *win, int *w, int *h)
 {
     int ww, wh;
@@ -733,15 +704,12 @@ static void windowPixels(GLFWwindow *win, int *w, int *h)
     *h = (int)(wh * ys + 0.5f);
 }
 
-// GLFW_SCALE_FRAMEBUFFER for the windows windowWithScale makes: on (Retina
-// resolution, GLFW's default) unless this is set
+// turns GLFW_SCALE_FRAMEBUFFER off for windowWithScale
 static int g_scaleHintOff;
-// GLFW_TRANSPARENT_FRAMEBUFFER for them, when set
 static int g_transparentHint;
 
-// A window made with MGL_RENDER_SCALE (and MGL_RENDER_SCALE_FILTER) set as
-// given while it is made, and the environment as it was afterwards: the
-// library reads them only as a context is made
+// the library reads these variables only as a context is made, so they are
+// set just for the window and then put back
 static GLFWwindow *windowWithScale(const char *scale, const char *filter, int w, int h)
 {
     const char *names[2] = { "MGL_RENDER_SCALE", "MGL_RENDER_SCALE_FILTER" }, *want[2] = { scale, filter };
@@ -780,9 +748,7 @@ static GLFWwindow *windowWithScale(const char *scale, const char *filter, int w,
     return win;
 }
 
-// What the window was shown, through MGL_TEST_SHOWN_TEXTURE: the drawable is
-// framebuffer-only and cannot be read, so the library draws each frame shown
-// into this texture too, the same way, at the window's size in pixels
+// the drawable can't be read, so MGL_TEST_SHOWN_TEXTURE gets a copy of each frame shown
 typedef struct { GLuint tex, fbo; int w, h; } Shown;
 
 static void shownMake(Shown *s, GLFWwindow *win)
@@ -805,7 +771,7 @@ static void shownFree(Shown *s)
     glDeleteTextures(1, &s->tex);
 }
 
-// a pixel of the window as shown, x from its left and y from its TOP
+// y counts from the top
 static void shownPixel(const Shown *s, int x, int y, unsigned char out[4])
 {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo);
@@ -840,8 +806,7 @@ static int shownQuarter(const Shown *s)
     return green(ll) && red(ul) && red(lr) && red(ur) && green(corner) && red(far);
 }
 
-// across the green-red edge of quarterFrame, the window shows colours between
-// the two: the edge was filtered as it was upscaled, not repeated pixels
+// the upscaled edge of quarterFrame is filtered, not repeated pixels
 static int shownEdgeFiltered(const Shown *s)
 {
     unsigned char p[4];
@@ -864,10 +829,7 @@ static void onFramebufferSize(GLFWwindow *win, int w, int h)
     g_fbh = h;
 }
 
-// Window textures and MetalFX scalers made over six frames of win, after
-// three to settle: a window that keeps its size makes none. A spare made at
-// the wrong size never matches, and then every swap made a new window-sized
-// texture.
+// window textures and MetalFX scalers made over six frames, after three to settle
 static void steadyFrames(GLFWwindow *win, GLuint *buffers, GLuint *scalers)
 {
     int w, h;
@@ -892,9 +854,6 @@ static void steadyFrames(GLFWwindow *win, GLuint *buffers, GLuint *scalers)
     *scalers = stat(MGL_STAT_UPSCALERS_MADE) - s0;
 }
 
-// Makes win's layer non-opaque, as it is for a window that asked for a
-// transparent framebuffer: alpha there shows what is behind the window.
-// Through the Objective-C runtime, which every Cocoa process has loaded.
 static int layerNotOpaque(GLFWwindow *win)
 {
     void *(*cocoaWindow)(GLFWwindow *) = (void *(*)(GLFWwindow *))dlsym(RTLD_DEFAULT, "glfwGetCocoaWindow");
@@ -916,8 +875,7 @@ static int layerNotOpaque(GLFWwindow *win)
 
 enum { RS_PASSES, RS_COMMITS, RS_SHOWN, RS_MADE, RS_WAITS, RS_UPSCALED, RS_STATES, RS_N };
 
-// Three frames of a clear and a draw at swap interval 1 in a new window, and
-// what they cost; the counters a frame moves, from the context's start
+// counters after three clear-and-draw frames at swap interval 1
 static void scaleFrames(GLFWwindow *win, GLuint stats[RS_N], int fb[2], GLint vp[4])
 {
     static const int which[RS_N] = { MGL_STAT_RENDER_PASSES, MGL_STAT_COMMITS, MGL_STAT_FRAMES_PRESENTED,
@@ -947,10 +905,8 @@ static void scaleFrames(GLFWwindow *win, GLuint stats[RS_N], int fb[2], GLint vp
     glDeleteProgram(prog);
 }
 
-// MGL_RENDER_SCALE=<f>: the window's default framebuffer is f times the
-// window's size in pixels; everything GL shows of it agrees with the size
-// GLFW reports; each frame is upscaled into the window at its full size.
-// Unset, and at 1, nothing changes.
+// MGL_RENDER_SCALE=<f>: the default framebuffer is f times the window's size,
+// and each frame is upscaled to fill the window
 static void renderScale(GLFWwindow *main_window)
 {
     int mw, mh, pw, ph;
@@ -1123,10 +1079,8 @@ static void renderScale(GLFWwindow *main_window)
         glfwDestroyWindow(win);
     }
 
-    // MetalFX's scaler cannot be made (MetalFX missing, or the scaler fails):
-    // the frames are upscaled bilinearly, and the scaler is tried once for a
-    // size, not again every frame, until the size changes. The switch acts
-    // when a scaler is next made, so the window takes a new size after it.
+    // when the MetalFX scaler can't be made, frames are upscaled bilinearly and
+    // the scaler is not retried until the size changes
     for (GLuint fails = 1; fails <= 2; fails++)
     {
         GLFWwindow *win = windowWithScale("0.5", NULL, 200, 150);
@@ -1184,8 +1138,7 @@ static void renderScale(GLFWwindow *main_window)
         glfwDestroyWindow(win);
     }
 
-    // a layer that is not opaque shows alpha, which MetalFX does not keep (it
-    // writes 1): such a window is upscaled bilinearly, alpha and all
+    // MetalFX writes alpha 1, so a non-opaque window is upscaled bilinearly
     {
         GLFWwindow *win;
         unsigned char p[4] = { 0 };
@@ -1224,9 +1177,7 @@ static void renderScale(GLFWwindow *main_window)
         }
     }
 
-    // GLFW_SCALE_FRAMEBUFFER off: the window is drawn at its size in points,
-    // and GLFW reports that size (scaled or not); it reported the Retina
-    // backing size, twice what the library draws, before
+    // GLFW_SCALE_FRAMEBUFFER off: the window is drawn at its size in points
     g_scaleHintOff = 1;
     for (int scaled = 0; scaled < 2; scaled++)
     {
@@ -1330,8 +1281,7 @@ int main(void)
     printf("  framebuffer %dx%d, %s\n", w, h, glGetString(GL_VERSION));
     check(!strncmp((const char *)glGetString(GL_VERSION), "4.6", 3), "and gets 4.6");
 
-    // the window's size in pixels, times MGL_RENDER_SCALE when the
-    // environment sets it, and so is the viewport it starts with
+    // the window's size in pixels, times MGL_RENDER_SCALE when set; the viewport too
     {
         float f = scaleFrom(getenv("MGL_RENDER_SCALE"));
         int pw, ph;
@@ -1424,8 +1374,7 @@ int main(void)
         check(after - before == 3, "with glDrawBuffer(GL_BACK) every swap shows the frame");
     }
 
-    // with vsync on, the frame's work goes to the GPU before the swap waits for
-    // a drawable: one command buffer for the frame, one for the present
+    // with vsync on: one command buffer for the frame, one for the present
     {
         GLuint before = 0, after = 0, shown0 = 0, shown1 = 0;
         unsigned char f[4], k[4];
@@ -1465,8 +1414,7 @@ int main(void)
               "a swap with no draws shows a frame and keeps the last one's pixels");
     }
 
-    // a blit into the window over part of it leaves the rest; over all of it,
-    // replaces everything -- and either survives the present
+    // a blit over part of the window leaves the rest; either survives the present
     {
         GLuint fbo, tex;
         unsigned char l[4], r[4];
@@ -1526,8 +1474,7 @@ int main(void)
     }
 
     // after a swap, with vsync on and off, every way of reading the default
-    // framebuffer still returns the frame drawn: the window's drawable is only
-    // ever drawn into, so none of these may read it
+    // framebuffer returns the frame drawn
     for (int interval = 1; interval >= 0; interval--)
     {
         GLuint fbo, tex;

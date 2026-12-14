@@ -522,13 +522,9 @@ static void issue(GLMContext ctx, GLenum mode, GLint first, GLsizei count, GLenu
     }
 }
 
-// Whether flat values need the vertices in another order (compatibility 13.6,
-// Table 13.2): Metal takes a primitive's first vertex, GL by default its last,
-// and under the first-vertex rule a fan's second (Metal's fans start at the
-// hub). The flat values are a program's flat inputs, or fixed function's
-// colours under GL_FLAT. Quads, quad strips and polygons are put in order where
-// they become triangles. Inline in every draw, as it was before drawsWhole
-// called it too.
+// Metal takes a primitive's first vertex as provoking; GL takes the last, or
+// under the first-vertex rule a fan's second (compatibility 13.6, table 13.2).
+// Quads and polygons are reordered when made into triangles.
 static inline __attribute__((always_inline)) bool wantsProvokingOrder(GLMContext ctx, GLenum mode)
 {
     Program *p = ctx->state.program;
@@ -1109,12 +1105,8 @@ static void cDrawElementsInstancedBaseVertexBaseInstance(GLMContext ctx, GLenum 
     mglCompatDrawFull(ctx, mode, 0, count, type, indices, instances, basevertex, baseinstance);
 }
 
-// Whether a multi-draw can go to the backend whole, decided once for the call:
-// nothing in it that mglCompatDrawFull and drawOnce rewrite per draw. They
-// raise the glBegin error, select or record, expand quads and polygons, stage
-// client arrays and client-memory indices, rotate indices for the last
-// provoking vertex, drop restarts from points, draw each face in its own
-// polygon mode, and leave out the edges whose flags are off.
+// Whether nothing in a multi-draw needs the per-draw rewrites of
+// mglCompatDrawFull and drawOnce, so it can go to the backend whole.
 static bool drawsWhole(GLMContext ctx, GLenum mode, GLenum type)
 {
     if (C->in_begin || C->render_mode != GL_RENDER || mglCompatRecording(ctx))

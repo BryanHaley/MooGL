@@ -2210,7 +2210,7 @@ KHR-GL46.direct_state_access.buffers_map_read_only	Pass
 KHR-GL46.direct_state_access.buffers_map_read_write	Pass
 KHR-GL46.direct_state_access.buffers_map_write_only	Pass
 KHR-GL46.direct_state_access.framebuffers_blit	Pass
-KHR-GL46.direct_state_access.framebuffers_check_status	CompatibilityWarning
+KHR-GL46.direct_state_access.framebuffers_check_status	Pass
 KHR-GL46.direct_state_access.framebuffers_check_status_errors	Pass
 KHR-GL46.direct_state_access.framebuffers_clear	Pass
 KHR-GL46.direct_state_access.framebuffers_clear_errors	Pass

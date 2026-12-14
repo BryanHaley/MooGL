@@ -212,12 +212,7 @@ GPU_TEST(plain_uniforms, an_explicit_location_at_the_top_leaves_room_below)
     glDeleteProgram(prog);
 }
 
-// Viewpoint's atmospheric_light pack's light program needs up to about 1,060
-// locations and failed to link at 1024, the GL 4.6 minimum, which was all
-// MooGL offered.
-// The locations here run to 3,001: two arrays of 1,000, one a stage so
-// neither stage holds more than its 1,024 components (GL 4.6 section 7.6),
-// and a uniform at location 3000, and every one reaches the draw.
+// two arrays of 1,000 locations, one per stage, and a uniform at location 3000
 GPU_TEST(plain_uniforms, a_program_using_more_than_1024_locations_links_and_draws)
 {
     static const char *vs =
@@ -310,10 +305,7 @@ GPU_TEST(plain_uniforms, a_vertex_shader_reads_twenty_uniforms)
     glDeleteProgram(prog);
 }
 
-// A uniform array of 4096 bytes lives in a Metal buffer, which a draw already
-// recorded reads when its command buffer runs. A glUniform between two draws
-// must not change what the first one sees. Two plain uniforms make no plain
-// table, so the array's buffer is bound to the draw as it is.
+// too few plain uniforms for a table, so the array's buffer goes to the draw as is
 GPU_TEST(plain_uniforms, a_large_uniform_array_written_between_draws_keeps_the_first_draw)
 {
     static const char *FS =

@@ -39,10 +39,8 @@ GPU_TEST(ctx, major_minor_version)
     CHECK_EQ_INT(minor, 6);
 }
 
-// GL 4.6 section 2.3.2: the reset strategy is queried with GetIntegerv
-// (table 23.74), and is core since 4.5; the query raised INVALID_ENUM. Without
-// robust contexts the answer is NO_RESET_NOTIFICATION, which goes with a reset
-// status that is always NO_ERROR and no robust-access bit in CONTEXT_FLAGS.
+// Without robust contexts: NO_RESET_NOTIFICATION, reset status NO_ERROR, and
+// no robust-access bit in CONTEXT_FLAGS.
 GPU_TEST(ctx, reset_notification_is_never_delivered_and_says_so)
 {
     GLint strategy = -1, flags = -1, n = 0;
@@ -61,8 +59,7 @@ GPU_TEST(ctx, reset_notification_is_never_delivered_and_says_so)
     glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
     CHECK_MSG((flags & GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT) == 0, "context flags %#x claim robust access", flags);
 
-    // KHR_robustness accepts CONTEXT_ROBUST_ACCESS (0x90F3) in GL as in ES;
-    // it raised INVALID_ENUM. It agrees with the CONTEXT_FLAGS bit.
+    // CONTEXT_ROBUST_ACCESS agrees with the CONTEXT_FLAGS bit
     {
         GLint robust = -1;
 

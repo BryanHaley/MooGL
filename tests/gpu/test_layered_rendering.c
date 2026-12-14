@@ -823,7 +823,6 @@ static const char *green_fs =
     "out vec4 o;\n"
     "void main() { o = vec4(0,1,0,1); }\n";
 
-// what: how the program draws, for the messages
 static void vertexPicksViewport(const char *what, const char *vs)
 {
     static const GLfloat tri[6] = { -1,-1, 3,-1, -1,3 };
@@ -882,9 +881,7 @@ static void vertexPicksViewport(const char *what, const char *vs)
     mgl_target_destroy(&t);
 }
 
-// A program whose vertex stage writes cull distances draws through a copy of
-// itself with a geometry stage added; the viewport the vertex stage picked
-// still holds there.
+// Cull distances add a geometry stage; the vertex stage's viewport must still hold.
 GPU_TEST(layered_rendering, a_vertex_shader_picks_the_viewport)
 {
     vertexPicksViewport("vertex and fragment",
@@ -1097,11 +1094,8 @@ GPU_TEST(layered_rendering, each_stage_picks_a_3d_texture_slice)
     CHECK_MSG(layerPipeline(1, 0, 1, 0, &hit), "one slice through tessellation: slice %d drawn", hit);
 }
 
-// A program that picks its viewport from the vertex shader, used right after
-// one that does not, in the same pass: its primitives reach viewport 1 (GL 4.6
-// 13.6.1), so viewport 1 has to be on the encoder for that draw. With the
-// scissor test on, scissor 1 has to be there too (14.9.2); a program pipeline
-// whose vertex stage picks the viewport is the same switch.
+// A program that picks viewport 1, right after one that does not in the same
+// pass, also as a pipeline and with the scissor test on.
 enum { VPI_PROGRAM, VPI_SCISSOR, VPI_PIPELINE };
 
 static void viewportIndexSwitch(int mode)
@@ -1215,10 +1209,7 @@ GPU_TEST(layered_rendering, switching_to_a_viewport_index_program_uses_the_viewp
 
 /* ---------- gl_Layer on a framebuffer that is not layered ---------- */
 
-// GL 4.6 9.8: a framebuffer is layered only if all its attachments are; on
-// one that is not, the layer a geometry shader writes is ignored and the
-// draw lands in the one image attached -- a 2D texture, a single layer of
-// an array, or the window
+// On a framebuffer that is not layered, gl_Layer is ignored (GL 4.6 9.8).
 static void layerReadInto(GLuint fb, GLuint tex, int layer, MGLTestTarget *t)
 {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);

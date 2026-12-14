@@ -69,9 +69,8 @@ void mglBeginTransformFeedback(GLMContext ctx, GLenum primitiveMode)
 
 	// GL 4.6 section 13.2.2: capture needs somewhere to go. With no program,
 	// no recorded varyings, or no buffer on a binding point it would use,
-	// there is nothing to begin. The program is held from here to End, so no
-	// context relinks it meanwhile (13.3.2); the share group's lock is held
-	// from looking it up to holding it (mglHoldFeedbackProgram).
+	// there is nothing to begin. The program is held until End so no context
+	// relinks it meanwhile (13.3.2).
 	pthread_mutex_t *held = mglFeedbackBeginLock(ctx);
 	{
 		TransformFeedback *xfb = STATE(transform_feedback);
@@ -91,7 +90,6 @@ void mglBeginTransformFeedback(GLMContext ctx, GLenum primitiveMode)
 				}
 		}
 
-		// what the program's executable records: its last link's varyings
 		GLsizei recorded = prog ? prog->linked_xfb_count : 0;
 		GLuint needed = 0;
 

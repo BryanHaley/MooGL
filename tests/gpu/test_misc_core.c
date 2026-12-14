@@ -1046,13 +1046,8 @@ GPU_TEST(misc_core, clip_depth_mode_zero_to_one_keeps_z)
     mgl_target_destroy(&t);
 }
 
-// The zero-to-one clip depth is a function variant compiled with a macro
-// defined, which SPIRV-Cross's depth fix-up is fenced under. An application
-// identifier reaches the MSL under its own name, so one spelled like that
-// macro (SPV_CLIP_ZERO_TO_ONE) became its value and the variant failed to
-// compile: the draw was left out. The macro is named gl_MGL...: an application
-// cannot declare such a name (GLSL 4.60 section 3.7). Each spelling is tried
-// as a uniform, a function and a local of the vertex stage.
+// An application name spelled like the clip-depth macro must not break the
+// variant. Each spelling is tried as a uniform, a function and a local.
 GPU_TEST(misc_core, application_names_do_not_collide_with_the_clip_depth_macro)
 {
     static const char *names[] = { "SPV_CLIP_ZERO_TO_ONE", "gl_MGLClipZeroToOne" };
@@ -1135,12 +1130,8 @@ static GLuint statValue(GLenum which)
     return v;
 }
 
-// The zero-to-one clip depth is a function variant (functionFor:macros:). A
-// variant whose compile fails is remembered: draws that need a new pipeline
-// for it are answered without compiling again (it was compiled again for
-// every pipeline built), and are left out rather than drawn with the plain
-// function, whose depth would be wrong (they drew). The failure is told once,
-// on stderr and as a debug message (it was told nowhere an application sees).
+// Draws that need a failed variant are left out, not drawn with the plain
+// function. The failure is reported once.
 static const char *FAILED_VARIANT_VS =
     "#version 450 core\n"
     "layout(location = 0) in vec2 pos;\n"
@@ -1167,8 +1158,7 @@ GPU_TEST(misc_core, a_clip_variant_that_failed_to_compile_is_not_compiled_again)
     char log[1024];
 
     if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 1)) { CHECK(0); return; }
-    // a source of its own: a program built from the same source shares the
-    // plain function, and with it the variants (and failures) already made
+    // own source: programs from the same source share variants and failures
     prog = mgl_build_program(FAILED_VARIANT_VS, CLIP_FS, log, sizeof log);
     CHECK_MSG(prog != 0, "clip program did not build: %s", log);
     if (!prog) { mgl_target_destroy(&t); return; }
@@ -1219,8 +1209,7 @@ GPU_TEST(misc_core, a_clip_variant_that_failed_to_compile_is_not_compiled_again)
     mgl_target_destroy(&t);
 }
 
-// One frame of the transient-failure test: n draws (at most four), each with
-// its own colour mask (a pipeline each), cleared to red first; the pixel after
+// n draws (at most four), each with its own colour mask, after a red clear
 static void drawMasks(int n, GLubyte px[4])
 {
     static const GLboolean masks[4][4] = {
@@ -1239,12 +1228,8 @@ static void drawMasks(int n, GLubyte px[4])
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-// A variant compile that fails without a compiler error (an internal error:
-// the compiler service gone, say) may succeed later, so it is not remembered
-// for good: it is tried again on later draws, MGL_FN_VARIANT_TRIES compiles in
-// all, then remembered. It was remembered at once, leaving the program's
-// zero-to-one draws out until relinked. Told once either way. Sources of
-// their own: variants are shared by programs built from the same source.
+// Retried up to MGL_FN_VARIANT_TRIES compiles in all, then remembered.
+// Own sources: programs from the same source share variants.
 GPU_TEST(misc_core, a_variant_that_failed_without_a_compiler_error_is_tried_again)
 {
     static const char *vs[2] = {
@@ -1685,12 +1670,8 @@ GPU_TEST(misc_core, pipeline_stages_keep_their_own_same_named_uniform)
     glDeleteProgram(fp);
 }
 
-// Separate programs in a pipeline draw as one program MGL links from their
-// stages. That program is MGL's own: it takes no program or shader name the
-// application can see, so deleting a name the application had and deleted
-// already, which the merged program would have been given, is an error and
-// frees nothing; and deleting every name the application can guess leaves the
-// pipeline drawing.
+// The program MGL links from a pipeline's separate stages takes no name the
+// application can see.
 GPU_TEST(misc_core, a_pipeline_draws_with_a_program_that_takes_no_name)
 {
     static const char *VS =
@@ -2393,10 +2374,8 @@ GPU_TEST(misc_core, variables_named_like_cpp_keywords)
     mgl_target_destroy(&t);
 }
 
-// The same for a macro GL state turns on outright (clip depth): after a draw
-// left out because the zero-to-one form failed, the next draw with nothing
-// changed between them, or only the viewport, ran with the minus-one-to-one
-// pipeline bound before. Every one is left out. Sources of their own.
+// After a draw left out for a failed zero-to-one variant, later draws with
+// nothing changed (or only the viewport) are left out too.
 GPU_TEST(misc_core, draws_after_one_left_out_for_a_failed_clip_depth_variant_are_left_out_too)
 {
     MGLTestTarget t;

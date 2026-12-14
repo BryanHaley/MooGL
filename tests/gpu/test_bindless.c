@@ -108,13 +108,9 @@ GPU_TEST(bindless, handles_follow_the_rules)
     glDeleteTextures(1, &tex);
 }
 
-// ARB_bindless_texture's errors for GetImageHandleARB: INVALID_VALUE for a
-// level whose image does not exist, or for one layer (layered FALSE) at or
-// past the layers of the image at that level, which for a target without
-// layers is one; INVALID_OPERATION for an incomplete texture, or for
-// layered TRUE on a target other than 3D, 1D array, 2D array, cube map and
-// cube map array. Each returns zero. They were all handles, which then
-// reached a level or layer clamped into range.
+// GetImageHandleARB errors: INVALID_VALUE for a missing level or layer,
+// INVALID_OPERATION for an incomplete texture or layered TRUE on a target
+// without layers. Each returns zero.
 GPU_TEST(bindless, image_handles_need_a_level_and_layer_that_exist_of_a_complete_texture)
 {
     static const struct { GLenum target; GLint level; GLboolean layered; GLint layer; GLenum error; const char *what; } c[] = {
@@ -415,9 +411,6 @@ GPU_TEST(bindless, image_loads_without_a_format)
     glDeleteTextures(1, &tex);
 }
 
-// ARB_bindless_texture: once a texture has a handle its state is immutable,
-// so glTexBuffer / glTexBufferRange on it is INVALID_OPERATION and the handle
-// keeps reading the buffer it was made with.
 GPU_TEST(bindless, a_buffer_texture_with_a_handle_cannot_change_its_buffer)
 {
     GLuint tex = 0, bufs[2] = { 0, 0 };
@@ -457,11 +450,8 @@ GPU_TEST(bindless, a_buffer_texture_with_a_handle_cannot_change_its_buffer)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 
-// A program whose fragment stage samples through a handle puts its ID table
-// in a fragment buffer slot; the next program's uniform block in that slot
-// has to be sent again, not taken as still there (§7.6, §5.3.3 rule 1). One
-// pass: B, A, B; the last B draw reads its own block. 16 bytes go inline,
-// 64 KB as a buffer.
+// The handle program's ID table shares a fragment buffer slot with the other
+// program's block. One pass draws B, A, B; 16 bytes go inline, 64 KB as a buffer.
 GPU_TEST(bindless, a_handle_program_between_two_block_draws_leaves_the_block_alone)
 {
     static const unsigned char blue[4] = { 0, 0, 255, 255 };
@@ -549,10 +539,8 @@ GPU_TEST(bindless, a_handle_program_between_two_block_draws_leaves_the_block_alo
     mgl_target_destroy(&t);
 }
 
-// A buffer texture read only through a resident handle has no binding a draw
-// records, so a glBufferSubData into the bytes a pending draw reads has to be
-// done as a GPU copy ordered after that draw, never in place: the draw sees
-// the old bytes and the next draw the new ones (§7.6, §5.3.3 rule 1).
+// A write into a buffer texture a pending draw reads only through a handle is
+// a GPU copy: that draw sees the old bytes and the next one the new.
 static GLuint bindlessStat(GLenum which)
 {
     GLuint v = 0;
@@ -605,8 +593,7 @@ GPU_TEST(bindless, a_write_into_a_buffer_a_pending_draw_reads_by_handle_is_stage
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    // the first write after a draw takes the whole buffer as busy; after the
-    // finish the busy ranges are exact
+    // the first write after a draw marks the whole buffer busy; glFinish clears it
     glViewport(0, 0, 8, 8);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glBufferSubData(GL_TEXTURE_BUFFER, (1 << 20) - 16, 16, junk);
@@ -643,11 +630,7 @@ GPU_TEST(bindless, a_write_into_a_buffer_a_pending_draw_reads_by_handle_is_stage
     mgl_target_destroy(&t);
 }
 
-// ARB_bindless_texture: once a texture or image handle names a texture, its
-// parameters and the size and format of its images are fixed. TexImage*,
-// CopyTexImage*, CompressedTexImage*, TexStorage*, TexBuffer* and
-// TexParameter* on it raise INVALID_OPERATION and change nothing, and so does
-// SamplerParameter* on a sampler a handle names. Texel data may still change.
+// Redefining calls and parameter changes are INVALID_OPERATION; texel data may still change.
 GPU_TEST(bindless, a_texture_or_sampler_with_a_handle_cannot_be_redefined)
 {
     static const unsigned char red[4] = { 255, 0, 0, 255 };
@@ -744,9 +727,8 @@ GPU_TEST(bindless, a_texture_or_sampler_with_a_handle_cannot_be_redefined)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 
-// A draw keeps the texture its handle named when it was issued. Deleting the
-// texture frees the handle's table slot and the next handle takes it; a draw
-// recorded before, not yet run, still samples the first texture.
+// A deleted texture's table slot goes to the next handle; a pending draw still
+// samples the first texture.
 GPU_TEST(bindless, a_reused_table_slot_leaves_an_earlier_draw_its_texture)
 {
     static const unsigned char red[4] = { 255, 0, 0, 255 }, green[4] = { 0, 255, 0, 255 };

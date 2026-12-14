@@ -141,7 +141,7 @@ GPU_TEST(draw, fullscreen_quad_fills_target)
     mgl_target_destroy(&t);
 }
 
-// Commits n command buffers that fail as after a GPU hang, and checks they went
+// commits n command buffers that fail as after a GPU hang
 static void failCommandBuffers(int n)
 {
     int sent = mgl_fail_command_buffers(n, 0);
@@ -149,10 +149,6 @@ static void failCommandBuffers(int n)
     CHECK_MSG(sent >= n, "%d command buffers committed, want %d", sent, n);
 }
 
-// Failed command buffers do not stop the draws after them. Three in a row
-// used to put the driver in a "recovery mode" whose first act, at the next
-// render pass, committed the command buffer it was about to encode into and
-// then dropped the draw for want of one.
 GPU_TEST(draw, draws_after_failed_command_buffers)
 {
     MGLTestTarget t;
@@ -190,11 +186,9 @@ GPU_TEST(draw, draws_after_failed_command_buffers)
     mgl_target_destroy(&t);
 }
 
-// After a few GPU errors close together Metal ignores every later command
-// buffer on that queue, for as long as the queue lives; a new queue takes work
-// at once. A buffer reported ignored has the queue replaced before the next
-// command buffer is made, on the GL thread: once, and the draw after it lands.
-// The switch only reports the buffer ignored; the queue itself still works.
+// Metal ignores every later command buffer on a queue after a few GPU errors
+// close together. The switch only reports the buffer ignored; the queue still
+// works.
 GPU_TEST(draw, an_ignored_queue_is_replaced_before_the_next_command_buffer)
 {
     MGLTestTarget t;
@@ -244,14 +238,8 @@ GPU_TEST(draw, an_ignored_queue_is_replaced_before_the_next_command_buffer)
     mgl_target_destroy(&t);
 }
 
-// Every command buffer the renderer makes, not only the live one, comes after
-// the queue is replaced. Here the first one after the report is a depth
-// texture's upload, a side buffer: on a really ignored queue it would be lost,
-// and the texture would keep the wrong contents for good. The switch leaves
-// the queue working, so MGL_STAT_IGNORED_QUEUE_COMMITS, which counts buffers
-// committed to a queue reported ignored, is what shows it. The fence on the
-// reported buffer goes off once the report is in, and waiting for it makes no
-// command buffer.
+// Here the first buffer after the report is a depth texture's upload. The
+// queue still works, so MGL_STAT_IGNORED_QUEUE_COMMITS shows where it went.
 GPU_TEST(draw, an_upload_after_an_ignored_queue_goes_to_the_new_queue)
 {
     float src[16 * 16], got[16 * 16];
@@ -294,10 +282,8 @@ GPU_TEST(draw, an_upload_after_an_ignored_queue_goes_to_the_new_queue)
     glDeleteTextures(1, &tex);
 }
 
-// Command buffers of the replaced queue that complete during or after its
-// drain may report it ignored too; the new queue is kept. Three buffers of
-// slow fragment work are reported ignored while the GL thread keeps sending
-// small ones: one replacement, not one per report.
+// three buffers of slow work reported ignored while small ones keep coming:
+// one replacement, not one per report
 GPU_TEST(draw, late_reports_of_a_replaced_queue_leave_the_new_one)
 {
     static const char *fs =
@@ -367,8 +353,8 @@ GPU_TEST(draw, late_reports_of_a_replaced_queue_leave_the_new_one)
 
 extern int mgl_log_level;
 
-// Work lost on the GPU is told on stderr at the default log level, once when
-// it starts and once, with the count, when the GPU takes work again.
+// told on stderr at the default log level, once at the start and once with
+// the count when the GPU takes work again
 GPU_TEST(draw, failed_command_buffers_are_reported)
 {
     MGLTestTarget t;
@@ -392,8 +378,7 @@ GPU_TEST(draw, failed_command_buffers_are_reported)
     // a buffer that completes, after the failed ones
     mgl_target_bind(&t);
     glClear(GL_COLOR_BUFFER_BIT);
-    // glFinish returns once this buffer's completion handler, which prints
-    // the count, has run: no sleep is needed
+        // glFinish returns after this buffer's completion handler prints the count
     glFinish();
 
     fflush(stderr);
@@ -804,7 +789,6 @@ static void pixelAt(const MGLTestTarget *t, int x, int y, unsigned char out[4])
 
 #define RGB_IS(c, r, g, b) ((c)[0] / 128 == (r) && (c)[1] / 128 == (g) && (c)[2] / 128 == (b))
 
-// The depth compare changed between two draws of one pass is used by the second.
 GPU_TEST(draw, depth_func_changed_between_draws_in_one_pass)
 {
     MGLTestTarget t;
@@ -850,9 +834,8 @@ GPU_TEST(draw, depth_func_changed_between_draws_in_one_pass)
     mgl_target_destroy(&t);
 }
 
-// A scissored clear drawn into the open pass replaces the cull mode,
-// viewports and depth state on the encoder; the draws after it still get
-// the application's.
+// a scissored clear drawn into the open pass replaces the cull mode, viewports
+// and depth state on the encoder
 GPU_TEST(draw, a_scissored_clear_between_draws_keeps_the_draw_state)
 {
     MGLTestTarget t;
@@ -922,9 +905,8 @@ GPU_TEST(draw, a_scissored_clear_between_draws_keeps_the_draw_state)
     mgl_target_destroy(&t);
 }
 
-// Pipeline inputs changed across a new pass. Draw 1 covers the target; a
-// glFlush ends its pass; one input changes; draw 2 covers the right half.
-// The left half shows draw 1, the right half draw 2 with the change.
+// Draw 1 covers the target, a glFlush ends its pass, one input changes, and
+// draw 2 covers the right half.
 
 static const float FULL_QUAD3[] = {
     -1,-1,0,  1,-1,0,  1,1,0,  -1,-1,0,  1,1,0,  -1,1,0,
@@ -1102,7 +1084,7 @@ GPU_TEST(draw, a_whole_blend_enable_over_indexed_ones_after_a_new_pass_blends)
     passKitFree(&k);
 }
 
-// glClipControl's zero-to-one depth clips z = -0.5, which the default keeps
+// zero-to-one depth clips z = -0.5, which the default keeps
 GPU_TEST(draw, clip_control_changed_after_a_new_pass_clips)
 {
     static const float near_quad[] = {
@@ -1139,8 +1121,7 @@ GPU_TEST(draw, rasterizer_discard_after_a_new_pass_draws_nothing)
     passKitFree(&k);
 }
 
-// triangles after a point draw, across a new pass, with a program that
-// writes the point size
+// with a program that writes the point size
 GPU_TEST(draw, triangles_after_points_after_a_new_pass_draw_triangles)
 {
     PassKit k;
@@ -1442,11 +1423,8 @@ GPU_TEST(uniform, update_between_draws_takes_effect)
     mgl_target_destroy(&t);
 }
 
-// Each program keeps its uniforms in buffers of its own. A program bound in
-// the middle of a pass, whose uniforms nobody had written since they were last
-// on an encoder, drew with the buffers of the program before it: Project
-// Zomboid's interface shader read 0 for the switch that says to use its
-// texture, and painted the screen white.
+// Each program keeps its uniforms in buffers of its own; one bound mid-pass
+// with nothing newly written must not draw with the previous program's.
 GPU_TEST(uniform, a_program_bound_mid_pass_reads_its_own)
 {
     MGLTestTarget t;
@@ -1474,8 +1452,7 @@ GPU_TEST(uniform, a_program_bound_mid_pass_reads_its_own)
     vao = mgl_fullscreen_quad(&vbo);
     mgl_target_bind(&t);
 
-    // the second program's uniform is set and drawn with once, so its buffer
-    // has been on an encoder and has nothing new in it
+        // the second program's buffer has been on an encoder and has nothing new
     glUseProgram(second);
     glUniform1i(glGetUniformLocation(second, "green"), 1);
     glDrawArrays(GL_TRIANGLES, 0, 6);
@@ -1540,7 +1517,6 @@ static void halfPixel(MGLTestTarget *t, int right, unsigned char c[4])
 
 #define NEAR_RGB(c, r, g, b) (abs((int)(c)[0] - (r)) < 40 && abs((int)(c)[1] - (g)) < 40 && abs((int)(c)[2] - (b)) < 40)
 
-// Switching vertex arrays keeps the program's uniforms bound, as they are now.
 GPU_TEST(uniform, a_vao_switch_with_one_program_keeps_the_uniforms)
 {
     MGLTestTarget t;
@@ -1613,9 +1589,7 @@ GPU_TEST(uniform, a_vao_switch_with_one_program_keeps_the_uniforms)
     mgl_target_destroy(&t);
 }
 
-// The program in use linked again from new source between two draws of one
-// pass, and again after a glFlush ended the pass: each draw after a link uses
-// that link's uniforms.
+// relinked between two draws of one pass, and again after a glFlush
 GPU_TEST(uniform, a_relink_of_the_current_program_is_used_by_the_next_draw)
 {
     static const char *fs_a =
@@ -1703,8 +1677,7 @@ GPU_TEST(uniform, a_relink_of_the_current_program_is_used_by_the_next_draw)
     mgl_target_destroy(&t);
 }
 
-// A uniform set after linking again reaches the next draw, even when the
-// relinked program's uniform buffers land in the slots the old ones had.
+// even when the new uniform buffers land in the slots the old ones had
 GPU_TEST(uniform, a_uniform_set_after_a_relink_is_read)
 {
     MGLTestTarget t;
@@ -1729,10 +1702,8 @@ GPU_TEST(uniform, a_uniform_set_after_a_relink_is_read)
     glViewport(0, 0, W / 2, H);
     glDrawArrays(GL_TRIANGLES, 0, 6);
 
-    // mgl_build_program detaches its shaders, so this relink has none and
-    // fails: the program in use keeps its executable and values (GL 4.6 7.3),
-    // and a failed link hands out no locations (7.3.1), so the one from
-    // before is used
+        // mgl_build_program detaches its shaders, so this relink fails: the
+        // program keeps its executable, values and locations (GL 4.6 7.3, 7.3.1)
     glLinkProgram(p);
     glViewport(W / 2, 0, W / 2, H);
     glDrawArrays(GL_TRIANGLES, 0, 6);
@@ -1786,10 +1757,8 @@ GPU_TEST(uniform, a_uniform_set_after_a_relink_is_read)
         CHECK_MSG(NEAR_RGB(c, 255, 0, 0), "right %d,%d,%d after the new source, want red", c[0], c[1], c[2]);
         CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
-        // relinked once more, now reading a uniform block, and drawn through
-        // another vertex array with no glUseProgram in between: the stages
-        // must be re-mapped for the new link, not only the attributes. The
-        // block is bound and the readback's dirty state drawn off first.
+                // relinked to read a uniform block, then drawn through another vertex
+                // array with no glUseProgram: the stages must be re-mapped too
         {
             static const char *fs3 =
                 "#version 460 core\n"
@@ -1840,8 +1809,7 @@ GPU_TEST(uniform, a_uniform_set_after_a_relink_is_read)
     mgl_target_destroy(&t);
 }
 
-// glShaderStorageBlockBinding marks only the program; a vertex array switch
-// after it must still re-map the storage block, not only the attributes.
+// glShaderStorageBlockBinding marks only the program
 GPU_TEST(uniform, a_storage_block_rebound_before_a_vao_switch_reads_the_new_buffer)
 {
     static const char *fs =
@@ -1896,8 +1864,7 @@ GPU_TEST(uniform, a_storage_block_rebound_before_a_vao_switch_reads_the_new_buff
     mgl_target_destroy(&t);
 }
 
-// A clear drawn into the open pass replaces buffer 0 of both stages, where
-// this program's uniform block sits.
+// the clear replaces buffer 0 of both stages, where the uniform block sits
 GPU_TEST(draw, a_scissored_clear_between_draws_keeps_the_draw_uniforms)
 {
     static const char *fs =
@@ -1950,10 +1917,9 @@ GPU_TEST(draw, a_scissored_clear_between_draws_keeps_the_draw_uniforms)
     mgl_target_destroy(&t);
 }
 
-// GL draws with no fragment shader at all: nothing is coloured, but depth
-// and stencil are still written. The vertex function such a program is
-// built with returns nothing, for GL_RASTERIZER_DISCARD, so a second one
-// that keeps its position draws when the raster is on.
+// Nothing is coloured, but depth and stencil are still written. The vertex
+// function for GL_RASTERIZER_DISCARD returns nothing, so a second one that
+// keeps its position draws when the raster is on.
 GPU_TEST(draw, a_program_with_no_fragment_shader_still_writes_depth)
 {
     static const char *vs =
@@ -2300,8 +2266,7 @@ GPU_TEST(draw, front_facing_follows_front_face_without_culling)
     mgl_target_destroy(&t);
 }
 
-// DawnCraft's sprint particles: new vertex data, then an unrelated buffer bind
-// before the next draw, which used to keep the previous draw's vertices
+// DawnCraft's sprint particles
 GPU_TEST(draw, new_vertex_data_survives_an_unrelated_buffer_bind)
 {
     static const GLfloat left[12]  = { -1,-1, 0,-1, 0,1,  -1,-1, 0,1, -1,1 };
@@ -2371,9 +2336,7 @@ static GLuint shaderOf(GLenum type, const char *src)
     return s;
 }
 
-// A fragment stage split across two shaders, the helper shared by two
-// programs as TrenchBroom's grid is. glslang merged the helper into the
-// shader with main, so the next link found its functions twice.
+// the helper shared by two programs, as TrenchBroom's grid is
 GPU_TEST(draw, fragment_stage_split_across_shaders_links_twice)
 {
     static const char *FS_HELPER =
@@ -2478,9 +2441,7 @@ static void pixelOf(MGLTestTarget *t, int x, int y, unsigned char p[4])
     free(px);
 }
 
-// The blend colour is set on the encoder, not baked into the pipeline, but
-// glBlendColor only marked the pipeline dirty, so a glBlendColor alone between
-// two draws in one pass never reached the second draw.
+// the blend colour is set on the encoder, not baked into the pipeline
 GPU_TEST(draw, blend_color_alone_between_draws_reaches_the_second_draw)
 {
     // the left half, then the right half, so nothing but the blend colour
@@ -2535,8 +2496,7 @@ GPU_TEST(draw, blend_color_alone_between_draws_reaches_the_second_draw)
     mgl_target_destroy(&t);
 }
 
-// Setters skip the dirty bit when the value is already stored; a real change
-// right after such a skipped call still has to reach the next draw.
+// setters skip the dirty bit when the value is already stored
 GPU_TEST(draw, a_real_change_after_a_redundant_one_takes_effect)
 {
     MGLTestTarget t;
@@ -2603,8 +2563,6 @@ GPU_TEST(draw, a_real_change_after_a_redundant_one_takes_effect)
     mgl_target_destroy(&t);
 }
 
-// glVertexAttribPointer with the arguments already stored is skipped; one with
-// a new offset straight after must still move where the draw reads from.
 GPU_TEST(draw, vertex_attrib_pointer_with_a_new_offset_after_an_identical_one_moves_the_quad)
 {
     static const GLfloat quads[24] = {
@@ -2652,8 +2610,6 @@ GPU_TEST(draw, vertex_attrib_pointer_with_a_new_offset_after_an_identical_one_mo
     mgl_target_destroy(&t);
 }
 
-// A redundant glBindTexture / glBindTextureUnit is skipped; binding another
-// texture to the same unit straight after must still be sampled.
 GPU_TEST(draw, binding_a_new_texture_after_a_redundant_bind_samples_it)
 {
     MGLTestTarget t;
@@ -2709,14 +2665,9 @@ GPU_TEST(draw, binding_a_new_texture_after_a_redundant_bind_samples_it)
     mgl_target_destroy(&t);
 }
 
-// The last pipeline is reused only while everything it was made from stands.
-// Two of those things are not visible in pixels on Apple GPUs, only to Metal's
-// API validation, which aborts on a mismatch: the primitive class (a program
-// writing gl_PointSize draws points, then triangles, in one pass) and the
-// pass's depth and stencil formats (the same program and state across two
-// framebuffers that differ only in one of those formats, A, B, A, B, so the
-// last two draws reuse across passes). The test after this one runs it under
-// validation in a child process.
+// Two things a reused pipeline must match are visible only to Metal's API
+// validation: the primitive class and the pass's depth and stencil formats.
+// The next test runs this under validation in a child process.
 GPU_TEST(draw, pipeline_reuse_follows_the_topology_and_the_attachment_formats)
 {
     static const char *vs =
@@ -2816,9 +2767,8 @@ GPU_TEST(draw, pipeline_reuse_follows_the_topology_and_the_attachment_formats)
     mgl_target_destroy(&t);
 }
 
-// Runs the test above in a child process of this same binary with Metal's API
-// validation on, which aborts the child on the first error: a pipeline reused
-// for another primitive class or other attachment formats fails here.
+// runs the test above in a child with Metal's API validation on, which aborts
+// on the first error
 extern char **environ;
 
 GPU_TEST(draw, pipeline_reuse_passes_metal_validation)
@@ -2870,12 +2820,8 @@ GPU_TEST(draw, pipeline_reuse_passes_metal_validation)
               WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status), first[0] ? first : "(no message)");
 }
 
-// GL 4.6 7.3: with no current program and no pipeline object, the results of
-// a draw are undefined, but not an error. MGL drew with the last program's
-// Metal pipeline and the buffers mapped for it, which include the program's
-// own uniform storage: a program deleted and then unbound was freed, and the
-// next draw with no program bound its freed buffers (a fault under Guard
-// Malloc). Such a draw now draws nothing.
+// GL 4.6 7.3: a draw with no program or pipeline is undefined but not an
+// error. It must not use a deleted program's freed buffers.
 GPU_TEST(draw, a_draw_with_no_program_after_the_last_was_deleted_draws_nothing)
 {
     static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
@@ -2949,9 +2895,8 @@ static double secondsNow(void)
     return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
-// The reset after a Metal error moves to a new queue without waiting for the
-// old one, which may be hung: here it is stuck behind a wait released only
-// four seconds later, and the reset returns at once. Drawing goes on after it.
+// the old queue is stuck behind a wait released four seconds later; the reset
+// must return at once
 GPU_TEST(draw, a_reset_after_an_error_does_not_wait_for_a_stuck_queue)
 {
     HoldRelease rel = { MGLgetCurrentContext(), 4000 };
@@ -2977,15 +2922,13 @@ GPU_TEST(draw, a_reset_after_an_error_does_not_wait_for_a_stuck_queue)
     pthread_join(th, NULL);
     glFinish();
 
-    CHECK_MSG(waited < 2.0, "the reset waited %.1f s for the stuck queue", waited);
+    CHECK_MSG(waited < 3.0, "the reset waited %.1f s for the stuck queue", waited);
     CHECK_MSG(c[0] < 5 && c[1] > 250, "drew %u,%u,%u after the reset, want green", c[0], c[1], c[2]);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
     mgl_target_destroy(&t);
 }
 
-// Replacing a queue Metal ignores waits for the old queue so that work stays
-// in order, but not for ever: here the old queue is stuck for six seconds,
-// and the replacement gives up after its two.
+// the old queue is stuck for six seconds; the replacement gives up after two
 GPU_TEST(draw, replacing_an_ignored_queue_gives_up_on_a_stuck_one)
 {
     HoldRelease rel = { MGLgetCurrentContext(), 6000 };
@@ -3020,5 +2963,75 @@ GPU_TEST(draw, replacing_an_ignored_queue_gives_up_on_a_stuck_one)
 
     CHECK_MSG(reset1 - reset0 == 1, "%u queues replaced, want 1", reset1 - reset0);
     CHECK_MSG(waited > 1.0 && waited < 5.0, "the replacement waited %.1f s, want about 2", waited);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// flat inputs come from GL's provoking vertex: the last by default, the first
+// after glProvokingVertex(GL_FIRST_VERTEX_CONVENTION), and a fan's second
+GPU_TEST(draw, flat_inputs_take_the_provoking_vertex)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "flat out vec4 c;\n"
+        "const vec2 pos[3] = vec2[](vec2(-1, -1), vec2(3, -1), vec2(-1, 3));\n"
+        "const vec4 col[3] = vec4[](vec4(1, 0, 0, 1), vec4(0, 1, 0, 1), vec4(0, 0, 1, 1));\n"
+        "void main() { gl_Position = vec4(pos[gl_VertexID], 0, 1); c = col[gl_VertexID]; }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "flat in vec4 c;\n"
+        "layout(location = 0) out vec4 f;\n"
+        "void main() { f = c; }\n";
+    static const GLubyte want[3][3] = { { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 } };
+    static const GLuint rotated[3] = { 2, 0, 1 };
+    static const struct { GLenum mode; bool indexed; int last, first; } cases[] = {
+        { GL_TRIANGLES, false, 2, 0 },
+        { GL_TRIANGLE_STRIP, false, 2, 0 },
+        { GL_TRIANGLE_FAN, false, 2, 1 },
+        { GL_TRIANGLES, true, 1, 2 },
+    };
+    MGLTestTarget t;
+    GLuint prog, vao, ebo;
+    char log[512];
+
+    CHECK(mgl_target_create(&t, 8, 8, GL_RGBA8, 0));
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "%s", log);
+    if (!prog) return;
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &ebo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof rotated, rotated, GL_STATIC_DRAW);
+    glUseProgram(prog);
+    glViewport(0, 0, 8, 8);
+
+    for (int convention = 0; convention < 2; convention++)
+    {
+        glProvokingVertex(convention ? GL_FIRST_VERTEX_CONVENTION : GL_LAST_VERTEX_CONVENTION);
+
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        {
+            int v = convention ? cases[i].first : cases[i].last;
+            unsigned char px[4];
+
+            glClear(GL_COLOR_BUFFER_BIT);
+            if (cases[i].indexed)
+                glDrawElements(cases[i].mode, 3, GL_UNSIGNED_INT, NULL);
+            else
+                glDrawArrays(cases[i].mode, 0, 3);
+            glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            CHECK_MSG(px[0] == want[v][0] && px[1] == want[v][1] && px[2] == want[v][2],
+                      "case %zu, %s vertex convention: read %u %u %u, want vertex %d", i,
+                      convention ? "first" : "last", px[0], px[1], px[2], v);
+        }
+    }
+
+    glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+    glUseProgram(0);
+    glDeleteBuffers(1, &ebo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }

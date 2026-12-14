@@ -143,15 +143,8 @@ GPU_TEST(scratch, repeated_frames_do_not_grow_without_bound)
     mgl_target_destroy(&t);
 }
 
-/* Plain uniforms are copied into a per-command-buffer arena as each draw is
-   encoded. A flush commits the buffer the arena chunk was taken for; a draw
-   after it takes its bytes from a chunk tied to the new buffer, so each draw
-   keeps its own value.
-   A guard, not a regression test for a4c023a: it passes with that change
-   reverted, also under Metal validation and Guard Malloc. Arena space is
-   taken only while binding to an open encoder, which exists only on a live
-   command buffer, so the committed-buffer branch is never taken (a probe on
-   it fired nowhere in the whole suite or test_window). */
+/* Uniforms live in a per-command-buffer arena; a flush between draws must
+   not lose them. */
 GPU_TEST(scratch, uniform_copies_survive_a_flush_between_draws)
 {
     static const char *UFS =

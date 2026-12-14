@@ -788,8 +788,7 @@ GPU_TEST(ssbo, size_one_inner_array_is_not_unsized)
 
 /* ---------- streamed writes beside storage ranges ---------- */
 
-// Storage blocks count as GPU writes, since whether a shader writes one is
-// not known: a CPU read of their bytes waits for the work, a read or write
+// A CPU read of a storage block's bytes waits for the GPU; a read or write
 // of the bytes beside them does not.
 
 #define SW 32
@@ -813,8 +812,7 @@ static void busyPixel(const MGLTestTarget *t, int x, int y, unsigned char out[4]
     free(px);
 }
 
-// The first write after a draw starts the buffer's busy ranges with the
-// whole buffer busy until that draw is done; after glFinish they are exact.
+// Until the first glFinish, the whole buffer stays busy after a draw.
 static void primeTracking(GLenum target)
 {
     static const unsigned char junk[16] = { 0 };
@@ -856,10 +854,8 @@ static const char *BUSY_CS_WRITE4 =
     "layout(std430, binding = 0) buffer B { uint v[4]; };\n"
     "void main() { for (uint i = 0u; i < 4u; i++) v[i] = 0x44332211u + i * 0x01010101u; }\n";
 
-// BUSY_CS_WRITE4 after a long loop. The dispatch is the work that writes the
-// bytes, so it is the one that must be slow for a read or write that does not
-// wait to see them unwritten; one thread, so it stays far below the time
-// after which macOS stops GPU work that blocks the display.
+// BUSY_CS_WRITE4 after a long one-thread loop, so a read that doesn't wait
+// sees old bytes.
 static const char *SLOW_CS_WRITE4 =
     "#version 460 core\n"
     "layout(local_size_x = 1) in;\n"
@@ -874,7 +870,6 @@ static const char *SLOW_CS_WRITE4 =
 
 #define SSBO_IS(c, r, g, b) ((c)[0] / 128 == (r) && (c)[1] / 128 == (g) && (c)[2] / 128 == (b))
 
-// a storage offset that is a multiple of the binding alignment
 static GLintptr storageOffset(void)
 {
     GLint align = 16;
@@ -885,7 +880,6 @@ static GLintptr storageOffset(void)
     return ((4096 + align - 1) / align) * align;
 }
 
-// a 1 MiB storage buffer, a draw target, and a quad to prime the tracking with
 typedef struct {
     MGLTestTarget t;
     GLuint vao, vbo, buf, draw;
@@ -978,7 +972,7 @@ GPU_TEST(ssbo, a_read_of_bytes_a_dispatch_writes_waits_for_it)
     for (int i = 0; i < 32; i++)
         old[i] = (unsigned char)(0xA0 + i);
     glBufferSubData(GL_SHADER_STORAGE_BUFFER, R, sizeof old, old);
-    // read by the priming draw, so the buffer has its Metal storage
+    // gives the buffer its Metal storage
     glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, b.buf, R, 16);
     primeTracking(GL_SHADER_STORAGE_BUFFER);
 
@@ -995,9 +989,7 @@ GPU_TEST(ssbo, a_read_of_bytes_a_dispatch_writes_waits_for_it)
 
     // the dispatch's bytes: sends it, waits, and reads what it wrote
     glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, R, sizeof got, got);
-    // a bound: the wait counts only if the GPU is still running the dispatch
-    // when the read looks, so the bytes below are what show that it waited:
-    // the dispatch is slow, so a read that does not wait sees the old bytes
+    // at most one wait; the slow dispatch makes a missed wait show as old bytes
     CHECK_MSG(busyStat(MGL_STAT_GPU_WAITS) - waits <= 1, "the read waited %u times, want at most 1",
               busyStat(MGL_STAT_GPU_WAITS) - waits);
     for (int i = 0; i < 4; i++)
@@ -1021,7 +1013,7 @@ GPU_TEST(ssbo, an_unaligned_write_next_to_a_dispatch_write_waits)
     if (!busySetup(&b, BUSY_FS_SSBO)) SKIP("no target");
     cs = mgl_build_compute_program(SLOW_CS_WRITE4, log, sizeof log);
     CHECK_MSG(cs, "%s", log);
-    // read by the priming draw, so the buffer has its Metal storage
+    // gives the buffer its Metal storage
     glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, b.buf, R, 16);
     primeTracking(GL_SHADER_STORAGE_BUFFER);
 
@@ -1033,10 +1025,7 @@ GPU_TEST(ssbo, an_unaligned_write_next_to_a_dispatch_write_waits)
     GLuint waits = busyStat(MGL_STAT_GPU_WAITS);
 
     glBufferSubData(GL_SHADER_STORAGE_BUFFER, R + 1, sizeof mine, mine);
-    // a bound: the wait counts only if the GPU is still running the dispatch
-    // when the write looks; the word read back below is what shows it waited:
-    // the dispatch is slow, so a write that does not wait takes the word's
-    // other bytes before the dispatch has written them
+    // at most one wait; a write that doesn't wait would take stale bytes
     CHECK_MSG(busyStat(MGL_STAT_GPU_WAITS) - waits <= 1, "the write waited %u times, want at most 1",
               busyStat(MGL_STAT_GPU_WAITS) - waits);
 
@@ -1050,8 +1039,8 @@ GPU_TEST(ssbo, an_unaligned_write_next_to_a_dispatch_write_waits)
     busyTeardown(&b);
 }
 
-// GPU writes recorded before the busy ranges began were not recorded, so a
-// buffer the GPU may have written counts as written whole until then.
+// Before tracking starts, a buffer the GPU may have written counts as
+// written whole.
 GPU_TEST(ssbo, a_read_of_bytes_written_before_tracking_began_waits)
 {
     static const unsigned char junk[16] = { 0 };
@@ -1091,11 +1080,8 @@ GPU_TEST(ssbo, a_read_of_bytes_written_before_tracking_began_waits)
     busyTeardown(&b);
 }
 
-// Shader writes other than storage ranges are recorded too: a read of the
-// bytes a pending dispatch or draw writes through an atomic counter, an
-// image unit or transform feedback waits for it and sees what it wrote.
-// Each lands well away from the storage range bound at R, so only its own
-// record can cover it.
+// Atomic counter, image and transform feedback writes are tracked too.
+// Each lands away from the storage range at R.
 static void dispatchThenRead(BusySetup *b, GLuint cs, GLintptr at, GLuint want, const char *what)
 {
     GLuint got = 0, waits;
@@ -1105,8 +1091,7 @@ static void dispatchThenRead(BusySetup *b, GLuint cs, GLintptr at, GLuint want, 
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     waits = busyStat(MGL_STAT_GPU_WAITS);
     glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, at, sizeof got, &got);
-    // a bound: the wait counts only if the GPU is still running the dispatch
-    // when the read looks, so the value read is what shows that it waited
+    // at most one wait; the value read shows whether it waited
     CHECK_MSG(busyStat(MGL_STAT_GPU_WAITS) - waits <= 1, "%s: the read waited %u times, want at most 1", what,
               busyStat(MGL_STAT_GPU_WAITS) - waits);
     CHECK_MSG(got == want, "%s: read %08x, want %08x", what, got, want);
@@ -1203,8 +1188,7 @@ GPU_TEST(ssbo, a_read_of_bytes_transform_feedback_writes_waits)
 
     waits = busyStat(MGL_STAT_GPU_WAITS);
     glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, T + 16, sizeof got, got);
-    // a bound: the wait counts only if the GPU is still running the draw when
-    // the read looks, so the vertex read below is what shows that it waited
+    // at most one wait; the vertex read shows whether it waited
     CHECK_MSG(busyStat(MGL_STAT_GPU_WAITS) - waits <= 1, "the read waited %u times, want at most 1",
               busyStat(MGL_STAT_GPU_WAITS) - waits);
     CHECK_MSG(got[0] == 2.0f && got[3] == 2.0f, "vertex 1 recorded %g %g, want 2 2", got[0], got[3]);
@@ -1255,9 +1239,8 @@ GPU_TEST(ssbo, a_dispatch_command_is_written_after_the_dispatch_reads_it)
     busyTeardown(&b);
 }
 
-// glBufferData(NULL) on a buffer that stays bound as storage gives it a new
-// data store, but the dispatches after it still write that store: a read
-// after the barrier sees what each one wrote (§7.13.2).
+// glBufferData(NULL) on a buffer still bound as storage: later dispatches
+// write the new store (§7.13.2).
 GPU_TEST(ssbo, a_read_after_an_orphan_of_a_bound_buffer_sees_the_dispatch)
 {
     static const char *CS_FILL =
@@ -1299,12 +1282,8 @@ GPU_TEST(ssbo, a_read_after_an_orphan_of_a_bound_buffer_sees_the_dispatch)
     glDeleteProgram(cs);
 }
 
-// The block's binding changed between draws in one pass with nothing else
-// changed: each draw reads the buffer at the binding point the block has then
-// (§7.6.2 / §7.8: the binding is program state used by the next draw). Both
-// buffers are drawn from, and their uploads consumed, before the switches, so
-// no pending upload can make the binder run: the remap alone must. A
-// storage buffer is always bound as a Metal buffer; both sizes are run anyway.
+// Each draw uses the block binding set before it (§7.6.2, §7.8). Uploads are
+// done first so only the binding remap can catch the change.
 GPU_TEST(ssbo, a_block_binding_change_between_draws_reaches_the_next_draw)
 {
     static const char *vs =
@@ -1335,7 +1314,7 @@ GPU_TEST(ssbo, a_block_binding_change_between_draws_reaches_the_next_draw)
     glBindVertexArray(vao);
     glUseProgram(prog);
 
-    // per size: all three draws in one pass, then with a glFlush before the last
+    // all three draws in one pass, then with a glFlush before the last
     for (int run = 0; run < 4; run++)
     {
         GLsizeiptr size = sizes[run >> 1];
@@ -1352,7 +1331,7 @@ GPU_TEST(ssbo, a_block_binding_change_between_draws_reaches_the_next_draw)
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
 
-        // read both buffers once, so neither has an upload left to send
+        // read both buffers once so neither has an upload left
         glViewport(0, 0, 24, 16);
         glShaderStorageBlockBinding(prog, blk, 0);
         glDrawArrays(GL_TRIANGLES, 0, 6);
@@ -1444,9 +1423,8 @@ GPU_TEST(ssbo, buffer_writes_after_work_left_open)
 
 /* ---------- a storage block with nothing (or too little) bound ---------- */
 
-// GL 4.6 §7.8: a storage block whose binding point is empty, or too small,
-// gives undefined results (§6.4), not an error, and the draw or dispatch still
-// runs. The unsized array of an empty binding has length 0 here.
+// GL 4.6 §7.8: an empty or too-small storage binding gives undefined results,
+// not an error. The unsized array of an empty binding has length 0 here.
 static const char *UNBOUND_SSBO_VS =
     "#version 460 core\n"
     "layout(location = 0) in vec2 p;\n"
@@ -1482,8 +1460,8 @@ GPU_TEST(ssbo, a_draw_whose_storage_blocks_have_too_small_buffers_still_draws)
     GLuint b[2];
 
     CHECK_MSG(prog != 0, "program did not build: %s", log);
-    // the fragment block gets exactly its head and no array; the vertex
-    // block (64 KiB) gets 16 bytes at the end of a 128 KiB buffer
+    // the fragment block gets just its head; the 64 KiB vertex block gets the
+    // last 16 bytes of a 128 KiB buffer
     glGenBuffers(2, b);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, b[0]);
     glBufferData(GL_SHADER_STORAGE_BUFFER, 16, NULL, GL_DYNAMIC_DRAW);
@@ -1496,11 +1474,8 @@ GPU_TEST(ssbo, a_draw_whose_storage_blocks_have_too_small_buffers_still_draws)
     glDeleteProgram(prog);
 }
 
-// A block whose buffer ends before the block does (GL 4.6 6.4: reads past it
-// are undefined, writes past it discarded) is drawn with a stand-in of the
-// block's size holding the bytes there are; a write into those bytes still
-// reaches the buffer. Run under Metal validation by
-// framebuffer.framebuffer_paths_pass_metal_validation.
+// A block bigger than its buffer reads what bytes there are, and a write
+// into them still lands (GL 4.6 6.4).
 static const char *SHORT_WRITE_FS =
     "#version 460 core\n"
     "layout(std430, binding = 3) buffer W { uint head; uint pad[3]; uint big[4096]; } w;\n"
@@ -1594,12 +1569,8 @@ GPU_TEST(ssbo, a_dispatch_whose_storage_block_is_too_big_for_its_buffer_runs_and
     glDeleteProgram(prog);
 }
 
-// The bytes a storage block too big for its buffer has are the buffer's,
-// read and written in command order (GL 4.6 7.13.2; only accesses past the
-// end are undefined, 6.4): dispatches and draws on the short binding see each
-// other's writes after a barrier, and a write through a full-size binding of
-// the buffer, before, after or in the same dispatch, is neither lost nor
-// hidden
+// A short storage block's bytes are read and written in command order
+// alongside a full-size binding of the same buffer (GL 4.6 7.13.2).
 GPU_TEST(ssbo, a_storage_block_too_big_for_its_buffer_reads_and_writes_in_command_order)
 {
     static const char *cs_short =
@@ -1740,12 +1711,8 @@ GPU_TEST(ssbo, a_draw_whose_uniform_block_is_too_big_for_its_buffer_still_draws)
     glDeleteProgram(prog);
 }
 
-// A uniform block too big for its bound range reads the bytes the range has
-// as they are when the draw runs: after a dispatch that wrote them through a
-// storage binding, or a GPU copy into them, recorded before it in the same
-// command buffer (GL 4.6 7.13.2), for a block sent inline and one too big
-// for that. Both blocks are bigger than what the buffer has from the range
-// on, so both are short.
+// A uniform block too big for its range sees earlier GPU writes and copies
+// in the same command buffer (GL 4.6 7.13.2), inline and not.
 GPU_TEST(ssbo, a_uniform_block_too_big_for_its_range_reads_what_earlier_gpu_work_wrote)
 {
     static const char *cs =
@@ -1804,8 +1771,7 @@ GPU_TEST(ssbo, a_uniform_block_too_big_for_its_range_reads_what_earlier_gpu_work
             }
             glBindBufferRange(GL_UNIFORM_BUFFER, 7, buf[0], at, 16);
 
-            // green into the range: written there, or into the other buffer
-            // and copied
+            // green into the range, directly or by a copy
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, buf[k]);
             glUseProgram(comp);
             glUniform1i(glGetUniformLocation(comp, "at"), at / 16);

@@ -332,8 +332,7 @@ void mglBindFramebuffer(GLMContext ctx, GLenum target, GLuint framebuffer)
         ptr = getFramebuffer(ctx, framebuffer);
         MGL_INFO("MGL: glBindFramebuffer target=%x fbo=%u ptr=%p\n", target, framebuffer, ptr);
 
-        // re-attaches what it holds, which may make another context's
-        // changes to it visible (5.3.2, 5.3.3 rule 4)
+        // re-attaching may make another context's changes visible (5.3.2, 5.3.3 rule 4)
         if (ptr)
             mglNoteBind(ctx, &ptr->bound_at);
     }
@@ -347,9 +346,7 @@ void mglBindFramebuffer(GLMContext ctx, GLenum target, GLuint framebuffer)
     {
         mglApplyClearsFor(ctx, ctx->state.framebuffer);
 
-        // Enough recorded work goes to the GPU at a framebuffer boundary, so it
-        // starts on the frame early. Fewer, larger command buffers: one per
-        // switch cost a commit each and left the GPU gaps between them.
+        // Commit recorded work at a framebuffer boundary once there's enough of it.
         if (ctx->mtl_funcs.mtlCommitWork && ctx->work_since_commit >= MGL_COMMIT_WORK_BUDGET)
             ctx->mtl_funcs.mtlCommitWork(ctx);
     }
@@ -379,8 +376,7 @@ void mglBindFramebuffer(GLMContext ctx, GLenum target, GLuint framebuffer)
     else
         STATE(draw_buffer) = STATE(default_draw_buffer);
 
-    // rebinding the bound draw framebuffer, or binding only for reading,
-    // leaves the render pass as it is unless its attachments changed
+    // the render pass stays unless the draw framebuffer or its attachments changed
     if (draw_changed || (ctx->state.framebuffer && (ctx->state.framebuffer->dirty_bits & DIRTY_FBO_BINDING)))
         STATE(dirty_bits) |= DIRTY_FBO;
 
@@ -625,10 +621,8 @@ GLenum  mglCheckFramebufferStatus(GLMContext ctx, GLenum target)
             return GL_FRAMEBUFFER_INCOMPLETE_LAYER_TARGETS;
     }
 
-    // "Additionally, all populated color attachments must be from textures of
-    // the same target": the CTS holds a 3D slice next to another target to
-    // this even when not layered, while array layers may sit next to plain
-    // images of their kind
+    // "all populated color attachments must be from textures of the same target":
+    // the CTS applies this to 3D slices even when not layered
     bool has3D = false, hasOther = false;
 
     for (int i = 0; i < n && points[i] != GL_DEPTH_ATTACHMENT && points[i] != GL_STENCIL_ATTACHMENT; i++)
@@ -756,8 +750,8 @@ static bool framebufferHoldsRenderbuffer(GLMContext ctx, const Renderbuffer *rbo
     return false;
 }
 
-// new storage for a renderbuffer: a pass open on a framebuffer that holds it
-// still draws into the old, so the next clear or draw starts one on the new
+// a pass open on a framebuffer holding the old storage still draws into it,
+// so the next clear or draw starts a new one
 static void markFramebuffersHoldingRenderbuffer(GLMContext ctx, const Renderbuffer *rbo)
 {
     for (size_t k = 0; k < STATE(framebuffer_table).size; k++)
@@ -1819,7 +1813,7 @@ void mglBlitFramebuffer(GLMContext ctx, GLint srcX0, GLint srcY0, GLint srcX1, G
                            GL_INVALID_OPERATION);
 
     // a rendering command (GL 4.6 2.4), so conditional rendering discards it
-    // (10.9); the errors above are still raised
+    // (10.9) after the error checks
     if (mglConditionalRenderSkips(ctx))
         return;
 
@@ -2057,8 +2051,7 @@ static GLenum invalidateError(GLMContext ctx, Framebuffer *fbo, GLsizei n, const
     return GL_NO_ERROR;
 }
 
-// The attachments an invalidate names, and the area, for the backend: the
-// next pass on fbo need not load what is wholly invalidated (GL 4.6 17.4.4).
+// The next pass on fbo needn't load what is wholly invalidated (GL 4.6 17.4.4).
 // Names fbo lacks are ignored.
 static void invalidateAttachments(GLMContext ctx, Framebuffer *fbo, GLsizei n, const GLenum *attachments,
                                   GLint x, GLint y, GLsizei width, GLsizei height)
@@ -2074,8 +2067,7 @@ static void invalidateAttachments(GLMContext ctx, Framebuffer *fbo, GLsizei n, c
 
         if (fbo == NULL)
         {
-            // the window: COLOR, the left buffers, DEPTH and STENCIL; it has
-            // no right buffers, so those name nothing
+            // the window has no right buffers
             if (a == GL_COLOR)
                 mask |= MGL_INVALIDATE_COLOR;
             else if (a == GL_FRONT_LEFT)
@@ -2130,8 +2122,8 @@ void mglInvalidateSubFramebuffer(GLMContext ctx, GLenum target, GLsizei numAttac
     GLenum err = invalidateError(ctx, fbo, numAttachments, attachments);
     ERROR_CHECK_RETURN(err == GL_NO_ERROR, err);
 
-    // only an attachment the area covers whole is acted on; the rest of the
-    // area may be kept, which GL allows (17.4.4: "need not preserve")
+    // only attachments the area covers whole are acted on (17.4.4 "need not
+    // preserve")
     invalidateAttachments(ctx, fbo, numAttachments, attachments, x, y, width, height);
 }
 
@@ -2323,8 +2315,8 @@ void mglInvalidateNamedFramebufferSubData(GLMContext ctx, GLuint framebuffer, GL
     GLenum err = invalidateError(ctx, fbo, numAttachments, attachments);
     ERROR_CHECK_RETURN(err == GL_NO_ERROR, err);
 
-    // only an attachment the area covers whole is acted on; the rest of the
-    // area may be kept, which GL allows (17.4.4: "need not preserve")
+    // only attachments the area covers whole are acted on (17.4.4 "need not
+    // preserve")
     invalidateAttachments(ctx, fbo, numAttachments, attachments, x, y, width, height);
 }
 

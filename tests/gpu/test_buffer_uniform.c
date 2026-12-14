@@ -209,9 +209,8 @@ static void colPixel(const MGLTestTarget *t, int x, int y, unsigned char out[4])
 
 #define COL_IS(c, r, g, b) ((c)[0] / 128 == (r) && (c)[1] / 128 == (g) && (c)[2] / 128 == (b))
 
-// A buffer under 4 KB that is both the vertex buffer and the element buffer:
-// the index path makes its Metal buffer first, and must not take the bit the
-// vertex stage needs to replace the copy it sent inline.
+// A buffer under 4 KB used for both vertices and indices: the index path makes
+// its Metal buffer first and must not take the vertex stage's replace bit.
 GPU_TEST(buffer, a_small_buffer_used_for_vertices_and_indices_shows_new_vertices)
 {
     static const float red[4] = { 1, 0, 0, 1 };
@@ -265,7 +264,6 @@ GPU_TEST(buffer, a_small_buffer_used_for_vertices_and_indices_shows_new_vertices
     mgl_target_destroy(&t);
 }
 
-// Pooled storage for an orphan must not reach a draw recorded before it.
 GPU_TEST(buffer, an_orphan_between_two_draws_leaves_the_first_draw_alone)
 {
     static const float red[4] = { 1, 0, 0, 1 }, blue[4] = { 0, 0, 1, 1 };
@@ -318,7 +316,7 @@ GPU_TEST(buffer, an_orphan_between_two_draws_leaves_the_first_draw_alone)
     mgl_target_destroy(&t);
 }
 
-// Pooled storage comes in bucket sizes; GL still sees the size it asked for.
+// pooled storage comes in bucket sizes
 GPU_TEST(buffer, orphaned_storage_reports_the_size_asked_for)
 {
     static const float red[4] = { 1, 0, 0, 1 };
@@ -785,9 +783,8 @@ GPU_TEST(buffer_uniform, irises_four_blocks_each_read_their_own_buffer)
 
 /* ---------- streamed writes beside ranges a pending draw reads ---------- */
 
-// A write into a buffer the GPU may still read goes straight into memory
-// when no recorded GPU work can see the bytes it changes; otherwise it is
-// done by the GPU after the earlier work (staged) or waits.
+// A write goes straight into memory when no recorded GPU work can see the
+// bytes it changes; otherwise it is staged or waits.
 
 #define SW 32
 #define SH 32
@@ -810,8 +807,8 @@ static void busyPixel(const MGLTestTarget *t, int x, int y, unsigned char out[4]
     free(px);
 }
 
-// The first write after a draw starts the buffer's busy ranges with the
-// whole buffer busy until that draw is done; after glFinish they are exact.
+// After a draw the whole buffer counts as busy until the draw is done; after
+// glFinish the busy ranges are exact.
 static void primeTracking(GLenum target)
 {
     static const unsigned char junk[16] = { 0 };
@@ -962,9 +959,8 @@ GPU_TEST(buffer, a_copy_sees_a_staged_write_and_skips_the_wait_when_none_is_pend
     mgl_target_destroy(&t);
 }
 
-// Draws recorded before the buffer's busy ranges began were not recorded, so
-// the write that starts them leaves the whole buffer busy until those draws
-// are done: a later write into what such a draw reads is still ordered.
+// draws from before tracking began were not recorded, so the whole buffer
+// stays busy until they are done
 GPU_TEST(buffer, bytes_a_draw_read_before_tracking_began_are_written_after_it)
 {
     static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
@@ -1013,9 +1009,8 @@ GPU_TEST(buffer, bytes_a_draw_read_before_tracking_began_are_written_after_it)
     mgl_target_destroy(&t);
 }
 
-// A staged write is widened to whole words, and the bytes it adds on either
-// side are the ones the CPU held when it was recorded. An unsynchronized map
-// that shares such a word must not have its bytes put back by the blit.
+// A staged write is widened to whole words; the blit must not put back bytes
+// an unsynchronized map wrote into the shared word.
 GPU_TEST(buffer, an_unsynchronized_map_next_to_a_staged_write_keeps_its_bytes)
 {
     static const float red[4] = { 1, 0, 0, 1 };
@@ -1050,9 +1045,8 @@ GPU_TEST(buffer, an_unsynchronized_map_next_to_a_staged_write_keeps_its_bytes)
 
     GLuint waits = busyStat(MGL_STAT_GPU_WAITS), commits = busyStat(MGL_STAT_COMMITS);
 
-    // the map sends the staged write and waits for it: one commit, and at
-    // most one wait (a bound: the map commits the buffer and then looks, and
-    // none is counted when it has already completed, which work this small can)
+        // the map sends the staged write and waits: one commit, at most one
+        // counted wait
     m = (unsigned char *)glMapBufferRange(GL_UNIFORM_BUFFER, 258, 1, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
     CHECK(m != NULL);
     if (m)
@@ -1091,8 +1085,7 @@ GPU_TEST(buffer, an_unsynchronized_map_next_to_a_staged_write_keeps_its_bytes)
     mgl_target_destroy(&t);
 }
 
-// A staged write is a pending GPU write of its bytes. A later write of some
-// of them, though no draw reads them, must land after it, not under it.
+// a staged write is a pending GPU write of its bytes, even if no draw reads them
 GPU_TEST(buffer, a_write_over_a_pending_staged_write_lands_after_it)
 {
     static const float red[4] = { 1, 0, 0, 1 }, staged[2] = { 9.0f, 0.0f }, mine = 7.0f;
@@ -1141,10 +1134,9 @@ GPU_TEST(buffer, a_write_over_a_pending_staged_write_lands_after_it)
     mgl_target_destroy(&t);
 }
 
-// Every draw entry point records what it reads. Each one draws reading a
-// uniform range, the range is overwritten before anything is flushed, and
-// the same entry point draws again: the first draw must show the old bytes
-// and the second the new ones.
+// Every draw entry point: a draw, its uniform range overwritten before any
+// flush, then a second draw. The first must show the old bytes, the second the
+// new ones.
 static const char *const kEntryPoints[] = {
     "DrawArrays", "DrawElements", "DrawRangeElements", "DrawArraysInstanced",
     "DrawElementsInstanced", "DrawElementsBaseVertex", "DrawRangeElementsBaseVertex",
@@ -1288,9 +1280,8 @@ GPU_TEST(buffer, every_draw_entry_point_keeps_the_bytes_it_reads_until_it_has_ru
 
 /* ---------- a uniform buffer changed between two draws in one pass ---------- */
 
-// Each draw below covers one half of the target: the left with the first
-// state, the right with the second. A stale binding shows as the right half
-// in the left half's colour.
+// Each draw covers one half of the target; a stale binding shows as the right
+// half in the left half's colour.
 
 static const float UB_RED[4] = { 1, 0, 0, 1 }, UB_GREEN[4] = { 0, 1, 0, 1 };
 
@@ -1404,9 +1395,7 @@ GPU_TEST(buffer_uniform, a_ubo_orphaned_between_draws_reads_the_new_contents)
     }
 }
 
-// glCopyBufferSubData and glCopyNamedBufferSubData into a UBO between two
-// draws: the second reads the copied bytes, whether the block is small enough
-// to go inline or is sent as a buffer.
+// both a block small enough to go inline and one sent as a buffer
 GPU_TEST(buffer_uniform, a_ubo_written_by_a_copy_between_draws_reads_the_copy)
 {
     static const GLsizeiptr sizes[3] = { 16, 1024, 64 * 1024 };
@@ -1477,9 +1466,7 @@ GPU_TEST(buffer_uniform, a_ubo_deleted_and_regenerated_reads_the_new_one)
     ubTeardown(&t, p, vao, vbo);
 }
 
-// A uniform buffer bound with no render pass open, then a dispatch, then a
-// draw: the dispatch takes its own buffers, and the draw still maps the new
-// binding.
+// the dispatch takes its own buffers; the draw must still map the new binding
 GPU_TEST(buffer_uniform, a_ubo_bound_before_a_dispatch_is_read_by_the_next_draw)
 {
     static const char *CS =
@@ -1527,7 +1514,6 @@ GPU_TEST(buffer_uniform, a_ubo_bound_before_a_dispatch_is_read_by_the_next_draw)
     ubTeardown(&t, p, vao, vbo);
 }
 
-// One stage sending the buffer must not hide the new contents from the other.
 GPU_TEST(buffer_uniform, one_small_ubo_read_by_both_stages_updates_both)
 {
     static const char *VS2 =
@@ -1576,12 +1562,9 @@ GPU_TEST(buffer_uniform, one_small_ubo_read_by_both_stages_updates_both)
     mgl_target_destroy(&t);
 }
 
-// The block's binding changed between draws in one pass with nothing else
-// changed: each draw reads the buffer at the binding point the block has then
-// (§7.6.2 / §7.8: the binding is program state used by the next draw). Both
-// buffers are drawn from, and their uploads consumed, before the switches, so
-// no pending upload can make the binder run: the remap alone must. A 16-byte
-// buffer goes inline (setFragmentBytes), a 64 KB one is bound as a buffer.
+// GL 4.6 §7.6.2, §7.8: the binding is program state used by the next draw.
+// Both buffers' uploads are consumed before the switches, so only the remap
+// can rebind. 16 bytes go inline, 64 KB as a buffer.
 GPU_TEST(buffer_uniform, a_block_binding_change_between_draws_reaches_the_next_draw)
 {
     static const char *vs =
@@ -1673,11 +1656,9 @@ GPU_TEST(buffer_uniform, a_block_binding_change_between_draws_reaches_the_next_d
     mgl_target_destroy(&t);
 }
 
-// A fragment stage with more samplers than Metal's 16 reads its textures
-// through a table in a fragment buffer slot; the next program's uniform block
-// in that slot has to be sent again, not taken as still there (§7.6, §5.3.3
-// rule 1). One pass: B, T, B; the last B draw reads its own block. 16 bytes go
-// inline, 64 KB as a buffer.
+// A fragment stage with over 16 samplers reads them through a table in a
+// buffer slot; the next program's block in that slot must be sent again
+// (§7.6, §5.3.3 rule 1). One pass: B, T, B. 16 bytes inline, 64 KB as a buffer.
 GPU_TEST(buffer_uniform, a_texture_table_program_between_two_block_draws_leaves_the_block_alone)
 {
     static const char *vs =
@@ -1778,8 +1759,7 @@ GPU_TEST(buffer_uniform, a_texture_table_program_between_two_block_draws_leaves_
 
 /* ---------- glCopyBufferSubData out of a pending staged write ---------- */
 
-// A draw whose fragment stage reads the uniform block in a long loop: the
-// copy that rewrites the block's bytes waits for that stage.
+// reads the uniform block in a long loop, so a copy into it waits for this stage
 static const char *SLOW_FS_UBO =
     "#version 460 core\n"
     "layout(std140, binding = 0) uniform Colour { vec4 colour; };\n"
@@ -1791,10 +1771,9 @@ static const char *SLOW_FS_UBO =
     "    frag = vec4(a, 0.0, 0.0, 1.0);\n"
     "}\n";
 
-// A 1 MiB uniform buffer bound at [256, 272), red, with exact busy ranges; a
-// draw reads it and green is then written there, staged. With slow set, a
-// slow draw reading the block on a large target of its own goes first. Leaves
-// the program, vertex array and target bound.
+// A 1 MiB uniform buffer, red at [256, 272) and read by a draw, then green
+// written there, staged. With slow set, a slow draw goes first. Leaves the
+// program, vertex array and target bound.
 static GLuint copyStagedSourceAfter(MGLTestTarget *t, GLuint *p, GLuint *vao, GLuint *vbo, int slow)
 {
     static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
@@ -1865,17 +1844,14 @@ GPU_TEST(buffer, a_copy_within_one_buffer_runs_on_the_gpu)
     glBindBuffer(GL_COPY_READ_BUFFER, src);
     glBindBuffer(GL_COPY_WRITE_BUFFER, src);
 
-    // recorded as a blit behind the staged write: nothing is sent and
-    // nothing waited for, which the CPU path would have to do
+        // recorded as a blit behind the staged write: nothing sent or waited for
     waits = busyStat(MGL_STAT_GPU_WAITS);
     commits = busyStat(MGL_STAT_COMMITS);
     glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 256, 8192, 16);
     CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 0);
     CHECK_EQ_UINT(busyStat(MGL_STAT_COMMITS) - commits, 0);
 
-    // the read sends the copy and has its bytes. It waits at most once: none
-    // is counted when the command buffer has already completed by the time
-    // the read looks, which a blit this small can
+        // the read sends the copy; at most one counted wait
     glGetBufferSubData(GL_COPY_READ_BUFFER, 8192, sizeof back, back);
     CHECK_MSG(memcmp(back, green, sizeof back) == 0, "the copy read %g,%g,%g,%g, want green",
               back[0], back[1], back[2], back[3]);
@@ -1911,11 +1887,9 @@ GPU_TEST(buffer, an_unaligned_copy_out_of_a_staged_write_takes_the_cpu_path)
     glBufferData(GL_COPY_WRITE_BUFFER, 64 * 1024, NULL, GL_DYNAMIC_DRAW);
     glBindBuffer(GL_COPY_READ_BUFFER, src);
 
-    // the CPU path sends the staged write and waits for it: one commit, and
-    // at most one wait (none is counted when the command buffer has already
-    // completed by the time it looks). The bytes read back below show that it
-    // waited: the slow draw ahead holds the staged write back, so a copy that
-    // does not wait copies the old red
+        // the CPU path sends the staged write and waits: one commit, at most one
+        // counted wait. The slow draw holds the write back, so a copy that does
+        // not wait copies the old red.
     waits = busyStat(MGL_STAT_GPU_WAITS);
     commits = busyStat(MGL_STAT_COMMITS);
     glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 258, 2, 6);
@@ -1968,8 +1942,8 @@ GPU_TEST(buffer, a_copy_into_a_small_buffer_out_of_a_staged_write_takes_the_cpu_
     copyStagedFree(&t, p, vao, vbo, src);
 }
 
-// A persistent mapping is rewritten through its pointer without fences in
-// rings; a copy out of it takes the bytes it holds when the copy is made.
+// persistent mappings are rewritten in rings without fences, so the copy takes
+// the bytes as they are when it is made
 GPU_TEST(buffer, a_copy_out_of_a_persistent_buffer_stays_immediate)
 {
     static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 }, blue[4] = { 0, 0, 1, 1 };
@@ -2025,10 +1999,9 @@ GPU_TEST(buffer, a_copy_out_of_a_persistent_buffer_stays_immediate)
 
 /* ---------- a block with nothing (or too little) bound still draws ---------- */
 
-// GL 4.6 §7.6.3: a block whose binding point holds no buffer, or one smaller
-// than UNIFORM_BLOCK_DATA_SIZE, gives undefined values (§6.4), not an error,
-// and the draw still happens. These shaders read the block in both stages but
-// write a colour that does not depend on what they read.
+// GL 4.6 §7.6.3: a block with no buffer, or one smaller than
+// UNIFORM_BLOCK_DATA_SIZE, gives undefined values, not an error. The colour
+// these shaders write does not depend on the block.
 static const char *UNBOUND_UBO_VS =
     "#version 460 core\n"
     "layout(location = 0) in vec2 p;\n"
@@ -2076,7 +2049,6 @@ GPU_TEST(buffer_uniform, a_draw_whose_blocks_have_too_small_buffers_still_draws)
     glDeleteProgram(prog);
 }
 
-// Binding a buffer after draws that had none goes back to reading it
 GPU_TEST(buffer_uniform, a_block_bound_after_unbound_draws_is_read)
 {
     static const char *fs =
@@ -2104,9 +2076,7 @@ GPU_TEST(buffer_uniform, a_block_bound_after_unbound_draws_is_read)
     glDeleteProgram(prog);
 }
 
-// glDeleteBuffers unbinds the buffer from every binding point of this context
-// (§5.1.2): the block then has nothing bound, which is still no reason to drop
-// the next draw
+// glDeleteBuffers unbinds the buffer from every binding point (§5.1.2)
 GPU_TEST(buffer_uniform, a_draw_after_its_block_buffer_is_deleted_still_draws)
 {
     static const char *fs =

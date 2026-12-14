@@ -1367,16 +1367,10 @@ GPU_TEST(image_store, multisampled_images_keep_each_sample)
     glDeleteProgram(pl);
 }
 
-// An imageBuffer unit with nothing valid on it, empty or holding a buffer
-// texture with no buffer, gets a stand-in texture buffer. The page checks
-// that make such a unit load zero and drop stores (GL 4.6 §8.26) are not
-// made for buffer images, so the stand-in takes the stores; it was one
-// stand-in for every program, and another program's empty unit loaded them.
-// Each binding now gets a zeroed one that no recorded work uses: a stand-in
-// is reused once its command buffer is done, zeroed again. The glFinish
-// between the two programs makes the writer's free for the reader, so this
-// fails without the zeroing too. (A store is still visible to loads of the
-// same unit until it is bound again: a known limit.)
+// An empty imageBuffer unit gets a stand-in buffer texture. Page checks are
+// not made for buffer images, so each binding gets its own zeroed stand-in.
+// The glFinish frees the writer's stand-in for the reader, so this also
+// checks the zeroing. (A store stays visible to the same unit until rebound.)
 GPU_TEST(image_store, an_empty_image_buffer_unit_does_not_load_another_programs_stores)
 {
     static const char *writer =
@@ -1433,13 +1427,7 @@ GPU_TEST(image_store, an_empty_image_buffer_unit_does_not_load_another_programs_
     glDeleteProgram(pr);
 }
 
-// The stand-ins above are kept in the order they were bound and reused from
-// the oldest, and a context keeps at most 16 of a kind; past that a binding's
-// stand-in goes with its command buffer. Every bind used to look through all
-// of them, and inside one command buffer, where none is free, each made
-// another that was kept: 20,000 dispatches cost 214 us each and kept 20,000.
-// 2,000 dispatches to an empty unit in one command buffer keep at most 16,
-// and once they are done the next ones reuse those and make none.
+// A context keeps at most 16 stand-ins of a kind, reused oldest first.
 GPU_TEST(image_store, dispatches_to_an_empty_image_buffer_unit_keep_a_bounded_number_of_stand_ins)
 {
     static const char *cs =
@@ -1691,8 +1679,7 @@ GPU_TEST(image_store, a_texture_made_before_its_first_image_binding_can_be_writt
 }
 
 // GL 4.6 §8.26: an image unit with nothing valid bound loads zero and ignores
-// stores; the draw still happens. (Only RGB is checked: the page guard that
-// does this gives an integer load alpha 1.)
+// stores. Only RGB is checked: an integer load gets alpha 1.
 GPU_TEST(image_store, a_draw_with_unbound_image_units_still_draws)
 {
     static const char *vs =
@@ -1726,12 +1713,9 @@ GPU_TEST(image_store, a_draw_with_unbound_image_units_still_draws)
     glDeleteProgram(prog);
 }
 
-// One program, one target, one vertex array: only the image unit changes
-// between the draws, from a texture to nothing and back. A stage is compiled
-// without its page checks while every unit it uses holds a valid texture, and
-// with them once one does not (GL 4.6 §8.26: loads zero, stores ignored), so
-// the second draw must switch functions with no other state asking for a new
-// pipeline, and the third switch back.
+// Only the image unit changes between the draws, so the stage must switch to
+// its page-checked function and back with no other state asking for a new
+// pipeline (GL 4.6 §8.26).
 GPU_TEST(image_store, one_program_follows_its_unit_from_bound_to_unbound_and_back)
 {
     static const char *vs =
@@ -1768,8 +1752,7 @@ GPU_TEST(image_store, one_program_follows_its_unit_from_bound_to_unbound_and_bac
     vao = mgl_fullscreen_quad(&vbo);
     glUseProgram(prog);
 
-    // a third of the target each, in one pass, read back once at the end:
-    // nothing but the unit changes from one draw to the next
+        // a third of the target each, in one pass, read back once at the end
     for (int k = 0; k < 3; k++)
     {
         glViewport(k * 4, 0, 4, 4);
@@ -1798,14 +1781,9 @@ GPU_TEST(image_store, one_program_follows_its_unit_from_bound_to_unbound_and_bac
     mgl_target_destroy(&t);
 }
 
-// The same, but the unit keeps its texture: the texture's base level moves
-// past its only level, which leaves it incomplete, so the unit is invalid
-// (GL 4.6 §8.26), and back. A texture parameter raises DIRTY_TEX alone, and
-// within one pass nothing else is dirty, so this is what DIRTY_TEX in the
-// page-check selector's dirty set (kFnSelectors) is for: without it the
-// second draw keeps the unchecked function and loads its own store back.
-// Mutable storage: an immutable texture clamps its base level and stays
-// complete.
+// The texture's base level moves past its only level, leaving it incomplete
+// and the unit invalid (GL 4.6 §8.26). DIRTY_TEX alone must pick the checked
+// function. Mutable storage: an immutable texture clamps its base level.
 GPU_TEST(image_store, one_program_follows_a_texture_made_incomplete_between_draws)
 {
     static const char *vs =
@@ -1843,8 +1821,7 @@ GPU_TEST(image_store, one_program_follows_a_texture_made_incomplete_between_draw
     glUseProgram(prog);
     glBindImageTexture(1, tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
 
-    // a third of the target each, in one pass, read back once at the end:
-    // nothing but the texture's base level changes from one draw to the next
+        // a third of the target each, in one pass, read back once at the end
     for (int k = 0; k < 3; k++)
     {
         glViewport(k * 4, 0, 4, 4);
@@ -1874,13 +1851,9 @@ GPU_TEST(image_store, one_program_follows_a_texture_made_incomplete_between_draw
     mgl_target_destroy(&t);
 }
 
-// GL 4.6 §8.26: an access is invalid (loads zero, stores do nothing) if the
-// unit's level is past the texture's maximum level, or one layer of a layered
-// texture is bound and it does not exist. glBindImageTexture takes both (only
-// negative values are errors). They were clamped to the last level and layer,
-// so the unit read and wrote a texel of the texture. A two-layer, one-level
-// 2D array texture: layer 1, then layer 5, then layer 0 of level 2, a third
-// of the target each, in one pass.
+// GL 4.6 §8.26: a level past the texture's maximum, or a missing layer, makes
+// the unit invalid; glBindImageTexture only refuses negative values. Layer 1,
+// then layer 5, then layer 0 of level 2 of a two-layer, one-level 2D array.
 GPU_TEST(image_store, a_unit_naming_a_level_or_layer_the_texture_lacks_is_invalid)
 {
     static const char *vs =
@@ -1960,10 +1933,8 @@ GPU_TEST(image_store, a_unit_naming_a_level_or_layer_the_texture_lacks_is_invali
     mgl_target_destroy(&t);
 }
 
-// GL 4.6 8.14.3: an immutable-format texture's base level is clamped to its
-// last level, so a three-level texture with BASE_LEVEL 10 is complete, and an
-// image unit naming level 2 (the clamped base) is valid. It was judged
-// incomplete before the clamp was reached, and the unit loaded zero.
+// GL 4.6 8.14.3: an immutable texture clamps its base level to its last level,
+// so BASE_LEVEL 10 on three levels is complete and level 2 is valid.
 GPU_TEST(image_store, an_immutable_base_level_past_the_last_level_is_clamped_for_an_image_unit)
 {
     static const char *vs =
@@ -2021,15 +1992,8 @@ GPU_TEST(image_store, an_immutable_base_level_past_the_last_level_is_clamped_for
     mgl_target_destroy(&t);
 }
 
-// Which stages take their page-checked function is worked out again only when
-// the program, a texture or an image unit changed (the dirty bits). A dispatch
-// takes those bits from the next draw, and a draw from the next dispatch, so
-// each leaves the other a note. Draws and a kernel of one program pipeline,
-// with a unit emptied and bound again between them: each must follow it.
-// As a test of the notes this is a guard. Going from draw to dispatch changes
-// the current program today, even within one pipeline (each side has a merged
-// program of its own), which sets DIRTY_PROGRAM, so it passes without them
-// too. It fails if the selection is wrong (MGL_TEST_PAGE_CHECKS_OFF).
+// A dispatch and a draw each leave the other a note of changed page-check
+// state. A guard: draw to dispatch also changes the current program today.
 GPU_TEST(image_store, draws_and_dispatches_of_one_pipeline_follow_a_unit_emptied_between_them)
 {
     static const char *vs =
@@ -2139,12 +2103,9 @@ GPU_TEST(image_store, draws_and_dispatches_of_one_pipeline_follow_a_unit_emptied
     mgl_target_destroy(&t);
 }
 
-// The same in a later stage, which MooGL runs through other paths: a geometry
-// stage and the vertex stage under it (the geometry emulation, whose
-// pipelines are keyed by a string), an evaluation stage (drawn by the
-// tessellator) and a control stage (a compute kernel). The stage stores 9
-// through unit 0, loads it back, and writes what it loaded through unit 1,
-// which always holds a texture: 9 while unit 0 holds one, 0 when it is empty.
+// Later stages, which run through other paths: geometry and the vertex stage
+// under it, evaluation (tessellator) and control (a compute kernel). The stage
+// stores 9 through unit 0 and writes what it loads back through unit 1.
 #define UNIT_SWITCH_OPS \
     "    imageStore(img, ivec2(0), ivec4(9));\n" \
     "    imageStore(res, ivec2(0), ivec4(imageLoad(img, ivec2(0)).x));\n"
@@ -2267,17 +2228,10 @@ GPU_TEST(image_store, later_stages_follow_their_unit_from_bound_to_unbound_and_b
 
 // ---- runs left out because their page-checked form cannot be compiled ----
 
-// An empty unit takes the page checks (GL 4.6 core 8.26: loads read zero,
-// stores do nothing); with that form failing, a run is left out rather than
-// run plain. The run after a left-out one, with nothing changed between them
-// (or only the viewport), ran with the plain pipeline bound before: nothing
-// brought it back to the selection and the failed lookup. A draw that ran
-// shows in its column of the target (each draw has one), a dispatch in a
-// count; the draws' fragment stage writes no buffer, which would raise state
-// of its own on every draw and hide the hole. A dispatch asks for its
-// function on every run, so the dispatch cases are a guard. Each case has a
-// source of its own (a program built from the same source shares the
-// variants made before).
+// With the page-checked form failing, a run on an empty unit is left out, and
+// so is the run after it with nothing (or only the viewport) changed. A draw
+// shows in its own column, a dispatch in a count. Each case has its own source
+// so no variants are shared.
 enum { LO_DRAWS, LO_VIEWPORT, LO_MULTI, LO_DISPATCHES };
 
 static void leftOutRuns(int fail, int shape, bool warm)
@@ -2291,7 +2245,6 @@ static void leftOutRuns(int fail, int shape, bool warm)
     GLuint prog, buf = 0, green, vao = 0, vbo = 0, n0 = 0, n1 = 0;
     MGLTestTarget t;
     bool compute = shape == LO_DISPATCHES;
-    // a source of its own for each case
     int tag = fail * 100 + shape * 10 + warm;
 
     if (compute)

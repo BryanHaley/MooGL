@@ -348,9 +348,7 @@ GPU_TEST(clear_texture, a_clear_ignores_the_unpack_state)
     glDeleteTextures(1, &tex);
 }
 
-// A texture being sampled, cleared between two draws in one pass by
-// glClearTexImage on a format the GPU clear does not take (packed depth and
-// stencil, cleared in the CPU copy): the second draw samples the cleared value.
+// Packed depth-stencil is cleared in the CPU copy, between two draws in one pass.
 GPU_TEST(clear_texture, a_clear_between_draws_reaches_the_next_draw)
 {
     static const char *vs =
@@ -412,9 +410,7 @@ GPU_TEST(clear_texture, a_clear_between_draws_reaches_the_next_draw)
     mgl_target_destroy(&t);
 }
 
-/* glClearTexSubImage of the image a dispatch, a draw, a clear or a fence was
-   working on, with its encoder still open: the white 2x2 at 6,6 lands on top
-   of that work. */
+/* the white 2x2 at 6,6 lands on top of the open work */
 GPU_TEST(clear_texture, clears_after_work_left_open)
 {
     int how = mgl_open_work_child("clear_texture.clears_after_work_left_open");

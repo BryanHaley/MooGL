@@ -103,8 +103,7 @@ static const char *COLOUR =
     "uniform vec4 c;\n"
     "out vec4 o;void main(){o=c;}\n";
 
-// Stencil operations, then only the reference, changed between draws of one
-// pass: each draw is tested with its own.
+// Stencil ops, then only the reference, changed between draws of one pass.
 GPU_TEST(stencil_ops, stencil_op_and_reference_changed_between_draws_in_one_pass)
 {
     char err[1024] = { 0 };
@@ -173,8 +172,6 @@ GPU_TEST(stencil_ops, stencil_op_and_reference_changed_between_draws_in_one_pass
     mgl_target_destroy(&t);
 }
 
-// The stencil test switched on after a glFlush ended the pass applies to the
-// next draw.
 GPU_TEST(stencil_ops, stencil_test_enabled_after_a_new_pass_applies)
 {
     char err[1024] = { 0 };
@@ -233,8 +230,7 @@ GPU_TEST(stencil_ops, stencil_test_enabled_after_a_new_pass_applies)
     mgl_target_destroy(&t);
 }
 
-// A setter called with the value it already holds returns before storing,
-// but a bad argument still has to raise its error first and leave the state.
+// A setter given the value it holds still raises errors for bad arguments.
 GPU_TEST(stencil_ops, a_no_op_setter_still_raises_its_error)
 {
     GLint v = 0;

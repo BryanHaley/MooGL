@@ -60,9 +60,8 @@ GPU_TEST(texture_storage, create_textures_creates_1D_and_3D)
     glDeleteTextures(1, &t3d);
 }
 
-// GL 4.6 8.19: storage of more levels than the largest dimension has is
-// INVALID_OPERATION, and leaves the texture without storage. An array's layer
-// count does not add levels.
+// Too many levels for the size is INVALID_OPERATION and leaves no storage.
+// Array layers do not count toward the size.
 GPU_TEST(texture_storage, storage_refuses_more_levels_than_the_size_has)
 {
     GLuint t[6];
@@ -94,7 +93,7 @@ GPU_TEST(texture_storage, storage_refuses_more_levels_than_the_size_has)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
     glBindTexture(GL_TEXTURE_2D, 0);
 
-    // each refusal left the texture as it was: still without immutable storage
+    // still without immutable storage
     for (int i = 0; i < 5; i++)
     {
         fixed = -1;
@@ -102,7 +101,7 @@ GPU_TEST(texture_storage, storage_refuses_more_levels_than_the_size_has)
         CHECK_MSG(fixed == GL_FALSE, "texture %d reports immutable format %d after a refused storage call", i, fixed);
     }
 
-    // and exactly as many levels as the size has is accepted
+    // exactly as many levels as the size has is accepted
     glTextureStorage2D(t[2], 5, GL_RGBA8, 8, 16);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
     glTextureStorage3D(t[3], 6, GL_RGBA8, 8, 16, 32);
@@ -1449,7 +1448,6 @@ static void uploadRgbaAt(int x, int y, GLubyte out[4])
     glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
 }
 
-// An upload into a texture a waiting glClear is for lands after that clear
 GPU_TEST(texture_storage, an_upload_into_an_attachment_comes_after_a_waiting_clear)
 {
     GLuint t, fbo;
@@ -1484,8 +1482,7 @@ GPU_TEST(texture_storage, an_upload_into_an_attachment_comes_after_a_waiting_cle
     glDeleteTextures(1, &t);
 }
 
-// Draws before glTexSubImage2D see the old texels and draws after it the new,
-// with no glFinish between them, upload after upload
+// Draws before the upload see the old texels and draws after it the new, with no glFinish.
 GPU_TEST(texture_storage, an_upload_between_two_draws_sampling_the_texture)
 {
     MGLTestTarget tg;
@@ -1557,9 +1554,7 @@ GPU_TEST(texture_storage, an_upload_between_two_draws_sampling_the_texture)
     mgl_target_destroy(&tg);
 }
 
-/* glGenerateMipmap of the image a dispatch, a draw, a clear or a fence was
-   working on, with its encoder still open: level 1 is level 0 halved, so
-   the clear's 2x2 corner is its corner texel. */
+/* level 1 is level 0 halved, so the clear's 2x2 corner is its corner texel */
 GPU_TEST(texture_storage, generate_mipmap_after_work_left_open)
 {
     int how = mgl_open_work_child("texture_storage.generate_mipmap_after_work_left_open");
@@ -1609,14 +1604,12 @@ GPU_TEST(texture_storage, generate_mipmap_after_work_left_open)
 }
 
 // ---------------------------------------------------------------------------
-// Levels of a size the chain does not have (GL 4.6 section 8.17): legal in a
-// mutable texture, kept as given, and the texture is mipmap-incomplete until
-// the chain agrees with them.
+// Levels of the wrong size for the mip chain: legal, kept as given, and the
+// texture is incomplete until the chain agrees (GL 4.6 8.17).
 
 static GLubyte oddPixels[16 * 16 * 16 * 4];
 
-// w x w (x layers, or x w for 3D) RGBA8 of one red value, every face of a
-// cube; through an unpack buffer when pbo is set
+// one red value on every texel and cube face; through an unpack buffer when pbo is set
 static void oddLevel(GLenum target, GLint level, int w, int layers, GLubyte red, GLuint pbo)
 {
     int d = target == GL_TEXTURE_3D ? w : target == GL_TEXTURE_2D_ARRAY ? layers : 1;
@@ -1672,9 +1665,7 @@ static float oddSample(GLenum target, GLuint tex, int lod)
 
 static const GLenum oddTargets[4] = { GL_TEXTURE_2D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_2D_ARRAY, GL_TEXTURE_3D };
 
-// A loader that gives a texture new levels smallest first: until level 0
-// arrives each one is the wrong size for the old chain, or past its end.
-// None of them may be lost.
+// Levels given smallest first are each the wrong size until level 0 arrives; none may be lost.
 GPU_TEST(texture_storage, levels_given_smallest_first_at_a_new_size_are_all_kept)
 {
     GLuint pbo;
@@ -1713,8 +1704,6 @@ GPU_TEST(texture_storage, levels_given_smallest_first_at_a_new_size_are_all_kept
     glDeleteBuffers(1, &pbo);
 }
 
-// A level of the wrong size keeps what it is given and what is written into
-// it afterwards, and reads back at its own size.
 GPU_TEST(texture_storage, a_level_of_the_wrong_size_keeps_its_texels_and_sub_images)
 {
     static GLubyte got[6 * 6 * 6 * 4];
@@ -1815,9 +1804,7 @@ GPU_TEST(texture_storage, a_level_of_the_wrong_size_keeps_its_texels_and_sub_ima
     glDeleteBuffers(1, &pbo);
 }
 
-// GL 4.6 section 11.1.3.5: an incomplete texture samples as (0, 0, 0, 1).
-// Once level 0 is given again at the size that makes level 1 fit, the
-// texture is complete and level 1 samples what it was given.
+// Incomplete samples as (0, 0, 0, 1) until a new level 0 makes level 1 fit.
 GPU_TEST(texture_storage, a_wrong_size_level_samples_zero_until_the_chain_agrees_with_it)
 {
     for (int t = 0; t < 4; t++)
@@ -1882,7 +1869,7 @@ GPU_TEST(texture_storage, a_wrong_size_level_samples_zero_until_the_chain_agrees
     }
 }
 
-// Commits n command buffers that fail as after a GPU hang, and checks they went
+// commits n command buffers that fail like a GPU hang
 static void failCommandBuffers(int n)
 {
     int sent = mgl_fail_command_buffers(n, 0);
@@ -1890,11 +1877,7 @@ static void failCommandBuffers(int n)
     CHECK_MSG(sent >= n, "%d command buffers committed, want %d", sent, n);
 }
 
-// A command buffer that fails says nothing about memory. After three failed
-// in a row, texture creation was refused for 15 seconds and glTexStorage3D
-// answered GL_OUT_OF_MEMORY, which ended conformance runs: the system kills
-// the long vertex-stage loop of KHR-GL46.texture_cube_map_array.image_op_*
-// as a GPU hang now and then, and ignores the next few submissions.
+// Failed command buffers say nothing about memory: texture storage still works after them.
 GPU_TEST(texture_storage, storage_after_failed_command_buffers)
 {
     enum { W = 32, LF = 6, N = W * W * 4 * LF };

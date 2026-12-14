@@ -4,74 +4,15 @@
  * bench_viewpoint.c
  * MGL
  *
- * viewpoint_like_2560: one frame shaped like a real frame of Project Zomboid
- * with the Viewpoint mod, at 2560x1600, for the GPU time of a whole frame.
+ * viewpoint_like_2560: one frame shaped like a GL trace (MGL_DEBUG_FRAMES)
+ * of Project Zomboid with the Viewpoint mod, at 2560x1600, for the GPU time
+ * of a whole frame: 1,379 draws, 25 clears, one blit, a swap. Passes are
+ * named after the trace's framebuffer numbers. Target formats and draw
+ * counts come from the trace; what each draw covers, the shaders and the
+ * texture contents are guesses.
  *
- * Taken from the GL call trace (MGL_DEBUG_FRAMES) of frame 1762 of the game at
- * 1920x1200, with its "... N times" lines expanded (N is the total count, the
- * printed line included): 1,379 draws, 25 clears, one blit, a swap. Per
- * framebuffer, in frame order, the trace and what is done here:
- *
- *  fbo  trace                                          here
- *  7    clear C+Z, clear S; 127 draws, all blended     the same counts and order,
- *       SRC_ALPHA/1-SRC_ALPHA, no depth test: 47,      12 of the 119 plain sprites
- *       then 1 alpha-tested with colour mask 0000,     untextured; the masked draw
- *       then 3 alpha-tested, clear Z+S, 17, the same   writes stencil and the 3
- *       1 + 3 again, clear Z+S, 55                     after it test it (a guess)
- *  2    scissored clear C+Z+S                          the same
- *  36   1 draw                                         a 4-tap post draw
- *  103  clear C; 1 blended ONE/1-SRC_ALPHA, 1 not      the same
- *  106  clear C; 4 blended ONE/1-SRC_ALPHA             the same
- *  44   1 depth-tested draw, 2048x2048                 the same, depth only
- *  112  clear Z; 372 depth-tested draws, 256x256       the same, depth only
- *  77   clear C+Z+S; 301 depth-tested draws            floor + 300 quads, 4 MRT + D24S8
- *  114  1 depth-tested draw at 0,448 32x32, then 11    a 32x512 target (a guess), the
- *       scissored colour clears                        same draw and clears
- *  115  clear C; 1 blended draw, 1024x1024             the same
- *  116  clear Z; 1 depth-tested draw, 384x384          the same
- *  77   6 more draws                                   the same
- *  117  1 draw, 128x72                                 the same
- *  77   22 more draws                                  the same
- *  118  1 depth-tested draw, 1x1                       the same
- *  142  1 draw; then the blit of 78 to 140 (the        the same: the blit copies the
- *       previous frame's composite, before 78 draws)   previous frame's 78
- *  132-139, 141  1 draw each                           the depth pyramid, then 141
- *  42 41 37 39 40 38, 89, 87  1 draw each              sky tables, clouds
- *  79   2 draws                                        sky, then lighting
- *  83   clear Z+S; 1 draw with colour mask 0000 and    its own colour and D24S8; the
- *       no depth test reading the main depth, then     masked draw marks stencil where
- *       79 depth-tested opaque draws (14, 46, 19),     the main depth is not sky and the
- *       1 depth-tested ONE/ONE draw                    14 test it (a guess)
- *  82   232 depth-tested ONE/ONE draws, no clear: 229  the lit image (79's) and the
- *       with the G-buffer's vertex layout, 2           main depth: the G-buffer's own
- *       attributeless, 1 model                         229 quads again, 2 full-screen,
- *                                                      1 quad; a light shader of 8 taps
- *  78   1 draw blended 1-SRC_ALPHA/SRC_ALPHA           the same
- *  97-101, 100-97  1 draw each; going up ONE/ONE       the same
- *  144, 90, 92  1 draw each                            the same
- *  2    1 draw, then 1 scissored ONE/CONSTANT_COLOR    the same
- *  0    1 draw (the 2048x2048 scene), 2 scissored      the same; the last draw a small
- *       clears, 188 blended scissored draws, 1         quad (a guess)
- *       blended ONE/1-SRC_ALPHA draw
- *
- * Also from the trace: the formats of the G-buffer's images, read from the
- * textures later passes sample (uAlbedo RGBA8, uNormal RGB10_A2, uEngineLight
- * RGBA8, uVelocity RGBA16F, uMainDepth DEPTH24_STENCIL8), and of the other
- * targets the same way (uColor R11F_G11F_B10F, the bloom chain
- * R11F_G11F_B10F, the depth pyramid R32F, the lamp shadow DEPTH16, the
- * cascades DEPTH24); a target never sampled is RGBA8. Screen-sized targets are
- * scaled from 1920x1200 to 2560x1600 (x4/3), the fixed-size ones are not.
- *
- * Not in the trace, so chosen (guesses): what each draw covers (the trace has
- * no vertex positions), stencil and depth-write state, the shaders (the
- * game's are heavier: Viewpoint's light pass 82 samples 13 textures, here 8;
- * post passes take 4-8 taps), and the textures' contents. Coverage: the 2D
- * sprites on 7 about 1/12 of the screen each (10x the screen in all); the
- * G-buffer a full-screen floor and 300 quads covering about 4x the screen;
- * the 83 draws about 1/20 each; UI quads small.
- *
- * Known pixels, checked by verify: a 32-pixel strip down the left edge of
- * every screen-sized target is kept clear of the random quads.
+ * Known pixels, checked by verify, in a 32-pixel strip down the left edge of
+ * every screen-sized target that the random quads stay out of:
  *   - 7: an alpha-tested sprite whose left texel has alpha 0.25 and right 1.0:
  *     the left half is discarded (0,0,0,0), the right one is 255,128,0,255;
  *   - 7: a red masked draw marks stencil on a cell, a green stencil-tested
@@ -81,9 +22,6 @@
  *     bottom 32x32, and each of 82's two full-screen draws adds (0.125, 0.25,
  *     0.0625) there: 0.5, 0.75, 0.375 once the additive pass is done;
  *   - 2: the composite drew over all of it (alpha not 0).
- *
- * The frame ends in MGLswapBuffers on a 2560x1600 headless default
- * framebuffer, then the runner's glFlush and glFinish.
  */
 
 #include <math.h>
@@ -219,9 +157,7 @@ static const char *VP_FS_MARK =
     "in vec4 v_col;\n"
     "void main() { if (texture(t0, v_uv).r >= 1.0) discard; }\n";
 
-// 82's lights, added onto the lit image: the G-buffer, the light atlas, the
-// shadow cascade and lamp shadows, and four more inputs; a known value in the
-// bottom-left 32x32
+// 82's lights, added onto the lit image; a known value in the bottom-left 32x32
 static const char *VP_FS_LIGHT =
     "#version 460 core\n"
     "uniform sampler2D uAlbedo;\n"
@@ -988,6 +924,5 @@ const BenchScenario bench_viewpoint_like_2560 = {
     "bloom, 190 UI draws, swap",
     vp_setup, vp_frame, vp_verify, vp_teardown, NULL, NULL,
     VW, VH,
-    // the game's alpha test (glAlphaFunc)
     .needs_compat = 1,
 };

@@ -680,8 +680,7 @@ TEST(convert, packed_bgra_upload_keeps_channel_order)
     CHECK_EQ_UINT(0xAA, out[3]);    /* alpha */
 }
 
-/* GL 4.6 compatibility 8.4.4.4: luminance unpacks to grey, L in each of R, G
-   and B. Into an RGBA8 texture it came out red: only R took L. */
+/* GL 4.6 compatibility 8.4.4.4: L goes into each of R, G and B. */
 TEST(convert, luminance_upload_is_grey)
 {
     GLubyte l = 0x40, la[2] = { 0x40, 0x80 };

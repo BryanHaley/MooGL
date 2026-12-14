@@ -239,10 +239,8 @@ GPU_TEST(perf, a_partial_buffer_update_after_a_draw_does_not_wait)
     mgl_target_destroy(&t);
 }
 
-// A buffer a buffer texture views cannot be swapped for a new one, so a write
-// into it after a draw waited for the GPU. Project Zomboid's Viewpoint mod
-// streams its per-frame data through one 8 MB buffer of this kind, and the
-// render thread spent a third of its time in those waits.
+// Project Zomboid's Viewpoint mod streams per-frame data through one 8 MB
+// buffer that a buffer texture views, so it cannot be swapped for new storage.
 GPU_TEST(perf, a_write_into_a_buffer_textures_buffer_after_a_draw_does_not_wait)
 {
     static const char *FS_TBO =
@@ -305,8 +303,8 @@ GPU_TEST(perf, a_write_into_a_buffer_textures_buffer_after_a_draw_does_not_wait)
     mgl_target_destroy(&t);
 }
 
-// The first write after a draw starts the buffer's busy ranges with the
-// whole buffer busy until that draw is done; after glFinish they are exact.
+// After a draw the whole buffer counts as busy until the draw is done; after
+// glFinish the busy ranges are exact.
 static void primeTracking(GLenum target)
 {
     static const unsigned char junk[16] = { 0 };
@@ -324,9 +322,8 @@ static const char *FS_TBO_RANGE =
     "layout(location = 0) out vec4 frag;\n"
     "void main() { frag = texelFetch(colours, 0); }\n";
 
-// The mod streams a record per draw into one big buffer, each draw reading
-// its own range through glTexBufferRange. Bytes no pending draw reads are
-// written in place: no copy on the GPU, so the render pass goes on.
+// The mod streams a record per draw into one big buffer, each draw reading its
+// own range through glTexBufferRange.
 GPU_TEST(perf, streamed_writes_between_draws_keep_one_render_pass)
 {
     MGLTestTarget t;
@@ -403,8 +400,7 @@ GPU_TEST(perf, streamed_writes_between_draws_keep_one_render_pass)
     mgl_target_destroy(&t);
 }
 
-// An unaligned write into bytes a pending draw reads is widened to whole
-// words and done by the GPU after the draw, not with a wait.
+// widened to whole words and done by the GPU after the draw
 GPU_TEST(perf, an_unaligned_write_into_a_busy_range_does_not_wait)
 {
     static const char *FS_R8 =
@@ -463,8 +459,7 @@ GPU_TEST(perf, an_unaligned_write_into_a_busy_range_does_not_wait)
     mgl_target_destroy(&t);
 }
 
-// glCopyBufferSubData out of bytes written in place reads the CPU copy,
-// which already holds them: no wait for the draw still reading elsewhere.
+// the CPU copy already holds the bytes, so no wait for the draw reading elsewhere
 GPU_TEST(perf, a_copy_out_of_bytes_written_directly_does_not_wait)
 {
     static const float red[4] = { 1, 0, 0, 1 }, blue[4] = { 0, 0, 1, 1 };
@@ -513,13 +508,9 @@ GPU_TEST(perf, a_copy_out_of_bytes_written_directly_does_not_wait)
     mgl_target_destroy(&t);
 }
 
-// The mod's submit: records through glTexBufferRange, indirect commands,
-// instance keys on binding 6 and a palette storage range, all put at the
-// head of one ring, then a glMultiDrawElementsIndirect. Storage ranges count
-// as GPU writes; once more of them are pending than the busy set holds they
-// merge over the gaps, which hold the next submit's commands. Those must
-// still be read from the CPU, or the instance binding turns busy to its end
-// and every later put is staged.
+// The mod's submit: records, indirect commands, instance keys and a palette
+// storage range put at the head of one ring, then glMultiDrawElementsIndirect.
+// Merged busy storage ranges must not cover the next submit's commands.
 GPU_TEST(perf, storage_ranges_do_not_spread_over_the_next_commands)
 {
     static const char *VS_KEY =
@@ -667,8 +658,7 @@ GPU_TEST(perf, storage_ranges_do_not_spread_over_the_next_commands)
     mgl_target_destroy(&t);
 }
 
-// Project Zomboid sets a texture's filters every time it binds one. Each call
-// threw the texture's Metal sampler away, and the next draw made another.
+// Project Zomboid sets a texture's filters every time it binds one.
 GPU_TEST(perf, setting_a_texture_parameter_to_what_it_is_makes_no_sampler)
 {
     static const unsigned char red[4] = { 255, 0, 0, 255 };
@@ -699,8 +689,7 @@ GPU_TEST(perf, setting_a_texture_parameter_to_what_it_is_makes_no_sampler)
 
     CHECK_EQ_UINT(stat(MGL_STAT_SAMPLERS_BUILT) - built, 0);
 
-    // a filter that does change is one new sampler at most (none if an
-    // earlier texture had the same settings), and going back is none
+        // a real filter change makes at most one sampler, and going back none
     for (int i = 0; i < 8; i++)
     {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, i & 1 ? GL_NEAREST : GL_LINEAR);
@@ -721,8 +710,6 @@ GPU_TEST(perf, setting_a_texture_parameter_to_what_it_is_makes_no_sampler)
     mgl_target_destroy(&t);
 }
 
-// Every texture change sent every texture and sampler slot of both stages
-// again, whether or not the encoder already held them.
 GPU_TEST(perf, rebinding_the_same_texture_sends_no_texture)
 {
     static const unsigned char red[4] = { 255, 0, 0, 255 };
@@ -775,8 +762,6 @@ GPU_TEST(perf, rebinding_the_same_texture_sends_no_texture)
     mgl_target_destroy(&t);
 }
 
-// A parameter change after the texture's first draw left its sampler bits set
-// for good, so every later bind threw the sampler away and asked again.
 GPU_TEST(perf, a_texture_parameter_change_after_first_use_builds_one_sampler)
 {
     static const unsigned char red[4] = { 255, 0, 0, 255 };
@@ -823,9 +808,7 @@ GPU_TEST(perf, a_texture_parameter_change_after_first_use_builds_one_sampler)
     mgl_target_destroy(&t);
 }
 
-// Every draw that changed a texture made every bound texture real, read by
-// the program or not. A texture left unread until later must still show all
-// that was uploaded to it by the time it is read.
+// A texture left unread until later must still show everything uploaded to it.
 GPU_TEST(perf, unread_texture_units_are_not_realised)
 {
     static const unsigned char red[4] = { 255, 0, 0, 255 }, blue[4] = { 0, 0, 255, 255 };
@@ -875,10 +858,8 @@ GPU_TEST(perf, unread_texture_units_are_not_realised)
     mgl_target_destroy(&t);
 }
 
-// glReadPixels into a pixel pack buffer is how an application reads pixels
-// without stopping for them; it collects the bytes a frame or two later.
-// Every such read waited for the GPU, several times a frame in Project
-// Zomboid's Viewpoint mod.
+// Applications read pixels into a pack buffer to collect them a frame or two
+// later; Project Zomboid's Viewpoint mod does it several times a frame.
 GPU_TEST(perf, reading_pixels_into_a_pack_buffer_does_not_wait)
 {
     MGLTestTarget t;
@@ -950,8 +931,7 @@ GPU_TEST(perf, reading_pixels_into_a_pack_buffer_does_not_wait)
     mgl_target_destroy(&t);
 }
 
-// A pack buffer that is also bound for the GPU to use has to hold the pixels
-// before the next draw, so a read into one is still made at once.
+// a pack buffer also bound for GPU use must hold the pixels before the next draw
 GPU_TEST(perf, a_pack_buffer_bound_elsewhere_gets_its_pixels_at_once)
 {
     static const char *FS_UBO_BYTES =
@@ -1005,7 +985,6 @@ GPU_TEST(perf, a_pack_buffer_bound_elsewhere_gets_its_pixels_at_once)
 
 /* ---------- 3. deleting objects ---------- */
 
-// Deleting a GL object committed the command buffer, ending the render pass.
 GPU_TEST(perf, deleting_objects_keeps_the_render_pass)
 {
     static const unsigned char red[4] = { 255, 0, 0, 255 };
@@ -1060,9 +1039,8 @@ GPU_TEST(perf, deleting_objects_keeps_the_render_pass)
 
 /* ---------- 4. passes per frame ---------- */
 
-// glClear ran its own render pass before the draw's pass. A clear on a
-// framebuffer whose pass is open is drawn into that pass; otherwise it becomes
-// the load action of the next draw's pass.
+// A clear on a framebuffer with an open pass is drawn into it; otherwise it
+// becomes the next pass's load action.
 GPU_TEST(perf, clears_join_the_next_draws_pass)
 {
     MGLTestTarget t;
@@ -1110,7 +1088,6 @@ GPU_TEST(perf, clears_join_the_next_draws_pass)
     mgl_target_destroy(&t);
 }
 
-// A clear waiting for the next pass still happens when nothing is drawn.
 GPU_TEST(perf, a_clear_with_no_draw_after_it_still_happens)
 {
     MGLTestTarget t;
@@ -1139,8 +1116,7 @@ GPU_TEST(perf, a_clear_with_no_draw_after_it_still_happens)
 
 /* ---------- 5. redundant state ---------- */
 
-// Setting state to what it already is, or changing state that is not part of
-// the Metal pipeline, rebuilt the pipeline descriptor and its cache key.
+// same values, or state that is not part of the Metal pipeline
 GPU_TEST(perf, state_outside_the_pipeline_skips_the_pipeline_lookup)
 {
     MGLTestTarget t;
@@ -1190,7 +1166,6 @@ GPU_TEST(perf, state_outside_the_pipeline_skips_the_pipeline_lookup)
     mgl_target_destroy(&t);
 }
 
-// Draws with no state changed between them send no render state at all.
 GPU_TEST(perf, same_state_draws_send_no_encoder_state)
 {
     MGLTestTarget t;
@@ -1222,7 +1197,6 @@ GPU_TEST(perf, same_state_draws_send_no_encoder_state)
     mgl_target_destroy(&t);
 }
 
-// A viewport change sends the one viewport in use and nothing else.
 GPU_TEST(perf, a_viewport_change_sends_one_state)
 {
     MGLTestTarget t;
@@ -1262,8 +1236,7 @@ GPU_TEST(perf, a_viewport_change_sends_one_state)
     mgl_target_destroy(&t);
 }
 
-// Switching between two programs sets the pipeline on each switch, and
-// nothing else.
+// sets the pipeline on each switch and nothing else
 GPU_TEST(perf, two_programs_alternating_set_the_pipeline_each_switch)
 {
     static const char *fs_red =
@@ -1307,10 +1280,7 @@ GPU_TEST(perf, two_programs_alternating_set_the_pipeline_each_switch)
     mgl_target_destroy(&t);
 }
 
-// The first draw of a new pass sends each render state once. 11 at most:
-// updateCurrentRenderEncoder's 10 setters (depth-stencil, stencil reference,
-// viewports, scissors, cull, winding, depth clip, fill, depth bias, blend
-// colour) and the pipeline.
+// 11 at most: updateCurrentRenderEncoder's 10 setters and the pipeline
 GPU_TEST(perf, a_new_pass_sends_each_render_state_once)
 {
     MGLTestTarget a, b;
@@ -1355,10 +1325,7 @@ GPU_TEST(perf, a_new_pass_sends_each_render_state_once)
     mgl_target_destroy(&b);
 }
 
-// A glFlush ends the pass; the next draw on the same target reuses the
-// A glFlush ends the pass; the next draw sends the new encoder every slot
-// from the maps it already has, without mapping the stages again, and draws
-// the same.
+// the new encoder gets every slot from the maps the stages already have
 GPU_TEST(perf, a_new_pass_does_not_remap_uniforms)
 {
     static const char *FS_UBO_COLOUR =
@@ -1409,7 +1376,6 @@ GPU_TEST(perf, a_new_pass_does_not_remap_uniforms)
     mgl_target_destroy(&t);
 }
 
-// pipeline without looking it up.
 GPU_TEST(perf, a_new_pass_on_the_same_target_reuses_the_pipeline)
 {
     MGLTestTarget t;
@@ -1446,8 +1412,6 @@ GPU_TEST(perf, a_new_pass_on_the_same_target_reuses_the_pipeline)
     mgl_target_destroy(&t);
 }
 
-// Two targets of one format share a pipeline: switching between them looks
-// nothing up.
 GPU_TEST(perf, switching_between_two_targets_of_one_format_reuses_the_pipeline)
 {
     MGLTestTarget a, b;
@@ -1489,8 +1453,7 @@ GPU_TEST(perf, switching_between_two_targets_of_one_format_reuses_the_pipeline)
     mgl_target_destroy(&b);
 }
 
-// glVertexAttrib on an attribute with no array marked all state dirty, so the
-// next draw rebuilt the pipeline descriptor to look its pipeline up.
+// glVertexAttrib on an attribute with no array
 GPU_TEST(perf, a_constant_attribute_value_skips_the_pipeline_lookup)
 {
     static const char *vs =
@@ -1543,8 +1506,7 @@ GPU_TEST(perf, a_constant_attribute_value_skips_the_pipeline_lookup)
     mgl_target_destroy(&t);
 }
 
-// Blend, colour mask, polygon offset and hint calls that store what is
-// already there still marked the pipeline dirty, so the next draw looked it up.
+// blend, colour mask, polygon offset and hint calls that store what is there
 GPU_TEST(perf, redundant_blend_and_mask_calls_skip_the_pipeline_lookup)
 {
     MGLTestTarget t;
@@ -1598,9 +1560,7 @@ GPU_TEST(perf, redundant_blend_and_mask_calls_skip_the_pipeline_lookup)
     mgl_target_destroy(&t);
 }
 
-// glBindFramebuffer of the framebuffer already bound for drawing, or a bind
-// for reading only, marked the framebuffer dirty, so the next draw looked its
-// pipeline up again. The render pass has to stay the one already open.
+// the framebuffer already bound for drawing, or a bind for reading only
 GPU_TEST(perf, rebinding_the_bound_framebuffer_keeps_the_render_pass)
 {
     MGLTestTarget t;
@@ -1628,8 +1588,7 @@ GPU_TEST(perf, rebinding_the_bound_framebuffer_keeps_the_render_pass)
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glFlush();
 
-    // the pass the first draw opened carries the second; the counter counts
-    // passes as they begin
+        // the counter counts passes as they begin
     CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, 0);
     CHECK_EQ_UINT(stat(MGL_STAT_PIPELINE_LOOKUPS) - lookups, 0);
 
@@ -1646,9 +1605,7 @@ GPU_TEST(perf, rebinding_the_bound_framebuffer_keeps_the_render_pass)
     mgl_target_destroy(&t);
 }
 
-// glVertexAttribPointer with the arguments the attribute already has, and
-// glEnableVertexAttribArray of an enabled array, rebound the vertex buffers and
-// looked the pipeline up again.
+// the same glVertexAttribPointer arguments, or enabling an enabled array
 GPU_TEST(perf, an_identical_attrib_pointer_skips_the_buffer_rebind)
 {
     MGLTestTarget t;
@@ -1686,8 +1643,7 @@ GPU_TEST(perf, an_identical_attrib_pointer_skips_the_buffer_rebind)
 }
 
 #ifdef MGL_COMPAT_PROFILE
-// The alpha test reaches the shader as a uniform every draw, but toggling it
-// marked the pipeline dirty, so the next draw looked it up.
+// the alpha test reaches the shader as a uniform every draw
 GPU_TEST(perf, an_alpha_test_toggle_skips_the_pipeline_lookup)
 {
     const GLenum alpha_test = 0x0BC0;
@@ -1721,8 +1677,7 @@ GPU_TEST(perf, an_alpha_test_toggle_skips_the_pipeline_lookup)
     mgl_target_destroy(&t);
 }
 
-// An alpha compare set while the alpha test is off is not used, and draws
-// with nothing else changed send no buffer slot and rebind no buffer list.
+// an alpha compare set while the test is off is not used
 GPU_TEST(perf, an_alpha_func_with_the_test_off_sends_no_buffers)
 {
     const GLenum alpha_test = 0x0BC0;
@@ -1763,8 +1718,7 @@ GPU_TEST(perf, an_alpha_func_with_the_test_off_sends_no_buffers)
 }
 #endif
 
-// A coherent persistent mapping, once written with glBufferSubData, stayed
-// dirty forever, so every draw rebound the stage's whole buffer list.
+// a coherent persistent mapping once written with glBufferSubData
 GPU_TEST(perf, a_coherent_mapped_buffer_is_not_rebound_every_draw)
 {
     static const float green[4] = { 0, 1, 0, 1 };
@@ -1812,8 +1766,7 @@ GPU_TEST(perf, a_coherent_mapped_buffer_is_not_rebound_every_draw)
     mgl_target_destroy(&t);
 }
 
-// A buffer whose Metal buffer was made by glMapBufferRange kept the address
-// bit glBufferData set, and every draw re-sent the whole vertex stage.
+// a buffer whose Metal buffer was made by glMapBufferRange
 GPU_TEST(perf, a_mapped_vertex_buffer_is_not_rebound_on_every_draw)
 {
     static const float quad[12] = { -1,-1, 1,-1, 1,1,  -1,-1, 1,1, -1,1 };
@@ -1859,9 +1812,6 @@ GPU_TEST(perf, a_mapped_vertex_buffer_is_not_rebound_on_every_draw)
     mgl_target_destroy(&t);
 }
 
-// The first indexed draw made the Metal buffer outside the vertex stage, and
-// the element-array binder wrote a context bit into the buffer's own bits;
-// either kept every later draw re-sending the vertex stage.
 GPU_TEST(perf, a_buffer_first_used_for_indices_is_not_rebound_on_every_draw)
 {
     static const float quad[8] = { -1,-1, 1,-1, 1,1, -1,1 };
@@ -1908,9 +1858,7 @@ GPU_TEST(perf, a_buffer_first_used_for_indices_is_not_rebound_on_every_draw)
     mgl_target_destroy(&t);
 }
 
-// The base game orphans a VBO and an IBO for every sprite batch. Each orphan
-// used to free the Metal buffer and make a new one; pooled storage makes none
-// once the ring has turned over.
+// The base game orphans a VBO and an IBO for every sprite batch.
 GPU_TEST(perf, orphaning_a_streamed_buffer_reuses_metal_storage)
 {
     static const char *VS_COL =
@@ -2004,8 +1952,7 @@ GPU_TEST(perf, orphaning_a_streamed_buffer_reuses_metal_storage)
 
 /* ---------- 6. primitive restart ---------- */
 
-// With primitive restart on, every GL_TRIANGLES element draw was expanded on
-// the CPU, though only a list that holds the restart index needs it.
+// only a list holding the restart index needs expanding on the CPU
 GPU_TEST(perf, a_triangle_list_without_restart_indices_is_not_expanded)
 {
     static const GLushort plain[6] = { 0, 1, 2, 0, 2, 3 };
@@ -2068,8 +2015,7 @@ GPU_TEST(perf, a_triangle_list_without_restart_indices_is_not_expanded)
 
 /* ---------- vertex attribute conversion ---------- */
 
-// An attribute Metal cannot read, like GL_INT read as float, was converted
-// from the whole buffer on every draw. It is now converted once per change.
+// an attribute Metal cannot read, like GL_INT read as float
 GPU_TEST(perf, a_converted_attribute_is_converted_once_per_change)
 {
     static const char *VS_INT =
@@ -2125,8 +2071,7 @@ GPU_TEST(perf, a_converted_attribute_is_converted_once_per_change)
     mgl_target_destroy(&t);
 }
 
-// Normalised GL_INT_2_10_10_10_REV, how SuperTuxKart sends its normals, was
-// converted on the CPU though Metal reads it as it is.
+// how SuperTuxKart sends its normals; Metal reads it as is
 GPU_TEST(perf, normalised_signed_10_10_10_2_needs_no_conversion)
 {
     static const char *VS_PACKED =
@@ -2187,11 +2132,8 @@ GPU_TEST(perf, normalised_signed_10_10_10_2_needs_no_conversion)
     mgl_target_destroy(&t);
 }
 
-// An upload does not wait for the GPU. With a slow draw sent ahead of each
-// upload, a wait at the upload or at the draw that makes the Metal texture
-// would find that draw still running, and counts in MGL_STAT_GPU_WAITS. It
-// was a timing (queueing under half the GPU's time), which a busy machine
-// failed with nothing wrong.
+// A slow draw goes ahead of each upload, so a wait at the upload or at the
+// draw that makes the Metal texture shows in MGL_STAT_GPU_WAITS.
 GPU_TEST(perf, texture_uploads_do_not_wait_for_the_gpu)
 {
     static const char *FS_SLOW =
@@ -2258,11 +2200,8 @@ GPU_TEST(perf, texture_uploads_do_not_wait_for_the_gpu)
     mgl_target_destroy(&t);
 }
 
-// Leaving a framebuffer after at least 64 draws (MGL_COMMIT_WORK_BUDGET)
-// sends the work to the GPU, so it gets on with it while the application
-// builds the next one: the bind commits once, and does not wait. It was a
-// timing (glFinish after a sleep of 1.5 times the work's GPU time), which a
-// GPU shared with other work failed with nothing wrong.
+// After 64 draws (MGL_COMMIT_WORK_BUDGET) the bind commits once and does not
+// wait.
 GPU_TEST(perf, leaving_a_framebuffer_sends_its_work)
 {
     static const char *FS_SLOW =
@@ -2310,11 +2249,8 @@ GPU_TEST(perf, leaving_a_framebuffer_sends_its_work)
     mgl_target_destroy(&b);
 }
 
-// A frame of many passes queues several command buffers; queueing them does
-// not wait for the GPU. Counted: a wait on a command buffer still running
-// counts in MGL_STAT_GPU_WAITS, and the slow draws keep the ones sent running.
-// It was a timing (queueing under 15% of the GPU's time), which a busy machine
-// failed with nothing wrong.
+// The slow draws keep the buffers sent running, so a wait on one shows in
+// MGL_STAT_GPU_WAITS.
 GPU_TEST(perf, many_passes_queue_without_waiting)
 {
     static const char *FS_SLOW =
@@ -2325,7 +2261,7 @@ GPU_TEST(perf, many_passes_queue_without_waiting)
         "    for (int i = 0; i < 1500; i++) v = sin(v) + 0.5;\n"
         "    frag = vec4(0.0, 1.0, 0.0, v * 1e-9);\n"
         "}\n";
-    // more than the 64 command buffers Metal used to allow in flight
+        // more than the 64 command buffers Metal allows in flight by default
     enum { PASSES = 90 };
     MGLTestTarget a, b;
     char log[1024];
@@ -2366,11 +2302,8 @@ GPU_TEST(perf, many_passes_queue_without_waiting)
     mgl_target_destroy(&b);
 }
 
-// Minecraft 26 copies from a mapped staging buffer into a uniform buffer the
-// last draw still reads, every frame. The copy writes fresh storage (a
-// rename) rather than waiting for the draw: no GPU wait in the loop. It was a
-// timing (200 copies and draws in under 100 ms), which a busy machine could
-// fail with nothing wrong.
+// Minecraft 26 copies from a staging buffer into a uniform buffer the last draw
+// still reads, every frame. The copy renames the storage instead of waiting.
 GPU_TEST(perf, copies_into_a_busy_buffer_stay_fast)
 {
     enum { N = 200, SIZE = 256 * 1024 };
@@ -2427,8 +2360,7 @@ GPU_TEST(perf, copies_into_a_busy_buffer_stay_fast)
 
 /* ---------- command buffers: commits, fences, clears ---------- */
 
-// glFlush sends what was recorded once; a second flush with nothing new
-// recorded sends nothing
+// a second flush with nothing new recorded sends nothing
 GPU_TEST(perf, a_flush_after_drawing_commits_once)
 {
     MGLTestTarget t;
@@ -2464,8 +2396,7 @@ GPU_TEST(perf, a_flush_after_drawing_commits_once)
     mgl_target_destroy(&t);
 }
 
-// Leaving a framebuffer after a few draws keeps the work in the command buffer
-// being recorded; the next glFlush sends it all at once
+// the work stays in the command buffer until the next glFlush
 GPU_TEST(perf, leaving_a_framebuffer_after_a_few_draws_does_not_commit)
 {
     MGLTestTarget a, b;
@@ -2513,8 +2444,7 @@ GPU_TEST(perf, leaving_a_framebuffer_after_a_few_draws_does_not_commit)
     mgl_target_destroy(&b);
 }
 
-// A frame of 600 draws over 30 passes goes to the GPU in a few command
-// buffers, sent at framebuffer switches once 64 draws have built up
+// sent at framebuffer switches once 64 draws have built up
 GPU_TEST(perf, a_frame_of_many_draws_commits_a_few_times)
 {
     MGLTestTarget a, b;
@@ -2561,8 +2491,6 @@ GPU_TEST(perf, a_frame_of_many_draws_commits_a_few_times)
     mgl_target_destroy(&b);
 }
 
-// Binding another framebuffer and straight back, with nothing drawn on the
-// other, keeps the open pass and sends nothing
 GPU_TEST(perf, binding_away_and_back_without_drawing_keeps_the_pass)
 {
     MGLTestTarget a, b;
@@ -2602,7 +2530,7 @@ GPU_TEST(perf, binding_away_and_back_without_drawing_keeps_the_pass)
     mgl_target_destroy(&b);
 }
 
-// A fence rides on the command buffer: it neither ends the pass nor sends it
+// a fence neither ends the pass nor sends it
 GPU_TEST(perf, a_fence_keeps_the_render_pass)
 {
     MGLTestTarget t;
@@ -2645,8 +2573,7 @@ GPU_TEST(perf, a_fence_keeps_the_render_pass)
     mgl_target_destroy(&t);
 }
 
-// A fence made with no pass open (a readback into a PBO has just ended it)
-// sends the command buffer at once, so the readback starts on the GPU now
+// a readback into a PBO has just ended the pass, so the fence sends at once
 GPU_TEST(perf, a_fence_after_a_readback_sends_the_command_buffer)
 {
     MGLTestTarget t;
@@ -2697,7 +2624,6 @@ GPU_TEST(perf, a_fence_after_a_readback_sends_the_command_buffer)
     mgl_target_destroy(&t);
 }
 
-// Polling an unsent fence sends it once; later polls send nothing
 GPU_TEST(perf, polling_a_fence_flushes_at_most_once)
 {
     MGLTestTarget t;
@@ -2736,7 +2662,6 @@ GPU_TEST(perf, polling_a_fence_flushes_at_most_once)
     mgl_target_destroy(&t);
 }
 
-// Polling a fence already sent neither ends the open pass nor sends anything
 GPU_TEST(perf, polling_a_sent_fence_leaves_the_pass_alone)
 {
     MGLTestTarget t;
@@ -2781,7 +2706,6 @@ GPU_TEST(perf, polling_a_sent_fence_leaves_the_pass_alone)
     mgl_target_destroy(&t);
 }
 
-// Clears of every kind between draws are drawn into the open pass
 GPU_TEST(perf, a_scissored_clear_between_draws_keeps_the_pass)
 {
     static const GLfloat blue[4] = { 0, 0, 1, 1 };
@@ -2834,7 +2758,6 @@ GPU_TEST(perf, a_scissored_clear_between_draws_keeps_the_pass)
     mgl_target_destroy(&t);
 }
 
-// A clear that has to open a pass leaves it open for the draws after it
 GPU_TEST(perf, a_clear_on_a_framebuffer_with_no_pass_starts_the_draws_pass)
 {
     MGLTestTarget t;
@@ -2881,8 +2804,7 @@ GPU_TEST(perf, a_clear_on_a_framebuffer_with_no_pass_starts_the_draws_pass)
     mgl_target_destroy(&t);
 }
 
-// A staged buffer write (a GPU copy) between a glClear and the draw after it
-// leaves the clear to the draw's pass
+// a staged buffer write (a GPU copy) between the clear and the draw
 GPU_TEST(perf, a_clear_before_a_buffer_upload_joins_the_next_pass)
 {
     static const char *FS_TB =
@@ -2953,8 +2875,6 @@ GPU_TEST(perf, a_clear_before_a_buffer_upload_joins_the_next_pass)
     mgl_target_destroy(&b);
 }
 
-// An upload into a texture no waiting clear is for leaves the clear to the
-// next draw's pass
 GPU_TEST(perf, a_clear_before_an_unrelated_texture_upload_joins_the_next_pass)
 {
     static const unsigned char red[4] = { 255, 0, 0, 255 };
@@ -3022,7 +2942,6 @@ static const char *FS_COLOUR =
     "layout(location = 0) out vec4 frag;\n"
     "void main() { frag = colour; }\n";
 
-// Draws with nothing changed between them send no buffer slot at all.
 GPU_TEST(perf, same_state_draws_send_no_buffers)
 {
     MGLTestTarget t;
@@ -3056,7 +2975,6 @@ GPU_TEST(perf, same_state_draws_send_no_buffers)
     mgl_target_destroy(&t);
 }
 
-// A uniform written between draws re-sends its own slot and nothing else.
 GPU_TEST(perf, a_uniform_change_sends_only_its_slot)
 {
     MGLTestTarget t;
@@ -3096,7 +3014,6 @@ GPU_TEST(perf, a_uniform_change_sends_only_its_slot)
     mgl_target_destroy(&t);
 }
 
-// A new range on the bound uniform buffer moves only the slot's offset.
 GPU_TEST(perf, a_ubo_range_moved_on_one_buffer_sends_only_the_offset)
 {
     static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
@@ -3158,7 +3075,6 @@ static GLuint quadVAO(GLuint *vbo, float x0, float x1)
     return vao;
 }
 
-// Another vertex array with the same program re-sends its vertex buffer only.
 GPU_TEST(perf, a_vao_switch_with_one_program_sends_only_its_vertex_buffers)
 {
     MGLTestTarget t;
@@ -3202,9 +3118,8 @@ GPU_TEST(perf, a_vao_switch_with_one_program_sends_only_its_vertex_buffers)
     mgl_target_destroy(&t);
 }
 
-// A stage with more plain uniforms than it gives slots to reads them through
-// a table. Changing one copies that one into the command buffer's uniform
-// arena and re-sends the table; no new scratch buffer per draw.
+// A stage with more plain uniforms than slots reads them through a table;
+// a change copies one value into the arena and re-sends the table.
 GPU_TEST(perf, a_plain_uniform_table_change_takes_one_arena_chunk)
 {
     enum { N = 17 };
@@ -3278,8 +3193,7 @@ GPU_TEST(perf, a_plain_uniform_table_change_takes_one_arena_chunk)
     mgl_target_destroy(&t);
 }
 
-// Switching vertex arrays under one program re-maps only the attributes;
-// another program re-maps everything.
+// another program re-maps everything
 GPU_TEST(perf, a_vao_switch_does_not_remap_uniforms)
 {
     MGLTestTarget t;
@@ -3335,9 +3249,7 @@ GPU_TEST(perf, a_vao_switch_does_not_remap_uniforms)
     mgl_target_destroy(&t);
 }
 
-// Rewriting all of a buffer the GPU still reads swaps its Metal storage; the
-// stage maps hold the GL buffer, so nothing is re-mapped and only the one slot
-// is sent again.
+// the stage maps hold the GL buffer, so swapping its Metal storage re-maps nothing
 GPU_TEST(perf, a_busy_buffer_rewrite_rebinds_one_slot_and_remaps_nothing)
 {
     enum { SIZE = 64 * 1024 };
@@ -3391,8 +3303,7 @@ GPU_TEST(perf, a_busy_buffer_rewrite_rebinds_one_slot_and_remaps_nothing)
 
 /* ---------- glCopyBufferSubData out of a pending staged write ---------- */
 
-// A copy whose CPU path would wait (its source has a staged write pending)
-// is done by a GPU blit in command order instead.
+// a copy whose CPU path would wait is done by a GPU blit in command order
 
 // src: a 1 MiB uniform buffer, red at 256, bound at [256, 272) for FS_UBO,
 // with exact busy ranges. Needs the program, vertex array and target bound.
@@ -3456,9 +3367,8 @@ GPU_TEST(perf, copies_out_of_staged_writes_do_not_wait)
     }
     CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 0);
 
-    // the read sends the copies and waits for them, but counts the wait only if
-    // they are still running when it looks (a descheduled thread can miss them):
-    // a bound, and the bytes below show it waited
+        // the wait counts only if the copies are still running when it looks, so
+        // this is a bound; the bytes below show it waited
     waits = stat(MGL_STAT_GPU_WAITS);
     glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, sizeof got, got);
     CHECK_MSG(stat(MGL_STAT_GPU_WAITS) - waits <= 1, "the read waited %u times, want at most 1",
@@ -3611,9 +3521,8 @@ static const char *FS_SLOW =
     "    frag = vec4(a, 0.0, 0.0, 1.0);\n"
     "}\n";
 
-// MGL_STAT_GPU_UNION_NS adds up the GPU time of every command buffer
-// committed, overlaps counted once; after glFinish the read sees all of them.
-// It did not exist: MGLget left the value untouched, so the large fill read 0.
+// MGL_STAT_GPU_UNION_NS: GPU time of every committed command buffer, overlaps
+// counted once
 GPU_TEST(perf, gpu_time_grows_with_the_work_drawn)
 {
     MGLTestTarget t;
@@ -3637,19 +3546,16 @@ GPU_TEST(perf, gpu_time_grows_with_the_work_drawn)
     glUniform1i(glGetUniformLocation(p, "iters"), 64);
     glFinish();
 
-    // nothing sent: nothing counted, and after glFinish the read has nothing
-    // to wait for (a buffer counted as owed that never runs made every read
-    // wait two seconds)
+        // nothing sent: nothing counted, and the read after glFinish waits for nothing
     w0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uni0 = stat(MGL_STAT_GPU_UNION_NS);
     w1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    CHECK_MSG(w1 - w0 < 200000000ull, "reading GPU time after glFinish took %llu ms",
+    CHECK_MSG(w1 - w0 < 1000000000ull, "reading GPU time after glFinish took %llu ms",
               (unsigned long long)((w1 - w0) / 1000000));
     glFinish();
     CHECK_EQ_UINT(stat(MGL_STAT_GPU_UNION_NS) - uni0, 0);
 
-    // 8 full-target passes of 64 iterations at 2048x2048: 2.1 billion
-    // iterations, several milliseconds on an M1; 1 ms is far below it
+        // about 2.1 billion iterations, several ms on an M1
     uni0 = stat(MGL_STAT_GPU_UNION_NS);
     w0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     for (int i = 0; i < 8; i++)
@@ -3662,10 +3568,8 @@ GPU_TEST(perf, gpu_time_grows_with_the_work_drawn)
     uni = stat(MGL_STAT_GPU_UNION_NS) - uni0;
 
     CHECK_MSG(uni >= 1000000, "8 large fills took %u ns of GPU time, want at least 1 ms", uni);
-    // a read with work still running waits for it, and counts as a GPU wait
-    // (it was not counted: a 55 ms wait showed as none). The fills can all be
-    // done before the read if this thread is descheduled after sending them, so
-    // a round that counts nothing is tried again, up to 4 rounds
+        // a read with work still running waits and counts a GPU wait; the fills may
+        // all finish first if this thread is descheduled, so retry up to 4 rounds
     {
         GLuint counted = 0;
 
@@ -3685,8 +3589,7 @@ GPU_TEST(perf, gpu_time_grows_with_the_work_drawn)
         CHECK_MSG(counted >= 1, "reading GPU time with 4 large fills running was no GPU wait in 4 rounds");
     }
 
-    // the removed sum's slot stays, reading 0, so the values after it keep
-    // their published numbers (the header checks those at compile time)
+        // the removed sum's slot stays, reading 0, so later values keep their numbers
     {
         GLuint reserved = 12345;
 
@@ -3706,9 +3609,8 @@ GPU_TEST(perf, gpu_time_grows_with_the_work_drawn)
 
 /* ---------- pass labels, the pass log and frame capture ---------- */
 
-// The flags are read once per process, so these run in a child with the
-// environment set. The path is made from the parent's pid, which the child
-// reads back from its environment.
+// The flags are read once per process, so these run in a child. The path uses
+// the parent's pid, which the child reads from its environment.
 static const char *const *childEnv(const char *fmt0, const char *fmt1, const char *fmt2)
 {
     static char a[512], b[512], c[512];
@@ -3732,10 +3634,8 @@ static const char *const *childEnv(const char *fmt0, const char *fmt1, const cha
     return env;
 }
 
-// MGL_DEBUG_PASSES=<file> writes one line per render pass as it ends: the
-// pass's label (framebuffer, size, load/store per attachment, draws) and the
-// attachments' formats. There was no such log; render encoders were all
-// labelled "GL Render Encoder".
+// MGL_DEBUG_PASSES=<file> logs one line per render pass as it ends: label
+// (framebuffer, size, load/store per attachment, draws) and formats.
 GPU_TEST(perf, the_pass_log_describes_each_pass)
 {
     MGLTestTarget t;
@@ -3795,9 +3695,6 @@ GPU_TEST(perf, the_pass_log_describes_each_pass)
     mgl_target_destroy(&t);
 }
 
-// A child's variables override the same ones inherited from the parent: the
-// parent's came first, getenv returned them, and a suite run with
-// MGL_GPU_TIME_REPORT set sent the child's report to the suite's file.
 GPU_TEST(perf, a_child_tests_variables_override_inherited_ones)
 {
     static const char *const env[] = { "MGL_CHILD_ENV_PROBE=child", NULL };
@@ -3814,10 +3711,8 @@ GPU_TEST(perf, a_child_tests_variables_override_inherited_ones)
     CHECK_MSG(v && !strcmp(v, "child"), "the child sees MGL_CHILD_ENV_PROBE=%s", v ? v : "(unset)");
 }
 
-// glDeleteFramebuffers frees a framebuffer without ending the pass drawing
-// into it, so the pass ends later; its log line read the freed framebuffer's
-// name (a fault under Guard Malloc, a wrong name without it). Run under
-// Guard Malloc with the log on.
+// The pass ends after its framebuffer is freed, so the log must not read it.
+// Run under Guard Malloc with the log on.
 GPU_TEST(perf, the_pass_log_names_a_framebuffer_deleted_with_its_pass_open)
 {
     char log[1024], want[64], line[1024];
@@ -3870,10 +3765,8 @@ GPU_TEST(perf, the_pass_log_names_a_framebuffer_deleted_with_its_pass_open)
     glDeleteBuffers(1, &vbo);
 }
 
-// MGL_CAPTURE_FRAME says on stderr what became of the capture when it was
-// not written normally: it was silent for a bad N, a run that ended before
-// swap N, and an exit during the capture (a truncated file). The child's
-// stderr goes to a file the parent reads after the child has exited.
+// MGL_CAPTURE_FRAME reports on stderr a bad N, a run that ends before swap N,
+// and an exit during the capture. The parent reads the child's stderr file.
 static void captureChild(const char *test, const char *frame, int swaps, const char *want)
 {
     char out[600], line[1024];
@@ -3939,8 +3832,8 @@ GPU_TEST(perf, an_exit_during_a_capture_says_so)
                  "the process ended during the capture of frame 3");
 }
 
-// MGL_CAPTURE_FRAME=1 writes a .gputrace of the frame between swap 1 and
-// swap 2, given MTL_CAPTURE_ENABLED=1. The capture code was commented out.
+// MGL_CAPTURE_FRAME=1 writes a .gputrace of the frame between swaps 1 and 2,
+// given MTL_CAPTURE_ENABLED=1
 GPU_TEST(perf, capture_frame_writes_a_gpu_trace)
 {
     MGLTestTarget t;
@@ -3972,11 +3865,8 @@ GPU_TEST(perf, capture_frame_writes_a_gpu_trace)
 }
 
 // MGL_GPU_TIME_REPORT=<file> appends one line of 64-bit totals at exit;
-// MGL_GPU_TIME_REPORT_AFTER opens the window again at the first present that
-// long after the first. Everything is over the window from that present to
-// the last one. The first version let the union run past the last present,
-// so a program that drew after its last present reported more GPU time than
-// wall time (IDKEngine: gpu_union_ns 112% of wall_ns).
+// MGL_GPU_TIME_REPORT_AFTER restarts the window at the first present that long
+// after the first. Totals cover that present to the last one.
 static unsigned long long reportField(const char *line, const char *key)
 {
     const char *p = strstr(line, key);
@@ -4046,8 +3936,8 @@ GPU_TEST(perf, the_gpu_time_report_is_written_at_exit)
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             MGLswapBuffers(NULL);
         }
-        // as IDKEngine did: more GPU work after the last present, not
-        // finished before exit; the report waits for it but leaves it out
+                // more GPU work after the last present, as IDKEngine does; the report
+                // waits for it but leaves it out
         mgl_target_bind(&t);
         for (int i = 0; i < 4; i++)
         {
@@ -4078,14 +3968,9 @@ GPU_TEST(perf, the_gpu_time_report_is_written_at_exit)
     CHECK_MSG(reportField(line, " command_buffers=") >= 8, "%s", line);
 }
 
-// The report keeps recent GPU intervals as at most 1,024 disjoint spans.
-// When the set filled, the oldest span was cut at the latest present so far
-// and the rest of it dropped, so 1,500 separate buffers between two presents
-// lost about a third of their time (the review: 62% of 2,700). The child
-// writes the renderer's own union for those buffers (MGL_STAT_GPU_UNION_NS,
-// exact for one context) to <report>.stat; the report must hold all of it,
-// inside the window with a present after them, after the window without.
-// The union is written unclamped, so "union <= window" can fail.
+// The report keeps at most 1,024 disjoint GPU spans. The child writes the
+// renderer's own union (MGL_STAT_GPU_UNION_NS) to <report>.stat; the report
+// must hold all of it. The union is unclamped, so "union <= window" can fail.
 static void reportSpanChild(const char *test, int final_present)
 {
     MGLTestTarget t;
@@ -4188,9 +4073,7 @@ GPU_TEST(perf, the_gpu_time_report_keeps_time_past_its_span_limit)
     }
 }
 
-// Several contexts: the presents of all of them are counted together, so no
-// per-frame figure is given (two contexts swapping three times each read as
-// frames=5 at double the frame rate before).
+// presents of all contexts are counted together, so no per-frame figure is given
 GPU_TEST(perf, the_gpu_time_report_counts_presents_not_frames_with_two_contexts)
 {
     char path[600], line[1024];

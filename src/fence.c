@@ -181,10 +181,9 @@ GLenum  mglClientWaitSync(GLMContext ctx, GLsync sync, GLbitfield flags, GLuint6
     if (mtlSyncSignaled(sync))
         return GL_ALREADY_SIGNALED;
 
-    // A fence of this context whose command buffer is still being recorded is
-    // sent now, whatever the flags, so a poll loop with no glFlush ends. Once
-    // sent, polling never flushes again and never ends a render pass. GL asks
-    // for the flush only with SYNC_FLUSH_COMMANDS_BIT (4.1.2); more is allowed.
+    // Send this context's fence if its command buffer is still being recorded, so
+    // a poll loop with no glFlush ends. GL only requires it with
+    // SYNC_FLUSH_COMMANDS_BIT (4.1.2).
     if (sync->owner == ctx)
     {
         if (ctx->mtl_funcs.mtlSyncUnsent == NULL || ctx->mtl_funcs.mtlSyncUnsent(ctx, sync))
@@ -278,7 +277,8 @@ void mglGetSynciv(GLMContext ctx, GLsync sync, GLenum pname, GLsizei count, GLsi
 void mglTextureBarrier(GLMContext ctx)
 {
     if (ctx->mtl_funcs.mtlMemoryBarrier)
-        ctx->mtl_funcs.mtlMemoryBarrier(ctx, GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+        ctx->mtl_funcs.mtlMemoryBarrier(ctx, GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT |
+                                            MGL_RENDERING_BARRIER_BIT);
 }
 
 #define MGL_ALL_MEMORY_BARRIERS \

@@ -23,8 +23,7 @@
 #include "mgl_log.h"
 #include <string.h>
 
-// a no-op setter skips only a value stored bit for bit: -0.0 is not +0.0 to
-// glGet, and a NaN keeps the payload it was given
+// compare bits: -0.0 isn't +0.0 to glGet, and a NaN keeps its payload
 #define SAME_BITS(a, b) (sizeof(a) == sizeof(b) && memcmp(&(a), &(b), sizeof(a)) == 0)
 
 static bool validBlendFactor(GLenum f);
@@ -150,8 +149,7 @@ void mglDisable(GLMContext ctx, GLenum cap)
     ctx->state.dirty_bits |= capInPipeline(cap) ? DIRTY_STATE | DIRTY_RENDER_STATE | DIRTY_ALPHA_STATE
                                                 : DIRTY_RENDER_STATE;
 
-    // the texture parameters the shaders read carry whether cube maps are
-    // seamless, so they are sent again
+    // the texture parameters the shaders read carry the seamless flag
     if (cap == GL_TEXTURE_CUBE_MAP_SEAMLESS)
         ctx->state.dirty_bits |= DIRTY_TEX;
 }
@@ -218,8 +216,7 @@ void mglEnable(GLMContext ctx, GLenum cap)
     ctx->state.dirty_bits |= capInPipeline(cap) ? DIRTY_STATE | DIRTY_RENDER_STATE | DIRTY_ALPHA_STATE
                                                 : DIRTY_RENDER_STATE;
 
-    // the texture parameters the shaders read carry whether cube maps are
-    // seamless, so they are sent again
+    // the texture parameters the shaders read carry the seamless flag
     if (cap == GL_TEXTURE_CUBE_MAP_SEAMLESS)
         ctx->state.dirty_bits |= DIRTY_TEX;
 }
@@ -742,9 +739,8 @@ int mglCapState(GLMContext ctx, GLenum cap)
 #ifdef MGL_COMPAT_PROFILE
         case GL_ALPHA_TEST: RET_CAP(alpha_test);
 #endif
-        // glEnable takes these and does nothing (above), so they read back
-        // off rather than as an unknown capability. A compatibility context
-        // answers them itself (cIsEnabled), with the state they really have.
+        // glEnable accepts these and does nothing, so they read back off. A
+        // compatibility context answers them itself (cIsEnabled).
         case GL_TEXTURE_2D:
         case GL_TEXTURE_3D:
         case GL_TEXTURE_CUBE_MAP:

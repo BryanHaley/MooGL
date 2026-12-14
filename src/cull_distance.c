@@ -17,15 +17,10 @@
  * MGL
  *
  * gl_CullDistance throws away a whole primitive when every one of its vertices
- * agrees. Metal clips, it does not cull. A geometry stage is where MGL already
- * applies the distances: its compute pass drops a culled primitive before the
- * draw. So a program whose vertex stage writes them draws through a copy of
- * itself with a pass-through geometry stage added, made at its first culled
+ * agrees. Metal clips but doesn't cull, so a program whose vertex stage writes
+ * them draws through a copy of itself with a pass-through geometry stage, whose
+ * compute pass drops culled primitives. The copy is made at the first culled
  * draw of each primitive class.
- *
- * Through that path the vertex stage runs once per vertex the draw names, per
- * instance, and its outputs are what is drawn; restarts, instances, base
- * instances and divisors are the geometry path's to handle.
  */
 
 #include <ctype.h>
@@ -133,8 +128,7 @@ GLint mglCullDistanceSize(const char *src)
     return best;
 }
 
-// The geometry stage's input for a draw mode, as mglCullGeometry numbers it;
-// -1 for one no vertex stage alone may draw
+// -1 for a mode no vertex stage alone may draw
 static int inputFor(GLenum mode)
 {
     switch (mode)

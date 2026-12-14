@@ -321,16 +321,9 @@ GPU_TEST(draw_indirect, arb_draw_parameters_in_glsl_330)
     mgl_target_destroy(&t);
 }
 
-// GL_ARB_shader_draw_parameters needs only GLSL 1.40. Each of its three
-// names reads the right value in a 1.40 and a 3.30 shader that enables it,
-// and the shader stays at its own version, so words that GLSL 4.00+ reserves
-// (sample, patch) are still ordinary identifiers in it.
-// Without the #extension line (or with it disabled, or only in a comment or
-// #if'd-out code) each name fails to compile at every desktop version -- 4.60
-// core has only the unsuffixed names -- though glslang itself only warns, MGL
-// compiling with its relaxed errors. #extension lines apply in order, the
-// last one naming the extension (or "all", for warn and disable) before the
-// first use deciding.
+// ARB_shader_draw_parameters works from GLSL 1.40 without raising the shader's
+// version. Its names need the #extension line; the last directive before the
+// first use decides.
 static GLuint drawParamsProgramWith(int version, const char *ext, const char *name, char *log, int log_size)
 {
     static const char *FS =
@@ -367,7 +360,7 @@ GPU_TEST(draw_indirect, arb_draw_parameters_are_refused_without_the_extension)
         "#if 0\n#extension GL_ARB_shader_draw_parameters : enable\n#endif\n",
     };
     static const int versions[] = { 140, 330, 430, 440, 450, 460 };
-    // more forms, at 4.30: what the directives add up to, and the use
+    // more directive forms, at 4.30
     static const struct { const char *ext, *name; int compiles; } forms[] = {
         { "#extension GL_ARB_shader_draw_parameters : enable\n"
           "#extension GL_ARB_shader_draw_parameters : disable\n", "gl_DrawIDARB", 0 },
@@ -455,9 +448,7 @@ GPU_TEST(draw_indirect, arb_draw_parameters_from_glsl_140_need_the_extension_onl
         -1, -1,  1, -1,  1, 1,  -1, -1,  1, 1,  -1, 1,
     };
     static const GLushort idx[6] = { 0, 1, 2, 3, 4, 5 };
-    // count, instanceCount, firstIndex, baseVertex, baseInstance: the second
-    // command covers the first, so the screen shows draw 1, base vertex 6,
-    // base instance 3
+    // the second command covers the first: draw 1, base vertex 6, base instance 3
     static const GLuint cmds[10] = { 6, 1, 0, 0, 0,   6, 1, 0, 6, 3 };
     static const struct { const char *name; int want; } names[] = {
         { "gl_DrawIDARB", 1 }, { "gl_BaseVertexARB", 6 }, { "gl_BaseInstanceARB", 3 },
@@ -512,7 +503,7 @@ GPU_TEST(draw_indirect, arb_draw_parameters_from_glsl_140_need_the_extension_onl
         }
     }
 
-    // the extension does not move the shader to a version that reserves more words
+    // the extension keeps the shader at 3.30, so "sample" and "patch" are plain names
     {
         static const char *VS =
             "#version 330\n"
@@ -649,11 +640,8 @@ GPU_TEST(draw_indirect, indirect_draws_run_the_geometry_stage)
     mgl_target_destroy(&t);
 }
 
-// A multi-draw MGL replays one command at a time -- through a geometry or
-// tessellation stage, cull distances, an expanded fan, or transform feedback
-// -- still numbers each command's vertices with that command's gl_DrawID.
-// The replay set the number on the encoder of the moment, which the stage
-// passes then replaced, so every command read draw 0.
+// Multi-draws MGL replays one command at a time (geometry, tessellation, cull
+// distances, fans, transform feedback) still give each command its gl_DrawID.
 GPU_TEST(draw_indirect, every_replayed_multi_draw_numbers_its_commands)
 {
     static const char *VS =
@@ -879,9 +867,8 @@ GPU_TEST(draw_indirect, multi_draw_indirect_draws_fans)
 
 /* ---------- streamed writes beside commands and instance data ---------- */
 
-// Commands and instanced attributes a pending draw reads are known to the
-// byte when the commands are on the CPU: a write into them is done by the
-// GPU after the draw, a write beside them goes straight into memory.
+// A write into commands or instance data a pending draw reads is staged; a
+// write beside them goes straight into memory.
 
 #define SW 32
 #define SH 32
@@ -904,8 +891,7 @@ static void busyPixel(const MGLTestTarget *t, int x, int y, unsigned char out[4]
     free(px);
 }
 
-// The first write after a draw starts the buffer's busy ranges with the
-// whole buffer busy until that draw is done; after glFinish they are exact.
+// The first write after a draw marks the whole buffer busy; glFinish clears it.
 static void primeTracking(GLenum target)
 {
     static const unsigned char junk[16] = { 0 };
@@ -1103,8 +1089,7 @@ GPU_TEST(draw_indirect, an_instance_element_named_by_a_command_is_written_after_
     BUSY_WRITE(GL_COPY_WRITE_BUFFER, I + 20, 4, &two, 1, 0);
     BUSY_WRITE(GL_COPY_WRITE_BUFFER, I + 24, 4, &junk, 0, 1);
 
-    // a draw of no instances that reads the next command, so writing that
-    // command is staged and the CPU does not hold it
+    // a draw of no instances that reads the next command
     glDrawArraysIndirect(GL_TRIANGLES, (const void *)(C + 16));
     BUSY_WRITE(GL_COPY_WRITE_BUFFER, C + 16, 16, &right, 1, 0);
     glMultiDrawArraysIndirect(GL_TRIANGLES, (const void *)(C + 16), 1, 0);

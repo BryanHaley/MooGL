@@ -200,8 +200,7 @@ GPU_TEST(compat, alpha_func_rejects_a_compare_it_does_not_know)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
 }
 
-// The alpha test is not part of the pipeline; toggling it between two draws
-// with one program in one pass must still change what the second draw keeps.
+// Toggling the alpha test between two draws of one program in one pass.
 GPU_TEST(compat, alpha_test_toggled_between_draws_with_one_program_takes_effect)
 {
     char log[2048] = "";

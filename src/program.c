@@ -190,15 +190,10 @@ Program *newProgram(GLMContext ctx, GLuint program)
     return ptr;
 }
 
-// The program table's lock, which a share group has from its second context
-// on. A program may be current, or a pipeline stage, in contexts on several
-// threads, and one replaced by a relink in use (publishRelink) is freed by
-// whichever of them lets go last: every change to a program's refcount or
-// pipeline_refs, and the free when the last reference goes, is made under it.
-// A context on its own has no lock to take.
-// The lock is read once per call and the caller unlocks the one it took: a
-// second context joining the group in between sets it, and a call that began
-// alone must not unlock a lock it never held.
+// The program table's lock, set once a share group has a second context.
+// Every change to a program's refcount or pipeline_refs, and the final free,
+// happens under it. Callers unlock the lock they took, not a re-read one: a
+// second context may join in between.
 static pthread_mutex_t *programsLock(GLMContext ctx)
 {
     pthread_mutex_t *lock = ctx->state.share ? SHARED(program_table).lock : NULL;
@@ -222,8 +217,7 @@ static void followPipelineRelinks(GLMContext ctx, ProgramPipeline *pp);
 
 Program *findProgram(GLMContext ctx, GLuint program);
 
-// both find the programs MGL keeps out of the tables while it is writing them
-// (findProgram), whose state is written through their names
+// both also find the programs MGL keeps out of the tables while writing them
 Program *getProgram(GLMContext ctx, GLuint program)
 {
     Program *ptr;
@@ -316,8 +310,7 @@ static void freeResourceList(SpirvResourceList *l)
 
 static void freeGlslCopies(glslang_shader_t *copies[_MAX_SHADER_TYPES][1 + MGL_STAGE_EXTRA_UNITS]);
 
-// Everything one stage's link left in the program: its SPIR-V and MSL, its
-// Metal objects, what reflection found in it, and its subroutines
+// everything one stage's link left in the program
 static void freeStageLink(Program *ptr, int i)
 {
     mglFreeSubroutineInfo(&ptr->subroutines[i]);
@@ -345,13 +338,8 @@ static void freeStageLink(Program *ptr, int i)
 
 static void freeDeletedProgram(GLMContext ctx, Program *ptr);
 
-// THE RULE for every holder of a Program pointer that moves from one struct
-// to another (glUseProgram, a pipeline's stages and active program, the
-// follow at flush, finish and swap, a relink's own context, teardown): take
-// the new reference BEFORE letting go of the old one. Letting go can free the
-// old struct, and a superseded struct holds its successor, so the new struct
-// can go with it if it is taken second: glUseProgram of a program relinked
-// and deleted in another context freed the struct it then made current.
+// Take the new reference BEFORE releasing the old one: a superseded struct
+// holds its successor, so releasing it first can free the new struct too.
 // Under the program lock.
 static void moveProgramRef(GLMContext ctx, Program **holder, Program *p)
 {
@@ -371,9 +359,8 @@ static void moveProgramRef(GLMContext ctx, Program **holder, Program *p)
 
 void mglFreeProgram(GLMContext ctx, Program *ptr)
 {
-    // a struct a relink replaced lets go of the one that replaced it, which
-    // goes too, with its name, if the program was deleted meanwhile; it
-    // leaves that one's list of the structs it replaced first
+    // a superseded struct releases its successor, which may go too if the
+    // program was deleted; unlink it from the successor's replaced list first
     Program *successor = ptr->successor;
 
     ptr->successor = NULL;
@@ -422,8 +409,7 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
     free(ptr->log);
     ptr->log = NULL;
 
-    // the buffers plain uniforms keep their values in, one a uniform, at its
-    // first location
+    // plain uniforms' value buffers, one per uniform at its first location
     for (int l = 0; l < MAX_UNIFORM_LOCATIONS; l++)
     {
         Buffer *buf = ptr->uniform_constants.buf[l];
@@ -544,8 +530,7 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
             sptr->refcount--;
             if (sptr->refcount == 0 && sptr->delete_status)
             {
-                // a shader MGL made for a twin left the table when the twin
-                // linked, and its name may be someone else's by now
+                // a twin's shader left the table at link; its name may be reused
                 if (findShader(ctx, sptr->name) == sptr)
                 {
                     mglRemoveShaderName(ctx, sptr->name);
@@ -689,10 +674,8 @@ void mglAttachShader(GLMContext ctx, GLuint program, GLuint shader)
 
     sptr->refcount++;
 
-    // nothing more: attaching changes neither the link status nor the
-    // executable (GL 4.6 7.3), and marking the program would have the next
-    // context to draw with it rebuild the Metal functions other contexts of
-    // the share group may be drawing with
+    // attaching changes neither the link status nor the executable (GL 4.6
+    // 7.3), so the program isn't marked dirty
 }
 
 void mglDetachShader(GLMContext ctx, GLuint program, GLuint shader)
@@ -844,10 +827,8 @@ bool addShadersToProgram(GLMContext ctx, Program *pptr, glslang_program_t *glsl_
 
         ptr = pptr->shader_slots[i];
 
-        // GL 4.6 7.3: every attached shader has to be compiled successfully.
-        // A failed compile does not count what it compiled to before, and a
-        // shader never compiled must not link the tree an earlier link of
-        // this program kept for its stage (stageGlsl falls back to it).
+        // GL 4.6 7.3: every attached shader must have compiled successfully,
+        // or stageGlsl would fall back to an earlier link's tree
         if (ptr && !mglShaderCompiled(ptr))
         {
             MGL_ERR("MGL Error: shader %d attached to program %d %s\n", ptr->name, pptr->name,
@@ -2113,8 +2094,7 @@ static bool mslCacheKey(GLMContext ctx, Program *ptr, int stage, Spirv *sp, cons
     mglHashU32(&h, ptr->building_fs_sample_rate);
     mglHashU32(&h, (uint32_t)ptr->cull.count);
     mglHashBytes(&h, &ptr->tess, sizeof ptr->tess);
-    // the macros MSL is fenced under (MGL_FN_MACRO_NAMES): MSL cached by a
-    // build that fenced fewer is never read as fenced
+    // the fence macro names, so MSL cached with fewer fences isn't reused
     {
         static const char *const fenced[MGL_FN_MACRO_COUNT] = MGL_FN_MACRO_NAMES;
 
@@ -2261,13 +2241,9 @@ static char *getMslResult(MglBlob *b, Program *ptr, int stage, Spirv *sp, const 
     return msl;
 }
 
-// SPIRV-Cross fences its depth fix-up under SPV_CLIP_ZERO_TO_ONE, a name an
-// application can give a uniform, function or local, which the MSL keeps: a
-// variant compiled with the macro defined would turn it into "1". Its fence
-// lines, which only SPIRV-Cross writes (a directive alone on its line), are
-// renamed to gl_MGLClipZeroToOne, which no application can declare (see
-// MGL_FN_MACRO_NAMES). Returns msl itself when it has none, else a copy the
-// caller frees.
+// Renames SPIRV-Cross's SPV_CLIP_ZERO_TO_ONE fence lines to
+// gl_MGLClipZeroToOne: an application may use the old name itself. Returns msl
+// itself when it has none, else a copy the caller frees.
 static char *renameClipFence(char *msl)
 {
     static const char from[] = "#ifndef SPV_CLIP_ZERO_TO_ONE\n", to[] = "#ifndef gl_MGLClipZeroToOne\n";
@@ -2305,16 +2281,10 @@ static char *renameClipFence(char *msl)
     return out;
 }
 
-// The page check SPIRV-Cross puts around every storage image access, fenced
-// so that the function compiles without it unless gl_MGLPageChecks is 1. The
-// check is what makes a load from an uncommitted page of a sparse texture, or
-// from a unit with nothing valid bound, read zero and a store to one do
-// nothing (ARB_sparse_texture2; GL 4.6 core 8.26); on any other unit it does
-// nothing but costs, so the renderer compiles the checked form only for a
-// draw whose image units need it (pageCheckStages:). A helper that does not
-// read exactly as expected is left unfenced: always checked.
-// Returns head followed by msl, fenced (and its clip fence renamed), in
-// memory the caller frees.
+// Fences SPIRV-Cross's storage image page check under gl_MGLPageChecks. The
+// check makes access to an uncommitted sparse page or an empty unit read zero
+// and drop stores (ARB_sparse_texture2; GL 4.6 8.26). A helper that doesn't
+// match exactly stays unfenced. Returns head + msl in memory the caller frees.
 static char *fencePageChecks(const char *head, const char *msl);
 
 char *mglFenceMsl(const char *head, const char *msl)
@@ -2364,20 +2334,11 @@ static char *fencePageChecks(const char *head, const char *msl)
     return out;
 }
 
-// The texture-parameter wrapper SPIRV-Cross puts around sampling (the GL
-// border colour Metal's sampler cannot hold, the texture's LOD bias, a cube
-// map's per-face clamp when seamless filtering is off), fenced so that the
-// function compiles without it unless gl_MGLTexWrap is 1. Each helper that reads
-// the parameters is kept as written under the fence and returns its first
-// argument without it; each read of a bias becomes gl_MGLLodBias(..), 0.0
-// without the fence. Compiled at 0, nothing reads spvTexParams for sampling,
-// so the per-sample size, level-count and LOD queries the helpers take as
-// arguments are dropped, and so is the parameter buffer itself unless storage
-// images read it (a multisampled image's sample count, the page map). The
-// renderer compiles the wrapped form only for a draw that needs it
-// (texWrapScan). Anything that does not read exactly as expected leaves the
-// MSL unfenced: always wrapped, correct, without the saving.
-// Returns msl, fenced, in memory the caller frees.
+// Fences SPIRV-Cross's texture-parameter wrapper (border colour, LOD bias,
+// non-seamless cube clamp) under gl_MGLTexWrap. Without the fence each helper
+// returns its first argument and gl_MGLLodBias(..) is 0.0. Anything that
+// doesn't match exactly leaves the MSL unfenced. Returns msl, fenced, in
+// memory the caller frees.
 static const struct { const char *name, *sig, *plain; } texWrapHelpers[] = {
     { " spvTexBorder(",
       "template<typename T> inline vec<T, 4> spvTexBorder(vec<T, 4> v, constant spvTexParam& p, float3 c) {",
@@ -2397,11 +2358,9 @@ static const struct { const char *name, *sig, *plain; } texWrapHelpers[] = {
       "template<typename T> inline float3 spvCubeClamp(float3 d, constant spvTexParam&, T, float) { return d; }" },
 };
 
-// The names SPIRV-Cross declares as parameter records, outside the helpers:
-// the entry point's "constant spvTexParam* spvTexParams", a function's
-// "constant spvTexParam& <name>TexP" (or "*" for an array), and the constant
-// spvTexParamNone. Only an expression rooted at one of these is a record; an
-// application's own member named lodBias, through whatever name, is not.
+// The names SPIRV-Cross declares as parameter records (spvTexParams,
+// <name>TexP, spvTexParamNone). Only an expression rooted at one of these is a
+// record; an application's own lodBias member is not.
 typedef struct { const char *name[64]; size_t len[64]; int count; } TexParamNames;
 
 static bool texParamNamesAdd(TexParamNames *names, const char *line, size_t ll)
@@ -2436,13 +2395,10 @@ static bool texParamNamesAdd(TexParamNames *names, const char *line, size_t ll)
     return true;
 }
 
-// The start of the expression whose ".lodBias" begins at dot: an identifier
-// followed by any number of [..] and (..), as SPIRV-Cross writes
-// spvTexParams[n], (&spvTexParams[n])[i] and xTexP[i]. *record says whether it
-// is rooted at a name of names, a parameter record. NULL when it is neither a
-// record nor plainly the application's: an expression it cannot read, or one
-// rooted at a name that looks like a record's (spvTexParams, ..TexP) but is
-// not declared as one.
+// The start of the expression whose ".lodBias" begins at dot, such as
+// spvTexParams[n], (&spvTexParams[n])[i] or xTexP[i]. *record says whether it
+// is rooted at one of names. NULL when it can't be read, or is rooted at a
+// record-like name that isn't declared as one.
 static const char *texParamExprStart(const TexParamNames *names, const char *text, const char *dot, bool *record)
 {
     *record = false;
@@ -2495,8 +2451,7 @@ static const char *texParamExprStart(const TexParamNames *names, const char *tex
             return i;
         }
 
-    // the application's own member, unless its name could be mistaken for a
-    // record's, which leaves the shader as SPIRV-Cross wrote it
+    // the application's own member, unless its name looks like a record's
     char root[256];
     size_t n = (size_t)(e - r);
 
@@ -2691,11 +2646,8 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp
     return msl;
 }
 
-// A shader's own function may have the name of a built-in one: GLSL 1.10 and
-// 1.20 let it define clamp or min, and any version overload them. Metal has
-// functions of the same names, and a call with the same argument types then
-// matches the shader's and Metal's equally well. These are the shader's
-// functions with such names, which are renamed before the MSL is written.
+// Shader functions named like a built-in (clamp, min, ...) are ambiguous
+// with Metal's own in MSL, so they are renamed before the MSL is written.
 #define MGL_MAX_RENAMED_FUNCTIONS 64
 
 typedef struct {
@@ -2944,10 +2896,9 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
     for (int r = 0; r < renamed_count; r++)
         spvc_compiler_set_name(compiler_msl, renamed[r].id, renamed[r].name);
 
-    // Metal has no cull distance and SPIRV-Cross's MSL backend writes broken
-    // code for it, so the builtin never reaches the output. MGL culls in the
-    // geometry path's compute pass instead. The stages ahead of the tessellator
-    // only write a buffer the next stage reads, so they keep it.
+    // Metal has no cull distance and SPIRV-Cross writes broken code for it;
+    // MGL culls in the geometry compute pass instead. Stages ahead of the
+    // tessellator only write a buffer, so they keep it.
     if (!(ptr->tess.active && (stage == _VERTEX_SHADER || stage == _TESS_CONTROL_SHADER)))
         spvc_compiler_mask_stage_output_by_builtin(compiler_msl, SpvBuiltInCullDistance);
 
@@ -3030,10 +2981,9 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
     spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_MSL_TEXTURE_BUFFER_NATIVE, SPVC_TRUE);
     spvc_compiler_options_set_uint(options, SPVC_COMPILER_OPTION_MSL_BUFFER_SIZE_BUFFER_INDEX, MGL_BUFFER_SIZES_MSL_SLOT);
 
-    // A fragment shader that reads gl_CullDistance gets it from the stage that
-    // rasterises, one plain varying per element, since the builtin itself is
-    // kept in a local there. Behind a geometry stage that is the vertex
-    // function drawing what it wrote, which is built in the compute slot.
+    // A fragment shader reading gl_CullDistance gets it from the rasterising
+    // stage as plain varyings; behind a geometry stage that stage is built in
+    // the compute slot.
     if (ptr && ptr->shader_slots[_FRAGMENT_SHADER] &&
         ((stage == _VERTEX_SHADER && !ptr->shader_slots[_TESS_EVALUATION_SHADER] && !ptr->geom_shader) ||
          (stage == _TESS_EVALUATION_SHADER && !ptr->geom_shader) ||
@@ -3054,9 +3004,8 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
         { spvc_context_destroy(context); ERROR_RETURN_VALUE(GL_INVALID_OPERATION, NULL); }
     }
 
-    // glClipControl can ask for clip z from 0 to 1, so the fix-up above is
-    // fenced under SPV_CLIP_ZERO_TO_ONE, renamed gl_MGLClipZeroToOne by
-    // mglFenceMsl (see functionFor:macros: in MGLRenderer.m)
+    // glClipControl can ask for clip z from 0 to 1, so the fix-up is fenced
+    // (gl_MGLClipZeroToOne, via mglFenceMsl)
     spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_MSL_RUNTIME_CLIP_DEPTH, SPVC_TRUE);
 
     // Metal has no double. SPIRV-Cross carries every double as three floats
@@ -3723,8 +3672,7 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
                         (GLint)spvc_type_get_num_member_types(block_type);
                 }
 
-                // readonly, or every member NonWritable: nothing to copy back
-                // from a stand-in (MGLRenderer.m shortBlock)
+                // readonly: nothing to copy back from a stand-in
                 if (res_type == SPVC_RESOURCE_TYPE_STORAGE_BUFFER)
                 {
                     const SpvDecoration *decs = NULL;
@@ -5236,9 +5184,8 @@ static GLint mslSlotForName(Program *pptr, int stage, const char *name)
     return -1;
 }
 
-// A vertex stage that writes gl_CullDistance, with nothing after it to
-// apply the distances, draws through a twin with a geometry stage that does
-// (cull_distance.c); the link only notes the array's size.
+// A last vertex stage writing gl_CullDistance draws through a twin with a
+// geometry stage (cull_distance.c); the link only notes the array's size.
 static void linkCullProgram(Program *pptr)
 {
     Shader *vs = pptr->shader_slots[_VERTEX_SHADER];
@@ -5248,8 +5195,7 @@ static void linkCullProgram(Program *pptr)
     if (vs == NULL || vs->src == NULL || pptr->geom_shader || pptr->tess.active)
         return;
 
-    // the application's own macros can hide the array's size, so this reads
-    // the preprocessed source when there is one
+    // the application's macros can hide the array size: use preprocessed source
     pptr->cull.count = mglCullDistanceSize(vs->pp_src ? vs->pp_src : vs->src);
 }
 
@@ -6269,13 +6215,8 @@ static void freeSyntheticGeometry(Program *pptr)
 typedef void (*MatSetF)(GLMContext, GLuint, GLint, GLsizei, GLboolean, const GLfloat *);
 typedef void (*MatSetD)(GLMContext, GLuint, GLint, GLsizei, GLboolean, const GLdouble *);
 
-// Gives one uniform the value its declaration starts it with. The location is
-// the struct's own (mglUniformLocationOf); the write goes through the
-// glProgramUniform* setters, by pptr->name, for the conversion each type
-// needs (matrix columns, doubles, booleans). The name finds pptr while it
-// links: a twin links under a hidden name of its own and takes the program's
-// only when published (publishRelink), and an in-place link is of the struct
-// the name finds.
+// Sets one uniform to its declared initial value through glProgramUniform*
+// (for each type's conversion), by pptr->name, which finds pptr while it links.
 static void setUniformInitializer(GLMContext ctx, Program *pptr, const MglUniformInit *u)
 {
     // [columns - 2][rows - 2]
@@ -6622,11 +6563,8 @@ static void dropInactiveStructMembers(Program *pptr)
 
 // What the program interface queries answer from, worked out once the link
 // has succeeded.
-// Whether any stage does image atomics, for the draws that order them
-// (programImageAtomics, MGLRenderer.m). Every link path reflects the program
-// once every stage has been translated, which is what marks an image as used
-// atomically; drawing contexts only read it, so it is never written under
-// one of them.
+// Whether any stage does image atomics (programImageAtomics, MGLRenderer.m).
+// Set only once every stage is translated.
 static void noteImageAtomics(Program *pptr)
 {
     GLboolean any = GL_FALSE;
@@ -6792,12 +6730,9 @@ bool mglBuildNoRasterVertex(GLMContext ctx, Program *pptr)
 // One variant built at a time, whichever context's draw asks for it.
 static pthread_mutex_t variant_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// The translation of a stage rewrites what the program knows of it: its
-// resource lists, its block members, the uniform location table. Another
-// context may be drawing with the program, or asking it for a location, at
-// that moment, so a variant built after the link translates into a copy that
-// reads everything the program has and owns only what the translation
-// rewrites; the program itself is never touched.
+// Translating a stage rewrites the program's resource lists, block members
+// and location table, which another context may be reading. A variant built
+// after the link translates into a copy; the program is never touched.
 static Program *scratchProgramFor(const Program *pptr, int stage)
 {
     Program *scratch = (Program *)malloc(sizeof(Program));
@@ -6827,9 +6762,8 @@ static void freeScratchProgram(Program *scratch, int stage)
 }
 
 // The fragment stage again, run once per sample, for GL_SAMPLE_SHADING.
-// Built the first time a draw needs it, by whichever context draws: the
-// program stays as the link left it, and the variant appears whole, its MSL
-// last.
+// Built on first use by whichever context draws; its MSL is set last so the
+// variant appears whole.
 bool mglBuildSampleRateFragment(GLMContext ctx, Program *pptr)
 {
     Spirv *src = &pptr->spirv[_FRAGMENT_SHADER];
@@ -6895,12 +6829,9 @@ bool mglBuildSampleRateFragment(GLMContext ctx, Program *pptr)
     return true;
 }
 
-// MSL for a draw into both of a window's colour buffers (GL_FRONT_AND_BACK,
-// GL_LEFT): Metal sends one fragment output to one attachment, so the variant
-// writes its colour 0 to colour 1 as well. Made from the stage's own MSL by
-// adding the second output and copying the first into it before every return
-// of the entry point. NULL when there is nothing to copy (no colour 0, or a
-// second dual-source colour, which goes to attachment 0 only).
+// MSL for a draw into both window colour buffers (GL_FRONT_AND_BACK,
+// GL_LEFT): Metal sends one output to one attachment, so colour 0 is copied to
+// colour 1. NULL when there is nothing to copy (no colour 0, or dual-source).
 static char *bothBuffersMsl(const char *msl, const char *entry)
 {
     char head[256], start[512];
@@ -7043,12 +6974,9 @@ static char *bothBuffersMsl(const char *msl, const char *entry)
     return out;
 }
 
-// The fragment stage writing both of a window's colour buffers, built the
-// first time a draw under GL_FRONT_AND_BACK or GL_LEFT needs it, by whichever
-// context draws. It is the stage's own MSL with one more output, so it reads
-// the program's resources exactly as the stage does and the program is never
-// touched; it appears whole, its MSL last. False when the stage has no colour
-// to copy.
+// The fragment stage writing both window colour buffers, built on first use
+// by whichever context draws; its MSL is set last. False when the stage has
+// no colour to copy.
 bool mglBuildBothBuffersFragment(GLMContext ctx, Program *pptr)
 {
     Spirv *src = &pptr->spirv[_FRAGMENT_SHADER];
@@ -7190,11 +7118,9 @@ static void relinkInUse(GLMContext ctx, Program *p);
 
 void mglLinkOwnProgram(GLMContext ctx, GLuint program);
 
-// glLinkProgram. In a share group of two or more contexts every link of an
-// application's program is made on a twin (relinkInUse): another context may
-// be drawing with the program, or bind it while this links, and a program
-// reachable by name is never rebuilt in place under it. A context on its own
-// links in place, as before.
+// glLinkProgram. With two or more contexts in the share group, an
+// application's program links on a twin (relinkInUse), since another context
+// may be drawing with it; a lone context links in place.
 void mglLinkProgram(GLMContext ctx, GLuint program)
 {
     Program *pptr = findProgram(ctx, program);
@@ -7216,9 +7142,8 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
     relinkInUse(ctx, pptr);
 }
 
-// The link itself, in place: a context on its own, and the programs MGL makes
-// for itself (twins, pipeline programs, fixed-function programs), which no
-// other context can find.
+// The link itself, in place: for a lone context, and for MGL's own programs,
+// which no other context can find.
 void mglLinkOwnProgram(GLMContext ctx, GLuint program)
 {
     Program *pptr = findProgram(ctx, program);
@@ -7255,8 +7180,8 @@ void mglLinkOwnProgram(GLMContext ctx, GLuint program)
     GLuint serial = pptr->link_serial;
     linkProgram(ctx, program);
 
-    // a link that failed after tearing the old executable down leaves
-    // nothing to run; only a refusal before that (the program in use) keeps it
+    // a link that failed after tearing down the old executable leaves nothing
+    // to run
     if (pptr->link_status != GL_TRUE && pptr->link_serial != serial)
         pptr->executable = GL_FALSE;
 
@@ -7294,9 +7219,20 @@ void mglLinkOwnProgram(GLMContext ctx, GLuint program)
         freeGlslCopies(pptr->link_glsl);
 }
 
-// Whether p is in use (GL 4.6 7.3): a stage of any program pipeline object,
-// bound or not, which BindProgramPipeline can make current again at any time;
-// or the current program of some context of the share group.
+// Whether p is in use (GL 4.6 7.3): a stage of any program pipeline, bound or
+// not, or current in any context. A struct a relink replaced still counts as p.
+static bool isThisProgram(const Program *p, const Program *x)
+{
+    if (x == NULL)
+        return false;
+    if (x == p)
+        return true;
+    for (const Program *q = p->replaced; q; q = q->replaced_next)
+        if (q == x)
+            return true;
+    return false;
+}
+
 static bool programInUse(GLMContext ctx, Program *p)
 {
     MGLShareGroup *g = ctx->state.share;
@@ -7309,34 +7245,29 @@ static bool programInUse(GLMContext ctx, Program *p)
         return ctx->state.program == p;
 
     pthread_mutex_lock(&g->lock);
+    for (const Program *q = p->replaced; q && !used; q = q->replaced_next)
+        used = q->pipeline_refs != 0;
     for (GLuint i = 0; i < g->context_count && !used; i++)
     {
         GLMContext c = g->contexts[i];
         ProgramPipeline *pp = c->state.program_pipeline;
 
-        used = c->state.program == p;
+        used = isThisProgram(p, c->state.program);
         for (int s = 0; pp && !used && s < _MAX_SHADER_TYPES; s++)
-            used = pp->stage_programs[s] == p;
+            used = isThisProgram(p, pp->stage_programs[s]);
     }
     pthread_mutex_unlock(&g->lock);
 
     return used;
 }
 
-// GL 4.6 section 7.3: a program in use that fails to relink keeps drawing with
-// the executable it had, and its uniform values. The link rebuilds a program
-// in place, so for a program in use, and for every application program once
-// the share group has a second context (mglLinkProgram), it is done on a twin
-// with the same shaders and link-time settings. A twin that fails leaves the
-// program as it was but for its status and log. One that links gives a lone
-// context's program its link (adoptLink), so the work is done once; in a
-// share group the twin becomes the program instead (publishRelink).
+// GL 4.6 7.3: a program in use that fails to relink keeps its executable and
+// uniform values, so such a link is done on a twin. On success a lone
+// context's program adopts the twin's link (adoptLink); in a share group the
+// twin becomes the program (publishRelink).
 void mglLinkProgram(GLMContext ctx, GLuint program);
 
-// What is the program's own rather than its link's: its name and lifetime,
-// what is attached and set for the next link, and what MGL made from it and
-// drops when its link serial moves on. The rest is the link, which the two
-// exchange.
+// Swaps the @link fields of p and twin; the @program and @struct ones stay.
 static void adoptLink(Program *p, Program *twin)
 {
     Program old = *p;
@@ -7365,32 +7296,18 @@ static void adoptLink(Program *p, Program *twin)
     MGL_KEEP(frag_binds);
     MGL_KEEP(attrib_bind_count);
     MGL_KEEP(frag_bind_count);
-    // each context's twins stay with the program; their serials no longer
-    // match the link it now has, so the next draw makes them again
+    // the twins' serials no longer match, so the next draw remakes them
     MGL_KEEP(twins);
     MGL_KEEP(wide_line_gs);
 #undef MGL_KEEP
 }
 
-static void relinkInUseLocked(GLMContext ctx, Program *p);
 
-// A program in use in a share group of two or more contexts, linked again:
-// the twin that linked becomes the program, and p, which the other contexts
-// may be drawing with on other threads, is never written. GL 4.6 5.3.3 rule 1
-// gives this context the new executable at once, and rule 3 lets the others
-// draw with the old one until they bind the program again (rule 4), flush or
-// swap (mglFollowRelinks), which then frees p if nothing else holds it.
-//
-// What moves and what stays is marked field by field in the Program struct
-// (@program, @link, @struct). The twin was made with every @program field
-// (relinkInUseLocked: the shaders with references of their own, the feedback
-// varyings, the attribute and fragment-data bindings, separable, the binary
-// hint and the wide-line stage), and its link set link_status,
-// validate_status and log; here it takes the name, so the object label too,
-// and the deletion flag. p keeps everything of its link, its
-// per-context twins (made from that link) and its own shader references,
-// which its lazily made variants still read (spirvToMetal). It holds a
-// reference on the twin (successor) until it goes.
+// The linked twin becomes the program; p, which other threads may be drawing
+// with, is never written. This context takes the new executable at once (GL
+// 4.6 5.3.3 rule 1); others keep the old one until they bind, flush or swap
+// (rule 3, mglFollowRelinks). p holds a reference on the twin until it goes.
+// See the @program/@link/@struct marks in Program for what moves.
 //
 // Under the share group's lock, which relinkInUse holds.
 static void publishRelink(GLMContext ctx, Program *p, Program *twin)
@@ -7412,11 +7329,8 @@ static void publishRelink(GLMContext ctx, Program *p, Program *twin)
     p->successor = twin;
     twin->refcount++;
 
-    // The structs p replaced need only the newest, which carries the name,
-    // not each its own successor: they move their reference to the twin, so
-    // a struct in between goes as soon as no context draws with it. A context
-    // that never flushes or binds again keeps two structs alive however often
-    // another relinks, not one per relink.
+    // the structs p replaced point straight at the twin, so p can go as soon
+    // as no context draws with it
     for (Program *q = p->replaced; q; q = q->replaced_next)
     {
         twin->refcount++;
@@ -7462,8 +7376,8 @@ static void publishRelink(GLMContext ctx, Program *p, Program *twin)
         }
     }
 
-    // p is no GL object's any more: it goes when the last context drawing
-    // with it lets go (freeDeletedProgram leaves the name, now the twin's)
+    // p goes when the last context drawing with it lets go; the name is now
+    // the twin's
     p->delete_status = GL_TRUE;
     __atomic_store_n(&p->superseded, true, __ATOMIC_RELAXED);
 
@@ -7472,13 +7386,18 @@ static void publishRelink(GLMContext ctx, Program *p, Program *twin)
 
 }
 
-// The copy is MGL's own: the share group's lock is held from its name's first
-// use to its last, so no other context sees the name, and once linked it
-// leaves the tables (mglHideProgram) and is freed directly, or takes the
-// program's name (publishRelink).
+// The twin's name is used only under the share group's lock, so no other
+// context sees it; once linked the twin is hidden (mglHideProgram) and either
+// freed or published (publishRelink).
+static Program *startRelink(GLMContext ctx, Program *p);
+static void finishRelink(GLMContext ctx, Program *p, Program *twin);
+
+// The twin is made and published under the share group's lock, but linked
+// outside it. A reference keeps p alive meanwhile.
 static void relinkInUse(GLMContext ctx, Program *p)
 {
     MGLShareGroup *g = ctx->state.share;
+    Program *twin = NULL;
     bool recording;
 
     if (g)
@@ -7487,14 +7406,60 @@ static void relinkInUse(GLMContext ctx, Program *p)
     // under this lock (mglHoldFeedbackProgram)
     recording = p->xfb_users > 0;
     if (!recording)
-        relinkInUseLocked(ctx, p);
+    {
+        twin = startRelink(ctx, p);
+        if (twin)
+            p->refcount++;
+    }
+    if (twin == NULL && g)
+        pthread_mutex_unlock(&g->lock);
+
+    ERROR_CHECK_RETURN(!recording, GL_INVALID_OPERATION);
+    if (twin == NULL)
+        return;
+
+    // hidden while the lock is let go; its name stays reserved
+    Program *in_hand = ctx->twin_in_hand;
+
+    removeHashElement(&SHARED(program_table), twin->name);
+    ctx->twin_in_hand = twin;
+    if (g)
+        pthread_mutex_unlock(&g->lock);
+
+    ctx->error_suppress++;
+    mglLinkOwnProgram(ctx, twin->name);
+    ctx->error_suppress--;
+
+    if (g)
+        pthread_mutex_lock(&g->lock);
+
+    // another context's relink may have replaced p meanwhile
+    Program *now = p;
+
+    while (now->superseded && now->successor)
+        now = now->successor;
+
+    recording = now->xfb_users > 0;
+    if (recording)
+    {
+        mglHideProgram(ctx, twin);
+        mglFreeProgram(ctx, twin);
+    }
+    else
+        finishRelink(ctx, now, twin);
+    ctx->twin_in_hand = in_hand;
+
+    if (--p->refcount == 0 && p->delete_status)
+        freeDeletedProgram(ctx, p);
     if (g)
         pthread_mutex_unlock(&g->lock);
 
     ERROR_CHECK_RETURN(!recording, GL_INVALID_OPERATION);
 }
 
-static void relinkInUseLocked(GLMContext ctx, Program *p)
+// A copy of p with its shaders and link-time settings, ready to link. Under
+// the share group's lock.
+static Program *startRelink(GLMContext ctx, Program *p)
 {
     GLuint name = mglCreateProgram(ctx);
     Program *twin = findProgram(ctx, name);
@@ -7505,7 +7470,7 @@ static void relinkInUseLocked(GLMContext ctx, Program *p)
         p->validate_status = GL_FALSE;
         free(p->log);
         p->log = strdup("link failed: out of memory");
-        return;
+        return NULL;
     }
 
     for (int s = 0; s < _MAX_SHADER_TYPES; s++)
@@ -7539,15 +7504,17 @@ static void relinkInUseLocked(GLMContext ctx, Program *p)
         if (p->frag_binds[i].name)
             mglBindFragDataLocationIndexed(ctx, name, p->frag_binds[i].location, p->frag_binds[i].index,
                                            p->frag_binds[i].name);
-
-    mglLinkOwnProgram(ctx, name);
     ctx->error_suppress--;
 
-    // In a share group the twin takes the program's place, and the struct
-    // other contexts may draw with is left as it is. A failed link too, when
-    // nothing uses the program: "If LinkProgram failed, any information about
-    // a previous link of that program object is lost" (GL 4.6 7.3), while a
-    // program in use keeps its executable (below).
+    return twin;
+}
+
+// Under the share group's lock.
+static void finishRelink(GLMContext ctx, Program *p, Program *twin)
+{
+    // In a share group the twin takes the program's place, even after a
+    // failed link if nothing uses the program (GL 4.6 7.3: a failed link
+    // loses the previous one); a program in use keeps its executable.
     if (ctx->state.share && ctx->state.share->context_count >= 2 &&
         (twin->link_status == GL_TRUE || !programInUse(ctx, p)))
     {
@@ -7570,8 +7537,8 @@ static void relinkInUseLocked(GLMContext ctx, Program *p)
     mglFreeProgram(ctx, twin);
 }
 
-// Why glslang will not link the program's own shaders together, or NULL if
-// it will. Only asked after a link has already failed, for its log.
+// Why glslang won't link the program's shaders, or NULL; for the log after
+// a failed link.
 static char *glslangLinkProblem(GLMContext ctx, Program *pptr)
 {
     glslang_program_t *trial = glslang_program_create();
@@ -7643,10 +7610,8 @@ static void linkProgram(GLMContext ctx, GLuint program)
     pptr->validate_status = GL_FALSE;
     mglFreeResourceTable(&pptr->resources);
 
-    // GL 4.6 7.3: the new executable is made of the shaders attached now. The
-    // stages linked below replace what they had; a stage with no shader now
-    // (detached since the last link) must not keep its old uniforms, outputs,
-    // subroutines or Metal function.
+    // GL 4.6 7.3: the new executable is made of the shaders attached now, so
+    // clear stages detached since the last link
     for (int s = 0; s < _MAX_SHADER_TYPES; s++)
         if (pptr->shader_slots[s] == NULL)
             freeStageLink(pptr, s);
@@ -7654,13 +7619,11 @@ static void linkProgram(GLMContext ctx, GLuint program)
     // the new executable's uniforms start from their initialisers or zero
     mglResetProgramUniforms(ctx, pptr);
 
-    // every link gets a number no other link has had, even with two
-    // contexts linking at once
+    // unique, even with two contexts linking at once
     static GLuint serial;
     pptr->link_serial = __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED);
     pptr->maps_serial = mglNextMapsSerial();
-    // a program in use maps its buffers again for the new link at the next
-    // draw; an ended render pass no longer forces that remap
+    // a program in use remaps its buffers at the next draw
     ctx->state.dirty_bits |= DIRTY_PROGRAM;
     pptr->uses_draw_id = -1;
     pptr->uses_point_coord = -1;
@@ -7696,8 +7659,7 @@ static void linkProgram(GLMContext ctx, GLuint program)
         }
     }
 
-    // and the varyings it records, which glTransformFeedbackVaryings changes
-    // only for the next link
+    // and the varyings it records, as of this link
     for (GLsizei i = 0; i < pptr->linked_xfb_count; i++)
         free(pptr->linked_xfb_varyings[i]);
     free(pptr->linked_xfb_varyings);
@@ -7995,8 +7957,8 @@ static void linkProgram(GLMContext ctx, GLuint program)
         // the strides its xfb qualifiers give are still the program's to report
         noteShaderCapture(pptr);
         assignUniformLocations(pptr);
-        // it has no driver uniforms of its own; the last link's ids must not
-        // outlive it (mglAssignDriverStorage is not reached from here)
+        // drop the last link's driver uniform ids (mglAssignDriverStorage
+        // isn't reached from here)
         free(pptr->driver_ids);
         pptr->driver_ids = NULL;
         pptr->executable = pptr->executable || pptr->link_status == GL_TRUE;
@@ -8267,10 +8229,8 @@ void mglUseProgram(GLMContext ctx, GLuint program)
     programsUnlock(held);
 }
 
-// The struct behind the name may not be the one current here, though the
-// name is the same: another context's relink in use put a new one in its
-// place (publishRelink), which binding the name again takes (GL 4.6 5.3.3
-// rule 4). So this compares structs, never names.
+// Compares structs, not names: another context's relink may have put a new
+// struct behind the same name, which rebinding takes (GL 4.6 5.3.3 rule 4).
 static void useProgramLocked(GLMContext ctx, GLuint program)
 {
     Program *pptr;
@@ -8285,8 +8245,7 @@ static void useProgramLocked(GLMContext ctx, GLuint program)
 
         ERROR_CHECK_RETURN(pptr, mglProgramNameError(ctx, program));
 
-        // the last link must have succeeded (GL 4.6 7.3): an executable kept
-        // through a failed relink runs on only where it is already in use
+        // the last link must have succeeded (GL 4.6 7.3)
         ERROR_CHECK_RETURN(pptr->link_status == GL_TRUE, GL_INVALID_OPERATION);
 
         mglResetSubroutines(ctx, pptr);
@@ -8298,8 +8257,7 @@ static void useProgramLocked(GLMContext ctx, GLuint program)
 
     if (ctx->state.program != pptr)
     {
-        // the new reference first (moveProgramRef): the old struct may be the
-        // last holder of this one
+        // new reference first (moveProgramRef)
         moveProgramRef(ctx, &ctx->state.program, pptr);
 
         // the queryable GL_CURRENT_PROGRAM lives in a separate variable
@@ -8311,9 +8269,8 @@ static void useProgramLocked(GLMContext ctx, GLuint program)
             ctx->state.dirty_bits |= DIRTY_PROGRAM;
     }
 
-    // binding at one point re-attaches the program at all of this context's
-    // (GL 4.6 5.3.3 rule 4): a bound pipeline's stages another context
-    // relinked move now too, not at the next flush
+    // rebinding at one point rebinds everywhere (GL 4.6 5.3.3 rule 4), so a
+    // bound pipeline's relinked stages move now too
     mglFollowRelinks(ctx);
 }
 
@@ -8471,8 +8428,8 @@ GLint  mglGetAttribLocation(GLMContext ctx, GLuint program, const GLchar *name)
 	return mglAttribLocationOf(ptr, name);
 }
 
-// An attribute's location in the executable the program runs, the one kept
-// after a failed relink; for MGL's own copies of the program (GL 4.6 7.3)
+// An attribute's location in the kept executable, even after a failed
+// relink; for MGL's own copies of the program (GL 4.6 7.3)
 GLint mglAttribLocationOf(Program *ptr, const GLchar *name)
 {
 	// An array attribute takes one location per element, and GL lets the
@@ -8681,8 +8638,7 @@ void mglGetProgramiv(GLMContext ctx, GLuint program, GLenum pname, GLint *params
             *params = pptr->link_status == GL_TRUE ? pptr->resources.count[MGL_RES_ATOMIC_BUFFER] : 0;
             break;
 
-        // GL 4.6 section 11.1.2.1: what the last link took, not what
-        // glTransformFeedbackVaryings has set for the next one
+        // GL 4.6 11.1.2.1: as of the last link
         case GL_TRANSFORM_FEEDBACK_VARYINGS:
             *params = pptr->link_status == GL_TRUE ? pptr->linked_xfb_count : 0;
             break;
@@ -8880,9 +8836,8 @@ void mglBindProgramPipeline(GLMContext ctx, GLuint pipeline)
     STATE(var.program_pipeline_binding) = pipeline;
     STATE(dirty_bits) |= DIRTY_PROGRAM;
 
-    // binding it again re-attaches its stages: one another context relinked
-    // takes the new executable (GL 4.6 5.3.2), and so does this context's
-    // program, rebinding at one point being a rebinding at all (5.3.3 rule 4)
+    // rebinding re-attaches its stages, taking relinked executables (GL 4.6
+    // 5.3.2, 5.3.3 rule 4)
     mglFollowRelinks(ctx);
 
     // binding a pipeline resets its stages' subroutine choices, as
@@ -8892,8 +8847,7 @@ void mglBindProgramPipeline(GLMContext ctx, GLuint pipeline)
             mglResetSubroutines(ctx, ptr->stage_programs[s]);
 }
 
-// A context going away while its share group lives on: the programs its
-// pipelines name are no longer in use through them.
+// releases the programs a departing context's pipelines hold
 void mglReleasePipelineStages(GLMContext ctx)
 {
     for (size_t k = 0; k < STATE(program_pipeline_table).size; k++)
@@ -8903,8 +8857,7 @@ void mglReleasePipelineStages(GLMContext ctx)
         if (pp == NULL)
             continue;
 
-        // as deleting the pipeline would: a deleted program, or one a relink
-        // replaced, that only these held goes now
+        // as deleting the pipeline would
         for (int s = 0; s < _MAX_SHADER_TYPES; s++)
             setPipelineStage(ctx, pp, s, NULL);
         setPipelineActive(ctx, pp, NULL);
@@ -8960,15 +8913,17 @@ static void setPipelineActive(GLMContext ctx, ProgramPipeline *pp, Program *p)
     programsUnlock(held);
 }
 
-// The struct that now carries the GL program object a replaced struct was:
-// the last of its successors, which each held the next. Under the program
-// table's lock.
+// The newest successor of a replaced struct. Under the program table's lock.
 static Program *liveProgramFor(GLMContext ctx, Program *old)
 {
     Program *now = old->successor;
 
     while (now && now->superseded)
         now = now->successor;
+
+    // a failed link has nothing to draw with; keep the old executable
+    if (now && now->link_status != GL_TRUE)
+        return NULL;
 
     return now;
 }
@@ -8987,10 +8942,8 @@ static bool pipelineSuperseded(const ProgramPipeline *pp)
     return programSuperseded(pp->active);
 }
 
-// Moves a pipeline's stages, and its active program, off structs a relink in
-// another context replaced and onto the program now under the same name, as
-// glUseProgramStages with that program would (GL 4.6 5.3.2: binding a
-// container again re-attaches what it holds).
+// Moves a pipeline's stages and active program off replaced structs onto
+// their successors (GL 4.6 5.3.2).
 static void followPipelineRelinks(GLMContext ctx, ProgramPipeline *pp)
 {
     bool moved = false;
@@ -9030,15 +8983,9 @@ static void followPipelineRelinks(GLMContext ctx, ProgramPipeline *pp)
     }
 }
 
-// A context still drawing with a struct a relink in another context replaced
-// moves to the new one at its own frame boundary and at glFlush and glFinish,
-// as binding it again would. GL 4.6 5.3.3 rule 3 lets it draw with either
-// executable until it binds again; this bounds how long it keeps the old one
-// for an application that sets its program once and never binds it again
-// while a loader context relinks it. One test per call when nothing was
-// relinked. Feedback that is active, paused or not, keeps its program: a
-// paused recording resumes with the executable it began with (GL 4.6 13.3.2
-// lets no relink change it; mglLinkProgram refuses one).
+// Moves this context off structs another context's relink replaced, as
+// rebinding would. GL 4.6 5.3.3 rule 3 allows waiting until a rebind, but an
+// app may never rebind. Active or paused feedback keeps its program (13.3.2).
 void mglFollowRelinks(GLMContext ctx)
 {
     Program *p = ctx->state.program;
@@ -9048,10 +8995,8 @@ void mglFollowRelinks(GLMContext ctx)
     if (!programSuperseded(p) && !(pp && pipelineSuperseded(pp)))
         return;
 
-    // This also leaves a bound pipeline's stages that the feedback does not
-    // record with on their old executables until the first flush, swap or
-    // bind after End. GL allows that (5.3.3 rule 3), and it costs nothing
-    // while recording.
+    // a bound pipeline's other stages also wait until after End (allowed by
+    // 5.3.3 rule 3)
     if (tf && tf->active)
         return;
 
@@ -9076,19 +9021,13 @@ void mglFollowRelinks(GLMContext ctx)
         followPipelineRelinks(ctx, pp);
 }
 
-// GL 4.6 13.3.2: "An INVALID_OPERATION error is generated by ... LinkProgram
-// or ProgramBinary if program is the name of a program being used by one or
-// more transform feedback objects, even if the objects are not currently
-// bound or are paused". A feedback object uses the program whose outputs it
-// records from BeginTransformFeedback to EndTransformFeedback. It holds that
-// struct, a reference and a count in xfb_users, which every context's link
-// reads under the share group's lock (relinkInUse), so no context relinks it
-// while any feedback object records with it, and a feedback object never
-// records with a struct a relink replaced.
+// GL 4.6 13.3.2: LinkProgram fails on a program any transform feedback object
+// uses, even unbound or paused. From Begin to End a feedback object holds its
+// program's struct (a reference and xfb_users), which links check under the
+// share group's lock.
 //
-// Begin takes the lock, moves the context to the struct a relink elsewhere
-// put in its program's place (as a flush would), and holds the program before
-// letting go, so no relink can publish in between.
+// Begin follows any relink and holds the program under the lock, so no relink
+// can publish in between.
 pthread_mutex_t *mglFeedbackBeginLock(GLMContext ctx)
 {
     pthread_mutex_t *held = programsLock(ctx);
@@ -9451,9 +9390,7 @@ GLuint mglGetSubroutineIndex(GLMContext ctx, GLuint program, GLenum shadertype, 
     ERROR_CHECK_RETURN_VALUE(name, GL_INVALID_VALUE, GL_INVALID_INDEX);
     ERROR_CHECK_RETURN_VALUE(validShaderType(shadertype), GL_INVALID_ENUM, GL_INVALID_INDEX);
 
-    // GetProgramResourceIndex, which it is (GL 4.6 7.10), raises no error
-    // for a failed link (7.3.1): nothing is found, though an executable from
-    // before may still run
+    // a failed link raises no error here (GL 4.6 7.3.1, 7.10): nothing is found
     if (pptr->link_status != GL_TRUE)
         return GL_INVALID_INDEX;
 
@@ -9629,8 +9566,7 @@ void mglWriteSubroutineSelectors(GLMContext ctx, Program *to, const SubroutineIn
 
         snprintf(sel, sizeof(sel), "%s%s%d", si->uniform_names[u], MGL_SUBROUTINE_SUFFIX, stage);
 
-        // through the struct, never by its name, which after a relink in
-        // another context names the struct that replaced it
+        // through the struct, not its name, which a relink may have moved
         loc = mglUniformLocationOf(to, sel);
 
         if (loc >= 0)
@@ -10744,9 +10680,8 @@ void mglGetProgramStageiv(GLMContext ctx, GLuint program, GLenum shadertype, GLe
     }
 }
 
-// A fragment output's location and index in the executable the program
-// runs, the one kept after a failed relink; for MGL's own copies of the
-// program (GL 4.6 7.3). The GL commands refuse a failed link.
+// A fragment output's location and index in the kept executable, even after
+// a failed relink; for MGL's own copies of the program (GL 4.6 7.3)
 GLint mglFragDataLocationOf(Program *ptr, const GLchar *name)
 {
     SpirvResourceList *l = &ptr->spirv_resources_list[_FRAGMENT_SHADER][SPVC_RESOURCE_TYPE_STAGE_OUTPUT];
@@ -10985,16 +10920,14 @@ void mglShaderStorageBlockBinding(GLMContext ctx, GLuint program, GLuint storage
         }
     }
 
-    // bindings are read at draw time, as for glUniformBlockBinding: the
-    // Metal functions stay as they are, which other contexts may be drawing
-    // with
+    // read at draw time, as for glUniformBlockBinding; the Metal functions
+    // stay as they are
     pptr->maps_serial = mglNextMapsSerial();
     ctx->state.dirty_bits |= DIRTY_BUFFER_BASE_STATE;
 }
 
-// A link or block-binding change gets a number no other has had, so a context
-// whose buffer maps were built before it, from any program, sees it at its
-// next draw.
+// unique per link or block-binding change, so stale buffer maps show at the
+// next draw
 GLuint mglNextMapsSerial(void)
 {
     static GLuint serial;

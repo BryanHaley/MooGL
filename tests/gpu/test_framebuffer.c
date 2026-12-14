@@ -579,9 +579,8 @@ GPU_TEST(framebuffer, swapped_attachments_keep_what_was_drawn)
     glDeleteBuffers(1, &vbo);
 }
 
-// glBindFramebuffer of the framebuffer already bound skips the render pass
-// change, unless its attachments changed since: then the next draw has to go
-// into the new texture.
+// rebinding the bound framebuffer skips the pass change, unless its
+// attachments changed since
 GPU_TEST(framebuffer, reattaching_on_the_bound_framebuffer_then_rebinding_it_draws_to_the_new_texture)
 {
     static const char *vs =
@@ -1120,9 +1119,8 @@ GPU_TEST(framebuffer, stretched_blits_keep_rows_in_order)
     glClearColor(0, 0, 0, 0);
 }
 
-// A blit drawn into part of a target (here into another format, so it is
-// drawn, not copied) leaves the rest of the target as it was; one over all of
-// it replaces every pixel. Reads the whole target, not a sample of it.
+// A blit into another format is drawn, not copied. A partial blit must leave
+// the rest of the target alone. Checks the whole target.
 static GLuint blit_fbo(GLuint *tex, GLenum format, int size)
 {
     GLuint fbo;
@@ -1844,8 +1842,8 @@ GPU_TEST(rbo, new_multisample_renderbuffer_resolves_to_zero)
 
 GPU_TEST(framebuffer, blending_is_skipped_for_an_integer_target)
 {
-    // GL 4.6 17.3.6: an integer colour buffer is not blended, whatever
-    // GL_BLEND says. Metal aborts on a pipeline that asks for it.
+        // GL 4.6 17.3.6: an integer colour buffer is not blended; Metal aborts on
+        // a pipeline that asks for it
     static const char *vs =
         "#version 430 core\n"
         "layout(location = 0) in vec2 p;\n"
@@ -2058,8 +2056,7 @@ GPU_TEST(framebuffer, clear_buffer_between_draws_clears_one_of_two_draw_buffers)
     glDeleteTextures(2, tex);
 }
 
-// glClearBuffer* writes through the colour mask as glClear does (GL 4.6
-// 17.4.3.1), also when it opens a pass of its own
+// GL 4.6 17.4.3.1, also when the clear opens a pass of its own
 GPU_TEST(framebuffer, a_masked_clear_buffer_keeps_the_masked_channels)
 {
     static const GLfloat white[4] = { 1, 1, 1, 1 };
@@ -2219,7 +2216,7 @@ GPU_TEST(framebuffer, a_depth_clear_with_depth_writes_off_keeps_the_depth)
     glDeleteTextures(2, tex);
 }
 
-// A clear drawn in an open pass converts to sRGB as a load action does
+// a clear drawn in an open pass converts to sRGB as a load action does
 GPU_TEST(framebuffer, srgb_clears_match_in_and_out_of_a_pass)
 {
     ClearKit k;
@@ -2301,7 +2298,6 @@ GPU_TEST(framebuffer, a_clear_after_binding_away_and_back_lands_in_order)
     glDeleteTextures(2, tex);
 }
 
-// The clear drawn into an open pass reaches memory when a switch ends the pass
 GPU_TEST(framebuffer, a_clear_with_no_draw_after_it_on_a_framebuffer_left)
 {
     ClearKit k;
@@ -2332,8 +2328,6 @@ GPU_TEST(framebuffer, a_clear_with_no_draw_after_it_on_a_framebuffer_left)
     glDeleteTextures(2, tex);
 }
 
-// A scissor box covering a smaller target drawn earlier does not cover this
-// one: the clear stays in its box
 GPU_TEST(framebuffer, a_scissored_clear_after_a_smaller_target_stays_in_its_box)
 {
     ClearKit k;
@@ -2369,8 +2363,6 @@ GPU_TEST(framebuffer, a_scissored_clear_after_a_smaller_target_stays_in_its_box)
     glDeleteTextures(2, tex);
 }
 
-// A glClear waiting as a load action, then a scissored glClearBuffer*: the
-// second keeps its scissor box
 GPU_TEST(framebuffer, a_scissored_clear_buffer_after_a_waiting_clear_keeps_its_box)
 {
     static const GLfloat blue[4] = { 0, 0, 1, 1 };
@@ -2397,8 +2389,6 @@ GPU_TEST(framebuffer, a_scissored_clear_buffer_after_a_waiting_clear_keeps_its_b
 
 /* ---------- the pipeline across framebuffers of other formats ---------- */
 
-// A float target drawn after an 8-bit one, in a pass of its own, keeps
-// values above one.
 GPU_TEST(framebuffer, an_rgba16f_target_after_an_rgba8_one_keeps_its_values)
 {
     ClearKit k;
@@ -2431,10 +2421,7 @@ GPU_TEST(framebuffer, an_rgba16f_target_after_an_rgba8_one_keeps_its_values)
     glDeleteTextures(2, tex);
 }
 
-// An RGB target drawn after an RGBA one of the same Metal format keeps its
-// alpha at one, while the RGBA one takes the shader's alpha. GL reads an RGB
-// buffer's alpha as one, so what is stored shows through a blend that
-// multiplies by the destination alpha.
+// GL reads an RGB buffer's alpha as one, which a blend by destination alpha shows.
 GPU_TEST(framebuffer, an_rgb_target_after_an_rgba_one_keeps_alpha_one)
 {
     ClearKit k;
@@ -2479,8 +2466,7 @@ GPU_TEST(framebuffer, an_rgb_target_after_an_rgba_one_keeps_alpha_one)
     glDeleteTextures(2, tex);
 }
 
-// Switching to a second framebuffer of the same formats starts a new pass
-// that reuses the pipeline; every piece of state set before still applies.
+// the new pass reuses the pipeline; all state set before must still apply
 GPU_TEST(framebuffer, a_new_pass_after_a_framebuffer_switch_has_all_state)
 {
     // in the viewport: the left half counter-clockwise (front), the right
@@ -2569,9 +2555,8 @@ GPU_TEST(framebuffer, a_new_pass_after_a_framebuffer_switch_has_all_state)
     glDeleteTextures(2, tex[1]);
 }
 
-// A target with a depth and/or stencil image, one without, and the first
-// again: each pass's pipeline names the depth and stencil formats the pass
-// has (Metal's validation layer reports a mismatch).
+// each pass's pipeline must name the pass's depth and stencil formats (Metal's
+// validation reports a mismatch)
 GPU_TEST(framebuffer, targets_with_and_without_depth_alternate_cleanly)
 {
     static const struct { GLenum format, attach; const char *what; } kinds[] = {
@@ -2635,8 +2620,6 @@ GPU_TEST(framebuffer, targets_with_and_without_depth_alternate_cleanly)
     clearKitFree(&k);
 }
 
-// GL_FRAMEBUFFER_SRGB switched on after a glFlush: the next draw into an
-// sRGB target is encoded
 GPU_TEST(framebuffer, framebuffer_srgb_enabled_after_a_new_pass_encodes)
 {
     ClearKit k;
@@ -2668,9 +2651,8 @@ GPU_TEST(framebuffer, framebuffer_srgb_enabled_after_a_new_pass_encodes)
     glDeleteTextures(1, &tex);
 }
 
-// glClear writes the buffers selected for drawing now (§17.4.3): after
-// glDrawBuffer(GL_FRONT) on the default framebuffer, a clear lands in FRONT
-// and leaves what was drawn into BACK alone, even with BACK's pass open.
+// GL 4.6 §17.4.3: glClear writes the buffers selected now, even with BACK's
+// pass still open
 GPU_TEST(framebuffer, a_clear_after_switching_the_default_draw_buffer_leaves_the_old_one)
 {
     static const char *vs =
@@ -2713,9 +2695,8 @@ GPU_TEST(framebuffer, a_clear_after_switching_the_default_draw_buffer_leaves_the
     glDeleteProgram(prog);
 }
 
-// glClearBuffer* depth outside [0,1] while the pass is open (§17.4.3.1): a
-// fixed-point depth buffer takes it clamped, with glClearBufferfi's stencil
-// as well; a floating-point one takes it as given.
+// GL 4.6 §17.4.3.1: fixed-point depth is clamped (with glClearBufferfi's
+// stencil too), floating-point depth is taken as given
 GPU_TEST(framebuffer, a_depth_clear_buffer_outside_zero_one_between_draws)
 {
     static const GLfloat two = 2.0f;
@@ -2772,8 +2753,7 @@ GPU_TEST(framebuffer, a_depth_clear_buffer_outside_zero_one_between_draws)
     glDeleteTextures(2, tex);
 }
 
-// New storage for an attached texture or renderbuffer while its framebuffer's
-// pass is open: the clear and the draws after it reach the new image (§9.2.8).
+// GL 4.6 §9.2.8, with the framebuffer's pass open
 GPU_TEST(framebuffer, a_clear_and_draw_after_respecifying_an_attachment_reach_the_new_image)
 {
     ClearKit k;
@@ -2835,8 +2815,7 @@ GPU_TEST(framebuffer, a_clear_and_draw_after_respecifying_an_attachment_reach_th
     clearKitFree(&k);
 }
 
-// The same with the attachment's storage remade at the same size: by
-// glTexStorage2D on a mutable texture, or glTexImage2D again.
+// remade by glTexStorage2D on a mutable texture, or glTexImage2D again
 GPU_TEST(framebuffer, a_clear_and_draw_after_remaking_an_attachment_at_the_same_size_reach_the_new_image)
 {
     ClearKit k;
@@ -2885,10 +2864,8 @@ GPU_TEST(framebuffer, a_clear_and_draw_after_remaking_an_attachment_at_the_same_
     clearKitFree(&k);
 }
 
-/* glBlitFramebuffer after a dispatch, a draw, a clear or a fence that left an
-   encoder open: a resolve out of a multisampled framebuffer, then a blit
-   twice the size, which is drawn across. Neither may open its encoder while
-   another is open, and both see the work. */
+/* After a dispatch, draw, clear or fence that left an encoder open: a resolve
+   out of a multisampled framebuffer, then a blit twice the size, drawn across. */
 GPU_TEST(framebuffer, blit_after_work_left_open)
 {
     int how = mgl_open_work_child("framebuffer.blit_after_work_left_open");
@@ -2941,7 +2918,7 @@ GPU_TEST(framebuffer, blit_after_work_left_open)
     mgl_target_destroy(&big);
 }
 
-// Reads one pixel of a default-framebuffer colour buffer
+// reads one pixel of a default-framebuffer colour buffer
 static void read_default_buffer(GLenum buf, GLubyte rgba[4])
 {
     glReadBuffer(buf);
@@ -2961,9 +2938,7 @@ static GLuint solid_colour_program(void)
     return prog;
 }
 
-// GL 4.6 17.4.1 / 17.4.3.2: with glDrawBuffer(GL_NONE) on the default
-// framebuffer no colour buffer is written, by a draw, a glClear or a
-// glClearBuffer. GL_NONE (0) was taken for GL_BACK.
+// GL 4.6 17.4.1 / 17.4.3.2: no draw, glClear or glClearBuffer writes colour
 GPU_TEST(framebuffer, default_draw_buffer_none_writes_no_colour)
 {
     GLuint prog = solid_colour_program(), vao, vbo;
@@ -3008,8 +2983,7 @@ GPU_TEST(framebuffer, default_draw_buffer_none_writes_no_colour)
     glDeleteProgram(prog);
 }
 
-// A draw after glDrawBuffer switches the default framebuffer's draw buffer
-// lands in the new buffer, even with the old buffer's pass still open.
+// even with the old buffer's pass still open
 GPU_TEST(framebuffer, a_draw_after_switching_the_default_draw_buffer_leaves_the_old_one)
 {
     GLuint prog = solid_colour_program(), vao, vbo;
@@ -3052,9 +3026,7 @@ GPU_TEST(framebuffer, a_draw_after_switching_the_default_draw_buffer_leaves_the_
     glDeleteProgram(prog);
 }
 
-// glClearBuffer* takes its value as an argument and leaves the glClearColor,
-// glClearDepth and glClearStencil state alone (GL 4.6 17.4.3.1), on the
-// default framebuffer too.
+// GL 4.6 17.4.3.1
 GPU_TEST(framebuffer, clear_buffer_on_the_default_framebuffer_keeps_the_clear_values)
 {
     static const GLfloat red[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
@@ -3093,8 +3065,6 @@ GPU_TEST(framebuffer, clear_buffer_on_the_default_framebuffer_keeps_the_clear_va
     glClearStencil(0);
 }
 
-// A glClear waiting on a framebuffer object stays its own: a DSA clear of the
-// default framebuffer must not apply it to the window.
 GPU_TEST(framebuffer, dsa_clear_of_the_default_framebuffer_leaves_another_framebuffers_clear)
 {
     GLuint fbo, tex;
@@ -3136,12 +3106,9 @@ GPU_TEST(framebuffer, dsa_clear_of_the_default_framebuffer_leaves_another_frameb
     glDeleteTextures(1, &tex);
 }
 
-// glClearBuffer* depth outside [0,1] is stored as given in a floating-point
-// depth buffer (GL 4.6 17.4.3.1 clamps only fixed-point ones), whole or
-// scissored, with or without a pass open, and glClearBufferfi's stencil lands
-// beside it. Metal refuses a clearDepth outside [0,1] and clamps drawn depth,
-// so the value goes in by a blit copy. A multisampled depth buffer cannot be
-// a blit destination, so it gets the value clamped (not tested here).
+// GL 4.6 17.4.3.1 clamps only fixed-point depth. Metal refuses a clearDepth
+// outside [0,1], so the value goes in by a blit copy. Multisampled depth can't
+// be a blit destination and is clamped (not tested here).
 GPU_TEST(framebuffer, a_float_depth_buffer_keeps_a_clear_buffer_depth_outside_zero_one)
 {
     static const GLenum formats[2] = { GL_DEPTH_COMPONENT32F, GL_DEPTH32F_STENCIL8 };
@@ -3213,8 +3180,7 @@ GPU_TEST(framebuffer, a_float_depth_buffer_keeps_a_clear_buffer_depth_outside_ze
     clearKitFree(&k);
 }
 
-// Clears the window's colour buffer buf to (r, g, b) with nothing else
-// selected afterwards changed: glDrawBuffer is left at buf.
+// clears window buffer buf to (r, g, b), leaving glDrawBuffer at buf
 static void clear_default_buffer(GLenum buf, GLfloat r, GLfloat g, GLfloat b)
 {
     glDrawBuffer(buf);
@@ -3222,10 +3188,9 @@ static void clear_default_buffer(GLenum buf, GLfloat r, GLfloat g, GLfloat b)
     glClear(GL_COLOR_BUFFER_BIT);
 }
 
-// GL 4.6 17.4.1, table 17.4: the window is mono and double-buffered, so the
-// right buffers do not exist (INVALID_OPERATION); a glDrawBuffers list may not
-// name FRONT, LEFT, RIGHT or FRONT_AND_BACK (INVALID_ENUM). A failed call
-// leaves the draw buffer as it was.
+// GL 4.6 17.4.1, table 17.4: the window is mono and double-buffered. Right
+// buffers are INVALID_OPERATION; glDrawBuffers may not name FRONT, LEFT, RIGHT
+// or FRONT_AND_BACK (INVALID_ENUM). A failed call changes nothing.
 GPU_TEST(framebuffer, default_draw_buffer_errors_follow_the_buffers_the_window_has)
 {
     static const GLenum missing[] = { GL_FRONT_RIGHT, GL_BACK_RIGHT, GL_RIGHT };
@@ -3270,8 +3235,7 @@ GPU_TEST(framebuffer, default_draw_buffer_errors_follow_the_buffers_the_window_h
     glReadBuffer(GL_BACK);
 }
 
-// FRONT_LEFT and BACK_LEFT are the mono window's FRONT and BACK buffers, not
-// buffers of their own; a draw under GL_LEFT is drawn, not dropped.
+// a draw under GL_LEFT is drawn, not dropped
 GPU_TEST(framebuffer, left_buffers_are_the_mono_windows_front_and_back)
 {
     GLuint prog = solid_colour_program(), vao, vbo;
@@ -3320,8 +3284,6 @@ GPU_TEST(framebuffer, left_buffers_are_the_mono_windows_front_and_back)
     glDeleteProgram(prog);
 }
 
-// GL_FRONT_AND_BACK and GL_LEFT select both the front and the back buffer of a
-// mono double-buffered window: glClear and glClearBuffer(GL_COLOR, 0) clear both.
 GPU_TEST(framebuffer, front_and_back_clears_both_window_buffers)
 {
     static const GLenum both[2] = { GL_FRONT_AND_BACK, GL_LEFT };
@@ -3356,9 +3318,8 @@ GPU_TEST(framebuffer, front_and_back_clears_both_window_buffers)
     glClearColor(0, 0, 0, 0);
 }
 
-// glReadPixels, glCopyTexSubImage2D and glBlitFramebuffer read the window
-// buffer glReadBuffer names (GL 4.6 18.2.1), not the one drawn into last.
-// GL_NONE is INVALID_OPERATION for the first two; a blit ignores its colour bit.
+// GL 4.6 18.2.1. GL_NONE is INVALID_OPERATION for the first two; a blit
+// ignores its colour bit.
 GPU_TEST(framebuffer, reads_from_the_window_follow_glreadbuffer)
 {
     GLubyte front[4] = { 0 }, back[4] = { 0 }, texel[4] = { 0 };
@@ -3426,10 +3387,8 @@ GPU_TEST(framebuffer, reads_from_the_window_follow_glreadbuffer)
     glDeleteTextures(1, &tex);
 }
 
-// Under glDrawBuffer(GL_FRONT_AND_BACK) or GL_LEFT a draw writes both colour
-// buffers of the double-buffered mono window, each blended against its own
-// contents and under the same write mask (GL 4.6 17.4.1, 17.3.6), whatever
-// stages the program has.
+// Each buffer is blended against its own contents under the same write mask
+// (GL 4.6 17.4.1, 17.3.6), whatever stages the program has.
 
 #ifndef GL_MESH_SHADER_EXT
 #define GL_MESH_SHADER_EXT 0x9559
@@ -3677,9 +3636,7 @@ GPU_TEST(framebuffer, front_and_back_draws_write_both_window_buffers)
     glDeleteBuffers(1, &vbo);
 }
 
-// A fragment shader writing no colour leaves both buffers as they were; a
-// switch between BACK and FRONT_AND_BACK with a pass open draws each draw
-// where it belongs
+// a fragment shader writing no colour leaves both buffers alone
 GPU_TEST(framebuffer, front_and_back_draws_follow_the_draw_buffer_and_the_shader)
 {
     static const char *nothing = "#version 450 core\nvoid main() { }\n";
@@ -3729,8 +3686,7 @@ GPU_TEST(framebuffer, front_and_back_draws_follow_the_draw_buffer_and_the_shader
               "FRONT %u,%u,%u (want green), BACK %u,%u,%u (want yellow)",
               front[0], front[1], front[2], back[0], back[1], back[2]);
 
-    // a scissored clear and a colour-masked one, both drawn rather than
-    // loaded, reach both buffers
+        // a scissored clear and a colour-masked one, both drawn, reach both buffers
     glDisable(GL_BLEND);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -3767,14 +3723,8 @@ GPU_TEST(framebuffer, front_and_back_draws_follow_the_draw_buffer_and_the_shader
     glDeleteBuffers(1, &vbo);
 }
 
-// These tests each made Metal's API validation report a misuse: a window depth
-// buffer sampled without ShaderRead (the window blit's mgl_fill_d/mgl_fill_s),
-// an X32_Stencil8 view of a D32F_S8 image made without PixelFormatView (blit
-// into multisample), a pass with no attachment and no size (a framebuffer left
-// empty by deleting its texture), a clearDepth outside [0,1], and the
-// default framebuffer's GL_NONE draw buffer, and a shader writing gl_Layer into
-// a pass with no layer count. This runs them in a child process
-// of this binary with validation on, which aborts the child on the first error.
+// Tests that each made Metal's API validation report a misuse, run in a child
+// with validation on, which aborts on the first error.
 extern char **environ;
 
 GPU_TEST(framebuffer, framebuffer_paths_pass_metal_validation)
@@ -3852,9 +3802,7 @@ GPU_TEST(framebuffer, framebuffer_paths_pass_metal_validation)
               WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status), first[0] ? first : "(no message)");
 }
 
-// GL_DOUBLEBUFFER and GL_STEREO are state of the draw framebuffer (GL 4.6
-// table 23.73), queried with every glGet form; GL_DRAW_BUFFER follows the
-// bound draw framebuffer too, whichever object a DSA call changed last
+// GL 4.6 table 23.73, queried with every glGet form
 GPU_TEST(framebuffer, doublebuffer_stereo_and_draw_buffer_follow_the_draw_framebuffer)
 {
     GLboolean b = 9;
@@ -3908,8 +3856,7 @@ GPU_TEST(framebuffer, doublebuffer_stereo_and_draw_buffer_follow_the_draw_frameb
     glDeleteRenderbuffers(1, &rb);
 }
 
-// GL_LEFT and GL_FRONT_AND_BACK as the window's read buffer read the front
-// left buffer (GL 4.6 18.2.1), for glReadPixels and glCopyTexSubImage alike
+// GL 4.6 18.2.1, for glReadPixels and glCopyTexSubImage alike
 GPU_TEST(framebuffer, left_and_front_and_back_read_the_windows_front_buffer)
 {
     static const GLenum which[] = { GL_LEFT, GL_FRONT_AND_BACK };
@@ -3955,9 +3902,8 @@ GPU_TEST(framebuffer, left_and_front_and_back_read_the_windows_front_buffer)
     glDeleteTextures(1, &tex);
 }
 
-// Stencil-only blits between packed depth-stencil images: a source region
-// running off the edge (the pixels outside are undefined, but nothing fails),
-// and two multisample images of one size, which keep their depth
+// Stencil-only blits between packed depth-stencil images: a source region off
+// the edge, and two multisample images of one size
 static GLuint packedFbo(GLuint *tex, int samples, int size)
 {
     GLuint fbo;
@@ -4027,9 +3973,7 @@ GPU_TEST(framebuffer, stencil_blits_off_the_edge_and_between_multisample_packed_
     glDeleteTextures(5, t);
 }
 
-// The window has one depth buffer and one stencil buffer whichever colour
-// buffer is drawn (GL 4.6 9.2, 17.4.1): what a pass into FRONT leaves in them
-// is what the next pass into BACK tests against
+// GL 4.6 9.2, 17.4.1
 GPU_TEST(framebuffer, the_window_has_one_depth_and_stencil_buffer_for_both_colour_buffers)
 {
     static const char *vs =
@@ -4110,9 +4054,7 @@ GPU_TEST(framebuffer, the_window_has_one_depth_and_stencil_buffer_for_both_colou
     glDeleteBuffers(1, &vbo);
 }
 
-// Depth and stencil read back from the window come from its depth and stencil
-// buffers, whatever its read buffer -- GL_NONE included, since that only
-// governs colour (GL 4.6 18.2.2) -- and a copy into a depth texture copies depth
+// GL 4.6 18.2.2: the read buffer, NONE included, only governs colour
 GPU_TEST(framebuffer, depth_and_stencil_read_from_the_window_are_depth_and_stencil)
 {
     GLfloat d = -1;
@@ -4164,12 +4106,9 @@ GPU_TEST(framebuffer, depth_and_stencil_read_from_the_window_are_depth_and_stenc
     CHECK_MSG(d > 0.249f && d < 0.251f, "a copy of the window's depth into a texture holds %f, want 0.25", d);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
-    // Texture copies (GL 4.6 8.6): read buffer NONE is INVALID_OPERATION for
-    // a colour destination, from the window or a framebuffer object; a depth
-    // destination needs the read framebuffer's depth buffer, not its read
-    // buffer (as Mesa and the desktop drivers have it), so the window's depth
-    // still copies with NONE, and an FBO with no depth image is
-    // INVALID_OPERATION. A failed glCopyTexImage leaves the level undefined.
+        // GL 4.6 8.6: read buffer NONE is INVALID_OPERATION for a colour
+        // destination. A depth destination needs the read framebuffer's depth
+        // buffer, not its read buffer (as Mesa and desktop drivers do).
     {
         GLuint cfbo, ctex, cdst, ddst, fresh;
         GLint lw;
@@ -4246,9 +4185,8 @@ GPU_TEST(framebuffer, depth_and_stencil_read_from_the_window_are_depth_and_stenc
     glDeleteTextures(1, &tex);
 }
 
-// A swap on the double-buffered window, headless too, shows BACK's frame and
-// makes it FRONT (GL 4.6 17.4.1), even when the last thing drawn went into
-// FRONT; a swap with nothing drawn since shows the same frame again
+// GL 4.6 17.4.1, also when the last draw went into FRONT; a swap with nothing
+// drawn since shows the same frame again
 GPU_TEST(framebuffer, a_swap_makes_backs_frame_the_front_buffer)
 {
     GLboolean dbl = GL_FALSE;
@@ -4306,15 +4244,9 @@ static GLMContext scaleContext(const char *scale, int asks, int w, int h, float 
     return c;
 }
 
-// MGL_RENDER_SCALE: a context whose windowing layer turns the scale on
-// (MGLenableRenderScale) has a default framebuffer that much of its view's
-// size, and everything GL shows of that framebuffer agrees: the viewport and
-// scissor box it starts with (GL 4.6 13.6.1, 14.9.2: the window's size when
-// first made current), gl_FragCoord, glReadPixels, and the front buffer after
-// a swap. A context that does not ask keeps the view's size with the variable
-// set; one that asks with it unset, 1 or out of range keeps it too. Without
-// the renderer's part, the first viewport and the framebuffer were the view's
-// size while the windowing layer reported half of it.
+// The default framebuffer is the view's size times the scale, and the viewport,
+// scissor, gl_FragCoord, glReadPixels and the swapped front buffer agree. A
+// context that does not ask, or a bad or unset value, keeps the view's size.
 GPU_TEST(framebuffer, render_scale_sizes_the_default_framebuffer_of_a_context_that_asks)
 {
     static const char *vs =
@@ -4395,8 +4327,7 @@ GPU_TEST(framebuffer, render_scale_sizes_the_default_framebuffer_of_a_context_th
         destroyGLMContext(c);
     }
 
-    // leading zeros are not significant digits: these are 0.5 written at the
-    // most precision taken (15 significant digits), and with extra zeros
+        // 0.5 at the most precision taken (15 significant digits), and with extra zeros
     {
         const char *half[] = { "0.500000000000001", "000000000000000000.5", ".5", "0.50" };
 
@@ -4409,8 +4340,7 @@ GPU_TEST(framebuffer, render_scale_sizes_the_default_framebuffer_of_a_context_th
         }
     }
 
-    // in a decimal-comma locale the factor is still written with a point:
-    // strtod followed LC_NUMERIC, and refused 0.5 there while taking 0,5
+        // the factor must still parse with a point in a decimal-comma locale
     {
         const char *loc = setlocale(LC_NUMERIC, NULL);
         char *was = loc ? strdup(loc) : NULL;
@@ -4445,7 +4375,7 @@ static GLuint back_buffer_restores(void)
     return n;
 }
 
-// A pixel of the window's buffer buf at (x, y)
+// a pixel of the window's buffer buf at (x, y)
 static void window_pixel(GLenum buf, int x, int y, GLubyte px[4])
 {
     glReadBuffer(buf);
@@ -4478,10 +4408,8 @@ static void draw_window_colour(GLuint prog, GLfloat r, GLfloat g, GLfloat b, boo
     glDisable(GL_SCISSOR_TEST);
 }
 
-// Guard, not a regression test: without MGL_SWAP_UNDEFINED the back buffer
-// keeps the frame shown across a swap (MGL's choice; GLX and EGL leave it
-// undefined), copied in when a frame draws over part of it without clearing.
-// It passes without the MGL_SWAP_UNDEFINED work and must keep passing.
+// A guard: without MGL_SWAP_UNDEFINED the back buffer keeps the frame shown
+// across a swap (MGL's choice; GLX and EGL leave it undefined).
 GPU_TEST(framebuffer, a_swap_keeps_the_frame_shown_in_back_by_default)
 {
     GLuint prog = solid_colour_program(), vao, vbo, before;
@@ -4514,9 +4442,7 @@ GPU_TEST(framebuffer, a_swap_keeps_the_frame_shown_in_back_by_default)
     glClearColor(0, 0, 0, 0);
 }
 
-// MGL_SWAP_UNDEFINED: the back buffer is undefined after a swap, as GLX,
-// EGL_BUFFER_DESTROYED and CGL without kCGLPFABackingStore have it. Nothing is
-// copied into it, and an application that redraws all of it draws correctly.
+// as GLX, EGL_BUFFER_DESTROYED and CGL without kCGLPFABackingStore have it
 GPU_TEST(framebuffer, swap_undefined_copies_nothing_into_the_back_buffer)
 {
     GLuint prog = solid_colour_program(), vao, vbo, before, was = 1;
@@ -4572,10 +4498,8 @@ GPU_TEST(framebuffer, swap_undefined_copies_nothing_into_the_back_buffer)
     glClearColor(0, 0, 0, 0);
 }
 
-// GL 4.6 17.4.4: glInvalidateFramebuffer of the window's COLOR (BACK_LEFT
-// when double-buffered) makes the back buffer's contents undefined, so the
-// frame it owes after a swap is not copied in. FRONT or DEPTH alone leave the
-// debt.
+// GL 4.6 17.4.4: COLOR (BACK_LEFT when double-buffered) makes the back buffer
+// undefined, so the shown frame is not copied in. FRONT or DEPTH alone don't.
 GPU_TEST(framebuffer, invalidating_the_window_back_buffer_drops_the_frame_it_owes)
 {
     static const GLenum colour[] = { GL_COLOR }, back_left[] = { GL_BACK_LEFT };
@@ -4626,10 +4550,8 @@ GPU_TEST(framebuffer, invalidating_the_window_back_buffer_drops_the_frame_it_owe
     glClearColor(0, 0, 0, 0);
 }
 
-// A blit that overwrites all of BACK after a swap (GL 4.6 18.3.1: every
-// destination pixel it covers is written, write masks do not apply) needs no
-// copy of the frame shown first; a scissored one, or one whose source does not
-// reach every pixel, still keeps the rest
+// GL 4.6 18.3.1: a blit writes every pixel it covers, ignoring write masks. A
+// scissored one, or one whose source doesn't reach every pixel, keeps the rest.
 GPU_TEST(framebuffer, a_blit_over_all_of_the_window_copies_nothing_into_back)
 {
     MGLTestTarget blue;
@@ -4687,10 +4609,8 @@ GPU_TEST(framebuffer, a_blit_over_all_of_the_window_copies_nothing_into_back)
     glClearColor(0, 0, 0, 0);
 }
 
-// The tests below look for a pass on BACK that wrongly does not load it
-// (DontCare). On this tile-based GPU a tile the pass draws nothing into keeps
-// its old pixels whatever the load, so each one draws a pixel in the same tile
-// as the pixel it checks: that tile is then loaded or left undefined.
+// On this tile-based GPU a tile a pass draws nothing into keeps its old pixels
+// whatever the load, so each test draws a pixel in the tile it checks.
 
 static void window_setup(GLuint *vao, GLuint *vbo)
 {
@@ -4721,10 +4641,8 @@ static void window_teardown(GLuint prog, GLuint vao, GLuint vbo)
     glClearColor(0, 0, 0, 0);
 }
 
-// GL 4.6 17.4.4 makes undefined only what BACK held before the invalidate.
-// Passes end lazily, so the window's pass can still be open while an FBO is
-// bound for drawing; an invalidate of the window through the read binding
-// then must not throw away the draws that join that pass afterwards.
+// Passes end lazily, so the window's pass can be open while an FBO is bound;
+// an invalidate of the window through the read binding must spare later draws.
 GPU_TEST(framebuffer, an_invalidate_of_the_window_through_the_read_binding_keeps_later_draws)
 {
     static const GLenum colour[] = { GL_COLOR };
@@ -4753,8 +4671,7 @@ GPU_TEST(framebuffer, an_invalidate_of_the_window_through_the_read_binding_keeps
     window_teardown(prog, vao, vbo);
 }
 
-// An invalidate while the window's own pass is open is ignored (that pass has
-// chosen how it loads): what the pass draws after it is kept by the next one
+// that pass has already chosen how it loads
 GPU_TEST(framebuffer, an_invalidate_while_the_window_pass_is_open_is_ignored)
 {
     static const GLenum colour[] = { GL_COLOR };
@@ -4828,8 +4745,7 @@ GPU_TEST(framebuffer, a_blit_into_back_after_an_invalidate_survives_the_next_pas
     window_teardown(prog, vao, vbo);
 }
 
-// An invalidate of BACK before a swap is of the old BACK: after the swap the
-// new BACK owes the frame shown as usual, and a partial draw keeps the rest
+// after the swap the new BACK owes the frame shown as usual
 GPU_TEST(framebuffer, an_invalidate_before_a_swap_does_not_reach_the_next_frame)
 {
     static const GLenum colour[] = { GL_COLOR };
@@ -4855,13 +4771,9 @@ GPU_TEST(framebuffer, an_invalidate_before_a_swap_does_not_reach_the_next_frame)
 
 /* ---------- invalidation and the next pass's load ---------- */
 
-// glInvalidateFramebuffer and its sub and named forms (GL 4.6 17.4.4) let the
-// next pass on the framebuffer skip loading what they named whole
-// (MGL_STAT_INVALIDATED_LOADS counts it). The danger is skipping the load of
-// contents something wrote after the invalidation. Those tests run in a child
-// under Metal's load-action validation, which fills an attachment loaded
-// DontCare with fuchsia: a wrong skip shows on every run, not only when the
-// tile memory happens to hold something else.
+// The next pass skips loading what an invalidation named whole
+// (MGL_STAT_INVALIDATED_LOADS). These run in a child under Metal's load-action
+// validation, which fills a DontCare load with fuchsia, so a wrong skip shows.
 
 static const char *const kLoadPoisonEnv[] = {
     "MTL_DEBUG_LAYER=1", "MTL_DEBUG_LAYER_ERROR_MODE=assert", "MTL_DEBUG_LAYER_VALIDATE_LOAD_ACTIONS=1", NULL
@@ -4882,9 +4794,8 @@ static const char *INV_FS =
     "layout(location = 1) out vec4 o1;\n"
     "void main() { o0 = c; o1 = c; }\n";
 
-// Two colour textures and a depth-stencil texture on fbo, drawn through two
-// draw buffers, each holding a known value with no clear waiting: colour
-// blue, depth 0.5, stencil 5. other is a framebuffer to switch to.
+// Two colour textures and a depth-stencil texture, through two draw buffers:
+// colour blue, depth 0.5, stencil 5. other is a framebuffer to switch to.
 typedef struct {
     GLuint fbo, other, tex[3], other_tex;
     GLuint prog, vao, vbo;
@@ -4945,8 +4856,8 @@ static int invKitMake(InvKit *k)
     glUseProgram(k->prog);
     glBindVertexArray(k->vao);
     invKitSeed(k);
-    // a draw takes up the new attachments (an invalidation is ignored until
-    // one has), and the pass ends
+        // a draw takes up the new attachments (an invalidation waits until one
+        // has), and the pass ends
     invKitTouch(k);
     invKitLeave(k);
     glFinish();
@@ -4982,9 +4893,8 @@ static void invKitDraw(const InvKit *k, float r, float g, float b, bool left_hal
     glViewport(0, 0, FW, FH);
 }
 
-// a pass on k->fbo that loads every attachment and writes none. It binds
-// k->fbo only if it has to: in a share group that has had a second context, a
-// bind after an invalidation spares what it re-attaches (5.3.2, 5.3.3 rule 4)
+// a pass on k->fbo that loads every attachment and writes none; binds k->fbo
+// only if needed, since a bind can spare the invalidation (5.3.2, 5.3.3 rule 4)
 static void invKitTouch(const InvKit *k)
 {
     GLint draw = 0, read = 0;
@@ -5019,10 +4929,8 @@ static void invKitColour(const InvKit *k, int att, int x, GLubyte out[4])
     CHECK_MSG(NEAR8(_c, r, g, b), "%s: colour attachment %d at x %d is %d,%d,%d, want %d,%d,%d", what, att, x, \
               _c[0], _c[1], _c[2], r, g, b); } while (0)
 
-// The child's load-action validation is in effect: colour attachment 1,
-// invalidated and then loaded, reads the fill. Without this a test could pass
-// on a wrong DontCare load whenever the tile memory held the old colour.
-// Leaves k as invKitMake made it.
+// Checks colour attachment 1, invalidated then loaded, reads the fill. Leaves
+// k as invKitMake made it.
 static void invKitExpectFill(InvKit *k)
 {
     static const GLenum colour1 = GL_COLOR_ATTACHMENT1;
@@ -5038,9 +4946,7 @@ static void invKitExpectFill(InvKit *k)
     glFinish();
 }
 
-// With no pass open, the next pass on the framebuffer does not load what the
-// invalidation named, and only that pass: one on another framebuffer first,
-// or the pass after, loads it.
+// only the next pass on the framebuffer skips the load
 GPU_TEST(invalidation, the_next_pass_does_not_load_what_was_invalidated)
 {
     InvKit k;
@@ -5074,10 +4980,7 @@ GPU_TEST(invalidation, the_next_pass_does_not_load_what_was_invalidated)
     invKitFree(&k);
 }
 
-// glDrawBuffers can put attachment n in another draw buffer than n. The
-// invalidation names attachments: with the draw buffers swapped,
-// invalidating colour attachment 1 must keep attachment 0, which the old
-// code skipped the load of because it sits in draw buffer 1.
+// glDrawBuffers can put attachment n in another draw buffer than n
 GPU_TEST(invalidation, an_invalidation_names_attachments_not_draw_buffers)
 {
     InvKit k;
@@ -5102,9 +5005,8 @@ GPU_TEST(invalidation, an_invalidation_names_attachments_not_draw_buffers)
     invKitFree(&k);
 }
 
-// An invalidation waiting for the next pass is dropped when MGL's own pass
-// writes the attachment first: here a drawn (scaled, linear) blit into it.
-// The next pass loads it and blends over it.
+// A waiting invalidation is dropped when MGL's own pass writes the attachment
+// first: here a drawn (scaled, linear) blit.
 GPU_TEST(invalidation, a_blit_after_an_invalidation_is_loaded_by_the_next_pass)
 {
     InvKit k;
@@ -5143,9 +5045,7 @@ GPU_TEST(invalidation, a_blit_after_an_invalidation_is_loaded_by_the_next_pass)
     invKitFree(&k);
 }
 
-// A copy or an upload into an attachment after its invalidation is loaded by
-// the next pass. A guard: the copy's blit encoder and the upload have dropped
-// a waiting invalidation since before this test.
+// a guard
 GPU_TEST(invalidation, a_copy_or_upload_after_an_invalidation_is_loaded_by_the_next_pass)
 {
     InvKit k;
@@ -5187,12 +5087,8 @@ GPU_TEST(invalidation, a_copy_or_upload_after_an_invalidation_is_loaded_by_the_n
     invKitFree(&k);
 }
 
-// Which pass is open is a matter of the encoder, not of the bindings. With a
-// pass open on fbo and another framebuffer bound for drawing, fbo is
-// invalidated through the read binding, or by name; fbo is bound again and
-// drawn red. The old code took the open pass for some other framebuffer's,
-// left the invalidation waiting, and the red joined the open pass, so the
-// next pass on fbo did not load it.
+// Which pass is open depends on the encoder, not the bindings: fbo's pass is
+// open while another framebuffer is bound when fbo is invalidated.
 GPU_TEST(invalidation, an_invalidation_by_the_read_binding_or_by_name_spares_later_draws)
 {
     InvKit k;
@@ -5228,10 +5124,7 @@ GPU_TEST(invalidation, an_invalidation_by_the_read_binding_or_by_name_spares_lat
     invKitFree(&k);
 }
 
-// An invalidation of the framebuffer the open pass is on, still bound, is
-// ignored: draws after it go on in that pass (no new pass, no load skipped),
-// and the next pass loads what they wrote. The old code ignored it too; this
-// fails if the pass is ended and the invalidation left for the next one.
+// draws after it stay in the same pass and the next pass loads them
 GPU_TEST(invalidation, an_invalidation_of_the_pass_still_drawn_into_is_ignored)
 {
     InvKit k;
@@ -5260,10 +5153,8 @@ GPU_TEST(invalidation, an_invalidation_of_the_pass_still_drawn_into_is_ignored)
     invKitFree(&k);
 }
 
-// The same texture attached to two framebuffers. With a pass open on the
-// other one, fbo is invalidated by name, and the other one's pass draws the
-// texture red. The invalidation is ignored, so the next pass on fbo loads the
-// red; the old code left it waiting and that pass discarded it.
+// The same texture on two framebuffers: fbo is invalidated by name while the
+// other's pass draws the texture red. The next pass on fbo must load the red.
 GPU_TEST(invalidation, an_invalidation_during_another_framebuffers_pass_spares_its_draws)
 {
     InvKit k;
@@ -5291,8 +5182,7 @@ GPU_TEST(invalidation, an_invalidation_during_another_framebuffers_pass_spares_i
     invKitFree(&k);
 }
 
-// An invalidation names the images attached when it is made. Another texture
-// attached in their place before the next pass is loaded as usual.
+// an invalidation names the images attached when it is made
 GPU_TEST(invalidation, an_image_attached_after_an_invalidation_is_loaded)
 {
     InvKit k;
@@ -5324,9 +5214,8 @@ GPU_TEST(invalidation, an_image_attached_after_an_invalidation_is_loaded)
     invKitFree(&k);
 }
 
-// glInvalidateSubFramebuffer and glInvalidateNamedFramebufferSubData act on
-// an attachment their area covers whole, as a whole invalidation; over part
-// of it they keep it (17.4.4 allows either). They did nothing before.
+// glInvalidateSubFramebuffer and glInvalidateNamedFramebufferSubData act on an
+// attachment they cover whole, and keep one covered in part (17.4.4 allows either).
 GPU_TEST(invalidation, a_sub_invalidation_acts_only_on_what_it_covers)
 {
     InvKit k;
@@ -5361,8 +5250,7 @@ GPU_TEST(invalidation, a_sub_invalidation_acts_only_on_what_it_covers)
     invKitFree(&k);
 }
 
-// As invKitExpectFill, for the window: BACK, invalidated and then loaded by a
-// pass that draws nothing, reads the fill. Leaves BACK undefined.
+// as invKitExpectFill, for the window's BACK; leaves BACK undefined
 static void windowExpectFill(const ClearKit *k)
 {
     static const GLenum back = GL_BACK_LEFT;
@@ -5377,8 +5265,7 @@ static void windowExpectFill(const ClearKit *k)
     CHECK_PX(FW / 2, FH / 2, 255, 0, 255, "the window's BACK invalidated and loaded under load-action validation");
 }
 
-// The window's COLOR and DEPTH (17.4.4: COLOR is BACK double-buffered): the
-// next pass on the window does not load them. They were ignored before.
+// COLOR is BACK when double-buffered (17.4.4)
 GPU_TEST(invalidation, the_windows_buffers_can_be_invalidated)
 {
     ClearKit k;
@@ -5422,10 +5309,8 @@ GPU_TEST(invalidation, the_windows_buffers_can_be_invalidated)
     clearKitFree(&k);
 }
 
-// Passes that write nothing keep every attachment, MRT included. A guard:
-// every pass stores what it loaded; it fails if a pass ever discards an
-// attachment it did not write, which Metal leaves undefined
-// (docs/ai/design/g1-store-actions.md).
+// A guard: every pass stores what it loaded, since Metal leaves a discarded
+// attachment undefined.
 GPU_TEST(invalidation, passes_that_write_nothing_keep_every_attachment)
 {
     InvKit k;
@@ -5458,11 +5343,8 @@ GPU_TEST(invalidation, passes_that_write_nothing_keep_every_attachment)
     invKitFree(&k);
 }
 
-// A window whose colour came from a blit (no pass of its own open), then
-// DEPTH alone invalidated, then a HUD drawn: the next window pass loads the
-// colour and only skips the depth. Guards the merge with the window lane,
-// whose hook makes BACK undefined and must be called only when BACK's colour
-// is named (the comment in invalidateAttachments).
+// The window's colour came from a blit, then only DEPTH is invalidated and a
+// HUD drawn: the next window pass loads the colour.
 GPU_TEST(invalidation, a_window_depth_invalidation_keeps_the_colour)
 {
     ClearKit k;
@@ -5505,9 +5387,7 @@ GPU_TEST(invalidation, a_window_depth_invalidation_keeps_the_colour)
     clearKitFree(&k);
 }
 
-// An invalidation of the window's BACK named the buffer before a swap. After
-// the swap BACK is another texture, into which the frame shown is restored
-// (MGL keeps BACK across a swap); the invalidation must not skip that.
+// after the swap BACK is another texture, into which the shown frame is restored
 GPU_TEST(invalidation, a_window_invalidation_does_not_outlive_a_swap)
 {
     ClearKit k;
@@ -5576,11 +5456,9 @@ static GLsync invKitClearElsewhere(GLMContext a, GLMContext b, GLuint tex, float
     return done;
 }
 
-// Context A invalidates a shared texture's attachment, with no pass open.
-// Context B then clears the texture; A waits on B's fence and re-attaches the
-// texture, which makes B's contents visible in A (GL 4.6 5.3.3 rule 4): by
-// binding the texture, or by binding the framebuffer it is attached to, which
-// re-attaches what that holds (5.3.2). The next pass in A loads them.
+// GL 4.6 5.3.3 rule 4, 5.3.2: after B clears a shared texture A invalidated,
+// A's re-attach (binding the texture, or the framebuffer holding it) shows
+// B's contents.
 GPU_TEST(invalidation, a_texture_bind_shows_another_contexts_writes_despite_an_invalidation)
 {
     InvKit k;
@@ -5628,9 +5506,8 @@ GPU_TEST(invalidation, a_texture_bind_shows_another_contexts_writes_despite_an_i
     invKitFree(&k);
 }
 
-// A bind of something not attached keeps a waiting invalidation, alone and in
-// a share group that has had a second context (where binds are noted); alone,
-// so does a bind of the framebuffer itself
+// alone and in a share group that has had a second context; alone, a re-bind
+// of the framebuffer itself keeps it too
 GPU_TEST(invalidation, a_bind_of_something_else_keeps_an_invalidation)
 {
     InvKit k;
@@ -5680,9 +5557,8 @@ GPU_TEST(invalidation, a_bind_of_something_else_keeps_an_invalidation)
     invKitFree(&k);
 }
 
-// The usual frame: Y's pass still open, bind X, invalidate X, bind a
-// material, draw X. Y's pass ends at the invalidation instead of at X's first
-// draw, so no pass is added, and X's pass does not load what was named.
+// The usual frame: Y's pass open, bind X, invalidate X, bind a material, draw
+// X. Y's pass ends at the invalidation, so no pass is added.
 GPU_TEST(invalidation, an_invalidation_after_binding_away_from_an_open_pass_acts)
 {
     InvKit k;
@@ -5711,8 +5587,7 @@ GPU_TEST(invalidation, an_invalidation_after_binding_away_from_an_open_pass_acts
     invKitFree(&k);
 }
 
-// GL 4.6 9.4.2: the sample counts of all attachments agree. A renderbuffer
-// asked for one sample keeps one, so one beside two samples is incomplete.
+// GL 4.6 9.4.2: a renderbuffer asked for one sample keeps one
 GPU_TEST(framebuffer, renderbuffers_of_one_and_two_samples_are_incomplete)
 {
     GLuint fbo, rbo[2];
@@ -5740,8 +5615,7 @@ GPU_TEST(framebuffer, renderbuffers_of_one_and_two_samples_are_incomplete)
 }
 
 // GL 4.6 9.4.2: "all populated color attachments must be from textures of the
-// same target", read for any colour attachment of a texture with layers
-// (as the CTS reads it). Two 2D textures, or two faces of cube maps, are fine.
+// same target", read as the CTS reads it
 GPU_TEST(framebuffer, colour_attachments_of_a_3d_slice_and_a_2d_texture_are_incomplete)
 {
     GLuint fbo, tex[3];

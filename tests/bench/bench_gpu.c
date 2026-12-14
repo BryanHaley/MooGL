@@ -6,11 +6,8 @@
  *
  * Scenarios whose cost is on the GPU, read through gpu_ms.
  *
- * gpu_fill_2560_x{1,4,16,64}: a calibration of gpu_ms. One render pass a
- * frame into a 2560x1600 RGBA8 FBO: a clear, then N full-screen textured
- * quads blended additively, so hidden-surface removal cannot drop any layer
- * and each one costs a full-screen fragment pass. gpu_ms should grow about
- * linearly in N, from an intercept of one clear and one store.
+ * gpu_fill_2560_x{1,4,16,64}: calibrates gpu_ms with N full-screen quads,
+ * blended so none can be culled. gpu_ms should grow about linearly in N.
  */
 
 #include <stdio.h>
@@ -135,16 +132,9 @@ FILL_SCENARIO(64);
 
 /* ---------- gpu_image_{compute,fragment}_2560 ----------
  *
- * Storage image loads and stores, the work the sparse-page checks sit in.
- * A 2560x1600 RGBA8 image A holds one colour everywhere; each frame runs
- * IMAGE_PASSES passes, each reading a 5x5 neighbourhood of every texel of one
- * image through imageLoad and writing its mean to the other through
- * imageStore, A to B and back. The mean of equal texels is the texel, so the
- * images keep their colour and the frame is the same every time.
- *   gpu_image_compute_2560: the passes are compute dispatches.
- *   gpu_image_fragment_2560: the passes are full-screen draws whose fragment
- *   stage does the same, into a 2560x1600 target whose colour is the mean.
- * Both units hold plain textures, so no check is needed. */
+ * Storage image loads and stores: each pass averages a 5x5 neighbourhood
+ * from one image into the other, as compute dispatches or full-screen draws.
+ * The images hold one colour, so the result never changes. */
 
 #define IMAGE_W 2560
 #define IMAGE_H 1600

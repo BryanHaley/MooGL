@@ -44,9 +44,8 @@ static void freeLevelData(TextureLevel *lvl);
 // enough for a 32768 texel base level
 #define MGL_TEX_LEVEL_SLOTS 16
 
-// How many levels a texture has room for. A mutable texture may be given
-// levels past the end of its current chain (smallest first, or ahead of a
-// larger base image); they are kept, outside the chain, until it reaches them.
+// A mutable texture may be given levels past the end of its current chain;
+// they are kept outside the chain until it reaches them.
 static GLuint levelSlots(const Texture *tex)
 {
     return tex->immutable_storage ? tex->mipmap_levels : MAX(tex->mipmap_levels, tex->level_slots);
@@ -440,12 +439,9 @@ void mglBindTexture(GLMContext ctx, GLenum target, GLuint texture)
 
     active_texture = STATE(active_texture);
 
-    // the same texture again: the mask, the unit and the binding queries
-    // already say so. Marked unlikely: a plain branch here cost texture-heavy
-    // frames ~4% (mgl_bench draws_texture_switch), where binds nearly always change.
-    // Not for a buffer texture, nor while the share group has another
-    // context: the texture, or its buffer, may have been changed there, which
-    // a bind here must make visible (GL 4.6 §5.3, D.3.3 rule 4).
+    // Unlikely: binds nearly always change. Not for a buffer texture, nor while
+    // another context shares the group: a bind must make its changes visible
+    // (GL 4.6 5.3, D.3.3 rule 4).
     if (__builtin_expect(ptr && STATE(texture_units[active_texture].textures[index]) == ptr &&
                          STATE(active_textures[active_texture]) == ptr, 0) &&
         ptr->target != GL_TEXTURE_BUFFER && !sharedWithAnother(ctx))
@@ -658,10 +654,8 @@ static void markFramebuffersHolding(GLMContext ctx, const Texture *tex)
     }
 }
 
-// A level defined again on a texture Metal already has is remade in the
-// renderer at the same size too: a pass open on a framebuffer that holds it
-// still draws into the old storage, so the next clear or draw starts one on
-// the new (as invalidateTexture does for a size or format change).
+// A pass open on a framebuffer holding the old storage still draws into it, so
+// the next clear or draw starts a new pass, as invalidateTexture does.
 static void noteStorageRemade(GLMContext ctx, Texture *tex)
 {
     if (tex->mtl_data)
@@ -860,18 +854,14 @@ bool mglTextureSamplingComplete(Texture *tex, const TextureParameter *sampler)
         tex->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY || tex->view_of || tex->view_count)
         return true;
 
-    // GL 4.6 8.14.3: for immutable-format textures level_base is clamped to
-    // [0, levels - 1] and level_max then to [level_base, levels - 1]; 8.17
-    // judges completeness with those values, so a base level past the last
-    // level is the last level, and the base is never past the maximum
+    // GL 4.6 8.14.3: immutable textures clamp level_base to [0, levels - 1] and
+    // level_max to [level_base, levels - 1]
     if (tex->immutable_storage && tex->mipmap_levels && base >= tex->mipmap_levels)
         base = tex->mipmap_levels - 1;
 
     if (base >= tex->mipmap_levels || tex->faces[0].levels == NULL)
         return false;
 
-    // a level given the wrong size anywhere in the chain sampling reads,
-    // from past the base level to the last one the chain and MAX_LEVEL allow
     if (tex->mismatched_levels && minf != GL_NEAREST && minf != GL_LINEAR && base < 31)
     {
         GLuint last = MIN(MIN((GLuint)tex->params.max_level, tex->mipmap_levels - 1), 31u);
@@ -910,8 +900,6 @@ bool mglTextureSamplingComplete(Texture *tex, const TextureParameter *sampler)
     if (minf == GL_NEAREST || minf == GL_LINEAR)
         return true;
 
-    // every level of immutable storage is there (TexStorage*), and its
-    // clamped maximum is at least its base
     if (tex->immutable_storage)
         return true;
 
@@ -954,15 +942,9 @@ bool mglTextureSamplingComplete(Texture *tex, const TextureParameter *sampler)
     return true;
 }
 
-// GL 4.6 section 8.26: an access through iu is invalid, loads zero and drops
-// stores, if its texture is incomplete (filtering aside: images do not
-// filter, and a level other than the base needs the mipmaps complete); if
-// its level is below the texture's base level or past its maximum level, or
-// is not there; or if the texture has layers, one layer is bound, and that
-// layer or face does not exist. glBindImageTexture takes any level and layer
-// that is not negative (8.26 Errors), so these are found here, not there.
-// The base and maximum levels of immutable storage or a view are clamped to
-// the levels it has (8.17).
+// GL 4.6 8.26: an access through iu loads zero and drops stores if the texture
+// is incomplete, the level is outside [base, max] or missing, or the one bound
+// layer doesn't exist. glBindImageTexture accepts these, so they're checked here.
 bool mglImageUnitValid(const struct ImageUnit_t *iu)
 {
     Texture *tex = iu->tex;
@@ -1007,8 +989,7 @@ bool mglImageUnitValid(const struct ImageUnit_t *iu)
     return true;
 }
 
-// The layers (or faces, or layer-faces) an image of tex has at level, which
-// one layer of it bound picks from; 0 for a target without layers
+// 0 for a target without layers
 GLuint mglImageLayers(const Texture *tex, GLuint level)
 {
     switch (tex->target)
@@ -1145,7 +1126,6 @@ void mglBindTextureUnit(GLMContext ctx, GLuint unit, GLuint texture)
 
     if (texture == 0)
     {
-        // nothing bound to the unit already
         if (STATE(active_textures[unit]) == NULL)
         {
             bool any = false;
@@ -1184,9 +1164,8 @@ void mglBindTextureUnit(GLMContext ctx, GLuint unit, GLuint texture)
     // may make another context's changes visible (5.3.3 rule 4)
     mglNoteBind(ctx, &ptr->bound_at);
 
-    // a buffer texture re-attached may have to show another context's new
-    // store, and any texture another context's changes (GL 4.6 §5.3, D.3.3
-    // rule 4), as in mglBindTexture
+    // another context may have changed the texture or a buffer texture's store
+    // (GL 4.6 5.3, D.3.3 rule 4)
     if (STATE(texture_units[unit].textures[index]) == ptr && STATE(active_textures[unit]) == ptr &&
         ptr->target != GL_TEXTURE_BUFFER && !sharedWithAnother(ctx))
         return;
@@ -1573,10 +1552,8 @@ bool verifyInternalFormatAndFormatType(GLMContext ctx, GLint internalformat, GLe
 {
     switch(internalformat)
     {
-        // GL 4.6 8.5: an internal format that is none of the valid values is
-        // INVALID_VALUE, and core E.2.2 took 1 to 4 off that list. A
-        // compatibility context, where they are legal, has already turned
-        // them into base formats (legacyComponents); only core and ES get here.
+        // GL 4.6 8.5 and core E.2.2: 1 to 4 are INVALID_VALUE. Compatibility contexts
+        // already turned them into base formats (legacyComponents).
         case 1: case 2: case 3: case 4:
             ERROR_RETURN_VALUE(GL_INVALID_VALUE, false);
 
@@ -2310,9 +2287,8 @@ static void chainLevelSize(Texture *tex, GLint level, GLsizei *w, GLsizei *h, GL
     *d = tex->target == GL_TEXTURE_3D ? (GLsizei)MAX(1u, tex->depth >> level) : (GLsizei)tex->depth;
 }
 
-// GL 4.6 section 8.17: a level of a size the chain does not have is legal
-// and makes the texture mipmap-incomplete. Each such level of the chain is
-// noted here, on any face; one past the end of the chain is no part of it.
+// GL 4.6 8.17: a level of a size the chain doesn't have is legal and makes the
+// texture mipmap-incomplete. One past the end of the chain isn't part of it.
 static void noteLevelShape(Texture *tex, GLint level)
 {
     bool layers_d = tex->target == GL_TEXTURE_2D_ARRAY || tex->target == GL_TEXTURE_CUBE_MAP_ARRAY;
@@ -2344,9 +2320,8 @@ static void noteLevelShape(Texture *tex, GLint level)
 }
 
 // The chain rebuilt for a new base image. GL keeps the other levels as they
-// were given (section 8.5), so every stored level of the same format stays:
-// one that now fits the chain goes to the GPU from the CPU copy, one that
-// still does not stays noted and in the CPU copy only.
+// were given (8.5): a level that now fits is uploaded from the CPU copy, one
+// that still doesn't stays CPU-only.
 static void rechainTexture(GLMContext ctx, Texture *tex, GLint internalformat, GLsizei width, GLsizei height,
                            GLsizei depth)
 {
@@ -2400,8 +2375,7 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
     // a level that is to be kept apart from the chain, in the CPU copy
     bool odd_level = false;
 
-    // ARB_bindless_texture: a texture a handle names keeps its images' size
-    // and format
+    // ARB_bindless_texture: a texture with a handle can't change size or format
     ERROR_CHECK_RETURN_VALUE(proxy || !tex->has_handle, GL_INVALID_OPERATION, false);
 
     // all the levels are created on a tex storage call.. if we get here we should just assert
@@ -2506,9 +2480,8 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
             if (internalformat)
                 internalformat = mglFormatSizedForBase(internalformat);
 
-            // A level of the wrong size, or past the end of the chain, is legal
-            // and makes the texture incomplete. The Metal texture keeps the
-            // chain's shape, so the level is kept in the CPU copy only.
+            // A wrong-size level is legal but incomplete; the Metal texture keeps the
+            // chain's shape, so the level stays in the CPU copy only.
             bool beyond = (GLuint)level >= tex->mipmap_levels;
 
             if ((GLuint)level < levelSlots(tex) && level < 32 && !proxy &&
@@ -3571,8 +3544,7 @@ void texStorage(GLMContext ctx, Texture *tex, GLuint faces, GLsizei levels, GLbo
     ERROR_CHECK_RETURN(tex, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(proxy || !tex->has_handle, GL_INVALID_OPERATION);
 
-    // GL 4.6 8.19: no more levels than the largest dimension has. An array's
-    // layers and a 1D texture's height are not dimensions that shrink.
+    // GL 4.6 8.19: array layers and a 1D texture's height don't count
     {
         bool one_d = tex->target == GL_TEXTURE_1D || tex->target == GL_PROXY_TEXTURE_1D ||
                      tex->target == GL_TEXTURE_1D_ARRAY || tex->target == GL_PROXY_TEXTURE_1D_ARRAY;
@@ -4067,8 +4039,8 @@ static bool clearTexRegion(GLMContext ctx, Texture *tex, GLuint face, GLint leve
           ctx->mtl_funcs.mtlClearTexRegion(ctx, tex, face, (GLuint)level, (size_t)x, (size_t)y, (size_t)z,
                                            (size_t)w, (size_t)h, (size_t)d, texel)))
     {
-        // made again from the CPU copy when next bound, which a draw with
-        // nothing else changed only does with DIRTY_TEX
+        // remade from the CPU copy at next bind, which an otherwise unchanged draw
+        // only does with DIRTY_TEX
         lv->cpu_newer = true;
         tex->dirty_bits |= DIRTY_TEXTURE_DATA;
         ctx->state.dirty_bits |= DIRTY_TEX;
@@ -4312,8 +4284,6 @@ static bool compressedTexLevel(GLMContext ctx, Texture *tex, GLuint face, GLint 
 
     ERROR_CHECK_RETURN_VALUE(tex, GL_INVALID_OPERATION, false);
 
-    // glCompressedTexImage cannot redefine immutable storage, nor a texture a
-    // bindless handle names
     ERROR_CHECK_RETURN_VALUE(tex->immutable_storage == false && !tex->has_handle, GL_INVALID_OPERATION, false);
 
     ERROR_CHECK_RETURN_VALUE((size_t)imageSize == mglFormatImageSize(internalformat, width, height, depth),
@@ -4413,9 +4383,8 @@ static bool compressedTexLevel(GLMContext ctx, Texture *tex, GLuint face, GLint 
     tex->faces[face].levels[level].cpu_newer = true;
     tex->faces[face].levels[level].given_format = 0;
 
-    // A level of a size the chain does not have is legal and makes the
-    // texture incomplete (GL 4.6 section 8.17). It is kept, so it reads back,
-    // but only in the CPU copy: the Metal texture has the chain's shape.
+    // legal but incomplete (GL 4.6 8.17); kept in the CPU copy only, since the
+    // Metal texture has the chain's shape
     noteLevelShape(tex, level);
 
     tex->dirty_bits |= DIRTY_TEXTURE_LEVEL | DIRTY_TEXTURE_DATA;
@@ -4426,10 +4395,8 @@ static bool compressedTexLevel(GLMContext ctx, Texture *tex, GLuint face, GLint 
     return true;
 }
 
-// Where one image of a compressed level starts: a face of a cube map, a
-// layer of an array, the first slice of anything else. A view has no pixels
-// of its own: its image n is its original's layer view_min_layer + n, which
-// for a cube map original is a face. A layer is one row per row of blocks.
+// A view's image n is its original's layer view_min_layer + n (a face for a
+// cube map original). A layer is one row per row of blocks.
 static vm_address_t imageData(const Texture *tex, GLint level, GLuint image)
 {
     const Texture *orig = tex->view_of ? tex->view_of : tex;
@@ -4460,13 +4427,10 @@ static vm_address_t imageData(const Texture *tex, GLint level, GLuint image)
     return l->data + layer * stride;
 }
 
-// Where a level's pixels start: for a cube map, those of one face
 static vm_address_t levelData(const Texture *tex, GLuint face, GLint level)
 {
     return imageData(tex, level, tex->target == GL_TEXTURE_CUBE_MAP ? face : 0);
 }
-
-// Patches block rows into a level that already exists.
 
 static bool compressedTexSubLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLsizei imageSize, const void *data)
 {
@@ -4505,8 +4469,7 @@ static bool compressedTexSubLevel(GLMContext ctx, Texture *tex, GLuint face, GLi
     ERROR_CHECK_RETURN_VALUE(yoffset + height <= (GLint)(lvl->height ? lvl->height : 1), GL_INVALID_VALUE, false);
     ERROR_CHECK_RETURN_VALUE(zoffset + depth <= (GLint)(lvl->depth ? lvl->depth : 1), GL_INVALID_VALUE, false);
 
-    // a view writes each of its layers into the original's, once the region
-    // has been checked against the view's own level and layers
+    // a view writes into its original's layers
     if (tex->view_of)
     {
         Texture *orig = tex->view_of, shim = *orig;
@@ -4567,9 +4530,8 @@ static bool compressedTexSubLevel(GLMContext ctx, Texture *tex, GLuint face, GLi
     if (mglLevelCPUOnly(tex, level))
         return true;
 
-    // straight into the Metal texture where it already exists, after the work
-    // already queued; making it again from the CPU copy would lose whatever
-    // the GPU copied into the rest of the level
+    // remaking it from the CPU copy would lose what the GPU copied into the rest
+    // of the level
     if (ctx->mtl_funcs.mtlUpdateTexRegion &&
         ctx->mtl_funcs.mtlUpdateTexRegion(ctx, tex, face, (GLuint)level, (size_t)xoffset, (size_t)yoffset,
                                           (size_t)zoffset, (size_t)width, (size_t)height, (size_t)depth))
@@ -4789,13 +4751,9 @@ void mglCompressedTexSubImage1D(GLMContext ctx, GLenum target, GLint level, GLin
 GLenum mglCheckFramebufferStatus(GLMContext ctx, GLenum target);
 GLsizei mglFramebufferSamples(Framebuffer *fbo);
 
-// The read framebuffer has what a copy into this kind of format reads.
-// GL 4.6 8.6, read to the letter, rejects read buffer NONE for every format.
-// MGL follows Mesa's _mesa_source_buffer_exists instead, as the desktop
-// drivers do: the copy is defined as a ReadPixels, and a ReadPixels of
-// DEPTH_COMPONENT or STENCIL_INDEX ignores the read buffer (18.2). So a colour
-// copy needs a read buffer, not NONE; a depth or stencil copy needs the depth
-// or stencil buffer, whatever the read buffer is.
+// GL 4.6 8.6 read literally rejects read buffer NONE for every format. Like
+// Mesa's _mesa_source_buffer_exists and desktop drivers, depth and stencil
+// copies ignore the read buffer, as ReadPixels does (18.2).
 static bool copySourceExists(GLMContext ctx, MGLFormatKind kind)
 {
     Framebuffer *rfb = ctx->state.readbuffer;
@@ -4859,8 +4817,6 @@ static bool copyTexImageLevel(GLMContext ctx, Texture *tex, GLuint face, GLint l
     ERROR_CHECK_RETURN_VALUE(desc->gl_format, GL_INVALID_ENUM, false);
     ERROR_CHECK_RETURN_VALUE(desc->kind != MGL_FMT_COMPRESSED, GL_INVALID_OPERATION, false);
 
-    // a colour copy needs a read buffer, a depth or stencil one that image
-    // in the framebuffer it reads, and a depth-stencil one both
     ERROR_CHECK_RETURN_VALUE(copySourceExists(ctx, desc->kind), GL_INVALID_OPERATION, false);
     ERROR_CHECK_RETURN_VALUE(checkInternalFormatForMetal(ctx, internalformat), GL_INVALID_OPERATION, false);
 
@@ -5297,8 +5253,7 @@ static bool getTexImageLevel(GLMContext ctx, Texture *tex, GLint level, GLint fa
 
         ERROR_CHECK_RETURN_VALUE(plain, GL_OUT_OF_MEMORY, false);
 
-        // the decode writes straight into the pack buffer: nothing recorded
-        // may still read or write those bytes
+        // the decode writes straight into the pack buffer
         if (pack)
         {
             mglBufferPrepareCPUWrite(ctx, pack, (size_t)pack_used,
@@ -5339,8 +5294,8 @@ static bool getTexImageLevel(GLMContext ctx, Texture *tex, GLint level, GLint fa
                               bytes_per_row, format, type, width, height);
     }
 
-    // mtlGetTexImage waited for all earlier work; caches keyed on the
-    // contents still have to see the new bytes
+    // mtlGetTexImage waited for the GPU; caches keyed on contents still need to
+    // see the new bytes
     if (pack)
         mglBufferCPUWrote(ctx, pack);
 
@@ -5478,7 +5433,7 @@ void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xo
 
     // a buffer texture has no levels or parameters for this to reach
     ERROR_CHECK_RETURN(tex->target != GL_TEXTURE_BUFFER, GL_INVALID_OPERATION);
-    // with a pack buffer bound the pointer is an offset, and NULL is offset zero
+    // NULL is offset zero into a pack buffer
     ERROR_CHECK_RETURN(pixels || STATE(buffers[_PIXEL_PACK_BUFFER]), GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(level >= 0, GL_INVALID_VALUE);
     // nor can a multisample image be read back a texel at a time
@@ -5601,8 +5556,8 @@ static void getCompressedTexImage(GLMContext ctx, Texture *tex, GLint face, GLin
     if (pbo)
         ERROR_CHECK_RETURN(pbo_offset + image_size <= (uintptr_t)pbo->size, GL_INVALID_OPERATION);
 
-    // an array's layers, or a view's, may not lie one after another: a cube
-    // map original keeps each face apart
+    // a view's or array's layers may not be contiguous: a cube map original keeps
+    // each face apart
     bool layered = tex->target == GL_TEXTURE_1D_ARRAY || tex->target == GL_TEXTURE_2D_ARRAY ||
                    tex->target == GL_TEXTURE_CUBE_MAP_ARRAY || (cube && face < 0);
     GLuint images = !layered ? 1 : cube ? 6 : tex->target == GL_TEXTURE_1D_ARRAY ? lvl->height : lvl->depth;
@@ -5680,8 +5635,7 @@ void mglGetCompressedTextureSubImage(GLMContext ctx, GLuint texture, GLint level
 
     tex = findTexture(ctx, texture);
 
-    // with a pack buffer bound the pointer is an offset into it, and NULL is
-    // offset zero
+    // NULL is offset zero into a pack buffer
     if (tex == NULL || (pixels == NULL && pbo == NULL) || texLevelDefined(tex, 0, level) == false ||
         mglFormatIsCompressed(tex->internalformat) == false)
     {
@@ -5703,8 +5657,6 @@ void mglGetCompressedTextureSubImage(GLMContext ctx, GLuint texture, GLint level
     size_t image_size = mglFormatImageSize(tex->internalformat, width, height ? height : 1, depth ? depth : 1);
     uintptr_t pbo_offset = (uintptr_t)pixels;
 
-    // into a pack buffer the blocks have to fit in what is left of it, as for
-    // glGetTextureSubImage; into memory, in bufSize
     if (pbo)
     {
         mglBufferFinishReads(ctx, pbo);
@@ -5720,8 +5672,6 @@ void mglGetCompressedTextureSubImage(GLMContext ctx, GLuint texture, GLint level
         ERROR_CHECK_RETURN(image_size <= (size_t)bufSize, GL_INVALID_OPERATION);
     }
 
-    // a cube map, an array or a view of either keeps each image apart; a 3D
-    // level stacks its slices in one
     bool by_image = tex->target != GL_TEXTURE_3D;
 
     if (width == 0 || height == 0 || depth == 0)
@@ -5737,8 +5687,7 @@ void mglGetCompressedTextureSubImage(GLMContext ctx, GLuint texture, GLint level
     size_t slices = (size_t)(depth > 0 ? depth : 1);
     GLubyte *staged = NULL;
 
-    // the blocks are gathered first and written into the pack buffer in one
-    // ordered write, after the GPU work recorded so far
+    // gathered first, then written in one ordered write after recorded GPU work
     if (pbo)
     {
         staged = (GLubyte *)malloc(dst_pitch * block_rows * slices);

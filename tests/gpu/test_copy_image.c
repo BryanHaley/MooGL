@@ -301,10 +301,7 @@ GPU_TEST(copy_image, a_1d_array_is_one_texel_tall)
     glDeleteTextures(2, t);
 }
 
-/* A game copies images between draws, dispatches, clears and fences, and
-   Metal aborts the process if the copy's blit encoder opens while another
-   encoder is still open on the command buffer. The source is the image that
-   work was drawn into, so the copy also has to come after it. */
+/* Copies right after a draw, dispatch, clear or fence whose encoder is still open. */
 GPU_TEST(copy_image, copies_after_work_left_open)
 {
     int how = mgl_open_work_child("copy_image.copies_after_work_left_open");
@@ -335,8 +332,6 @@ GPU_TEST(copy_image, copies_after_work_left_open)
     glDeleteTextures(1, &dst);
 }
 
-/* glClear only records the clear; a copy out of the cleared image and one
-   into an image a clear is waiting for both have to come after it. */
 GPU_TEST(copy_image, copies_after_a_waiting_clear)
 {
     MGLTestTarget src, dst;
@@ -370,9 +365,6 @@ GPU_TEST(copy_image, copies_after_a_waiting_clear)
     mgl_target_destroy(&dst);
 }
 
-// The same with renderbuffers: a whole glClear still waiting on a renderbuffer
-// source comes before the copy reads it, and one waiting on a renderbuffer
-// destination comes before the copy writes it
 GPU_TEST(copy_image, copies_after_a_waiting_clear_of_a_renderbuffer)
 {
     GLuint rb[2], fbo[2], tex, rfbo;
@@ -432,7 +424,6 @@ GPU_TEST(copy_image, copies_after_a_waiting_clear_of_a_renderbuffer)
     glDeleteTextures(1, &tex);
 }
 
-// RGBA8, one red value, w x w at level
 static void copyOddLevel(GLuint tex, GLint level, int w, GLubyte red)
 {
     static GLubyte px[16 * 16 * 4];
@@ -454,9 +445,7 @@ static GLubyte copyRedAt(GLuint tex, GLint level, int x, int y)
     return c[0];
 }
 
-// A level of a size the chain does not have is kept only in the CPU copy
-// (GL 4.6 section 8.17). Copies into and out of it, and between two such
-// levels, still move the texels.
+// A level of the wrong size for the mip chain lives only in the CPU copy.
 GPU_TEST(copy_image, copies_reach_a_level_of_a_size_the_chain_lacks)
 {
     GLuint odd, other, plain, fbo;

@@ -789,8 +789,7 @@ static void texEnvv(GLMContext ctx, GLenum target, GLenum pname, const GLfloat *
     {
         ERROR_CHECK_RETURN(pname == GL_TEXTURE_LOD_BIAS, GL_INVALID_ENUM);
         e->lod_bias = p[0];
-        // the unit's bias is added to every lookup's, through the texture
-        // parameters the shaders read (texParamFor), so they are sent again
+        // the unit's bias reaches lookups through the texture parameters (texParamFor)
         ctx->state.dirty_bits |= DIRTY_TEX;
         return;
     }

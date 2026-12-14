@@ -631,10 +631,6 @@ GPU_TEST(packed_formats, rgtc_readback_rounds_between_endpoints)
     glDeleteTextures(2, tex);
 }
 
-/* A glTexSubImage2D into a sampled D24S8 texture between two draws in one
-   pass: the upload goes through the CPU copy (Metal's packed depth-stencil
-   format cannot take it in place), and the second draw still samples the
-   new depth (§8.6, §5.3.3 rule 1). */
 GPU_TEST(packed_formats, a_depth_stencil_sub_image_between_draws_reaches_the_next_draw)
 {
     static const char *vs =
@@ -701,10 +697,7 @@ GPU_TEST(packed_formats, a_depth_stencil_sub_image_between_draws_reaches_the_nex
 
 /* ---------- a sub-image over depth and stencil the GPU wrote ---------- */
 
-// A depth-stencil sub-image replaces its own texels and no others. Depth and
-// stencil the GPU wrote into the rest of the image stay, and the sub-image
-// lands after the draws recorded before it. MGL used to make the whole
-// texture again from its CPU copy, which never saw what the GPU wrote.
+// A depth-stencil sub-image keeps what the GPU wrote into the rest of the image.
 
 // the GPU writes depth 0.25 and stencil 5 into a whole n x n image
 static void dsGPUWrite(GLuint tex, GLenum target, int level, int layer, int n)
@@ -764,8 +757,7 @@ static size_t dsTexel(GLenum type, GLubyte *out)
     return 8;
 }
 
-// draws into a 16x8 target: depth (stencil 0) or stencil (stencil 1) of one
-// image, texel for pixel, into the 8x8 square at origin x, as red/255
+// draws depth or stencil of one image into the 8x8 square at x, as red/255
 typedef struct {
     MGLTestTarget t;
     GLuint depth, stencil, vao, vbo;

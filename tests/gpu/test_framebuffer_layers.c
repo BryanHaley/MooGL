@@ -535,11 +535,7 @@ GPU_TEST(framebuffer_layers, frag_depth_and_plain_draws_share_a_pass)
     glDeleteTextures(1, &tex);
 }
 
-// A layered colour attachment (an array and a cube map) keeps every layer
-// through passes that write nothing and through a pass whose geometry shader
-// writes one layer. A guard: every pass stores what it loaded, and this fails
-// if a pass ever discards an attachment it did not write (Metal leaves a
-// DontCare attachment undefined; docs/ai/design/g1-store-actions.md).
+// Metal leaves a DontCare attachment undefined, so every pass must store what it loaded.
 GPU_TEST(framebuffer_layers, layered_attachments_keep_their_layers_across_passes_that_do_not_write_them)
 {
     static const char *gs =

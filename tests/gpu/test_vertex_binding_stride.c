@@ -151,8 +151,7 @@ GPU_TEST(vertex_binding_stride, a_generated_buffer_binds_before_its_first_bind)
     glDeleteVertexArrays(1, &vao);
 }
 
-// A new offset on the vertex buffer already bound moves the vertices: the
-// slot keeps its buffer and only its offset changes.
+// A new offset on the buffer already bound moves the vertices.
 GPU_TEST(vertex_binding_stride, a_new_offset_on_the_bound_vertex_buffer_moves_the_quad)
 {
     static const char *vs =
@@ -226,9 +225,7 @@ GPU_TEST(vertex_binding_stride, a_new_offset_on_the_bound_vertex_buffer_moves_th
     }
 }
 
-// A vertex array with a float colour, then, after a glFlush ended the pass,
-// one with an unsigned byte normalised colour, with the same program: each
-// draw reads its own format.
+// Two vertex arrays with different colour formats, a glFlush between, one program.
 GPU_TEST(vertex_binding_stride, an_attribute_format_change_after_a_new_pass_is_read_right)
 {
     MGLTestTarget t;
@@ -305,11 +302,8 @@ GPU_TEST(vertex_binding_stride, an_attribute_format_change_after_a_new_pass_is_r
     mgl_target_destroy(&t);
 }
 
-// An attribute at the end of a wide stride: an instanced tint, one element,
-// 36 bytes into a 40-byte stride, in a 40-byte buffer. From where its slot is
-// bound only four bytes are left, as GL allows, but Metal's validation wants a
-// bound vertex buffer to hold at least one whole stride, so the small
-// buffer's inline copy has to be padded out. Run with validation set to abort.
+// An attribute 36 bytes into a 40-byte stride in a 40-byte buffer. Metal
+// validation wants a whole stride bound. Run with validation set to abort.
 GPU_TEST(vertex_binding_stride, an_attribute_ending_short_of_its_stride_draws_under_validation)
 {
     MGLTestTarget t;

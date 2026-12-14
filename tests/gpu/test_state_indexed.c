@@ -536,8 +536,7 @@ GPU_TEST(state_indexed, indexed_enable_takes_blend_and_scissor)
 
 /* ---------- redundant calls ---------- */
 
-// A setter called with the value it already holds returns before storing,
-// but a bad argument still has to raise its error first and leave the state.
+// A setter given the value it holds still raises errors for bad arguments.
 GPU_TEST(state_indexed, a_no_op_setter_still_raises_its_error)
 {
     GLint v = 0;
@@ -591,9 +590,7 @@ GPU_TEST(state_indexed, a_no_op_setter_still_raises_its_error)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 
-// A setter given a value equal to the stored one but with other bits (-0.0
-// for +0.0, a NaN with another payload) stores what it was given: glGetFloatv
-// reads it back bit for bit.
+// -0.0 for +0.0, or a NaN with another payload, is stored bit for bit.
 GPU_TEST(state_indexed, float_state_keeps_the_bits_it_was_given)
 {
     union { GLfloat f; GLuint u; } nz = { .u = 0x80000000u }, nan1 = { .u = 0x7FC00001u }, nan2 = { .u = 0x7FC00002u };
@@ -603,7 +600,6 @@ GPU_TEST(state_indexed, float_state_keeps_the_bits_it_was_given)
     glBlendColor(nz.f, 0.0f, 0.0f, 0.0f);
     glGetFloatv(GL_BLEND_COLOR, got.f);
     CHECK_MSG(got.u[0] == nz.u, "blend colour red is 0x%08x, want -0.0 (0x80000000)", got.u[0]);
-    // a guard only: NaN never compared equal, so an == compare kept it too
     glBlendColor(nz.f, 0.0f, nan1.f, 0.0f);
     glBlendColor(nz.f, 0.0f, nan2.f, 0.0f);
     glGetFloatv(GL_BLEND_COLOR, got.f);

@@ -52,7 +52,6 @@ static void read_px(const MGLTestTarget *t, int x, int y, unsigned char out[4])
     free(px);
 }
 
-// glClientWaitSync(s, 0, 0) until it goes off or limit_ms passes
 static GLenum poll_fence(GLsync s, double limit_ms)
 {
     double t0 = now_ms();
@@ -383,13 +382,8 @@ GPU_TEST(sync, fence_goes_off_without_a_flush)
     glDeleteSync(s);
 }
 
-// A command buffer Metal ignores (it does so after a few GPU errors close
-// together) never runs, so the fence signal it carries never comes, and
-// glClientWaitSync ran to its full timeout (forever with the largest one). The
-// fence on lost work goes off: the only answer that cannot deadlock an
-// application, and the one GL asks of a lost context (GL 4.6 section 2.3.2,
-// "may not block indefinitely"), by analogy: the context here is not lost. The switch reports
-// the buffer ignored and leaves its signal out, as Metal does.
+// Metal ignores a command buffer after a few GPU errors close together, so its
+// fence signal never comes. The fence must still go off (cf. GL 4.6 2.3.2).
 GPU_TEST(sync, a_fence_on_ignored_work_goes_off)
 {
     GLsync s;
@@ -425,87 +419,68 @@ GPU_TEST(sync, a_fence_on_ignored_work_goes_off)
     glFinish();
 }
 
-// A fence goes off only once the work issued before it is done, though its
-// signal now rides at the end of the command buffer rather than ending the pass.
-// A fence that goes off early leaves most of the work to the glFinish after
-// it. A busy machine can stall this thread inside that glFinish, so the check
-// is tried up to 3 times and fails only if all 3 miss.
+// the slow draws count their fragments into a persistent coherent buffer
 GPU_TEST(sync, a_fence_goes_off_only_after_the_work_before_it)
 {
+    static const char *fs =
+        "#version 460 core\n"
+        "layout(std430, binding = 1) coherent buffer Count { uint n; };\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() {\n"
+        "    float a = gl_FragCoord.x;\n"
+        "    for (int i = 0; i < 2000; i++) a = fract(sin(a) * 43758.5453 + float(i));\n"
+        "    atomicAdd(n, 1u);\n"
+        "    frag = vec4(0, 1, step(2.0, a), 1);\n"
+        "}\n";
+    const int draws = 8;
     MGLTestTarget t;
     char log[1024];
-    GLuint p, vao, vbo;
-    int n = 4, ok = 0;
-    double g = 0, t0, signalled = 0, f = 0;
+    GLuint p, vao, vbo, count;
+    volatile GLuint *n;
     GLsync s;
-    GLenum w = GL_TIMEOUT_EXPIRED;
+    GLenum w;
 
     if (!mgl_target_create(&t, 256, 256, GL_RGBA8, 0)) SKIP("no target");
-    p = mgl_build_program(VS_POS, FS_SLOW_GREEN, log, sizeof log);
+    p = mgl_build_program(VS_POS, fs, log, sizeof log);
     CHECK_MSG(p, "%s", log);
+    if (!p) return;
     vao = mgl_fullscreen_quad(&vbo);
+    glGenBuffers(1, &count);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, count);
+    glBufferStorage(GL_SHADER_STORAGE_BUFFER, 4, NULL,
+                    GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+    n = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, 4,
+                         GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+    CHECK(n != NULL);
+    if (!n) return;
+    *n = 0;
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, count);
     mgl_target_bind(&t);
+    glViewport(0, 0, 256, 256);
     glBindVertexArray(vao);
     glUseProgram(p);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-    glFinish();
 
-    // how long the GPU takes for n draws: at least 40 ms
-    for (;;)
-    {
-        t0 = now_ms();
-        for (int i = 0; i < n; i++)
-            glDrawArrays(GL_TRIANGLES, 0, 6);
-        glFinish();
-        g = now_ms() - t0;
-        if (g >= 40.0 || n >= 1024)
-            break;
-        n *= 2;
-    }
-    if (g < 10.0)
-        SKIP("the work takes too little GPU time to measure");
-
-    // the same work, a fence and no flush
-    for (int attempt = 0; attempt < 3 && !ok; attempt++)
-    {
-        for (int i = 0; i < n; i++)
-            glDrawArrays(GL_TRIANGLES, 0, 6);
-        s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-        CHECK(s != NULL);
-        t0 = now_ms();
-        w = poll_fence(s, 5000.0);
-        signalled = now_ms() - t0;
-
-        t0 = now_ms();
-        glFinish();
-        f = now_ms() - t0;
-        glDeleteSync(s);
-
-        if (w != GL_ALREADY_SIGNALED && w != GL_CONDITION_SATISFIED)
-            break;
-        // measured against this run's own work (signalled + f), not against g:
-        // the GPU's speed can change between the timing run and this one
-        ok = 3 * f < signalled;
-        // a miss the next try makes up for still shows in the log, so a
-        // regression that only sometimes fails leaves a trace
-        if (!ok)
-            printf("    note: try %d of 3: the fence went off %.1f ms after it was made, and glFinish then "
-                   "waited %.1f ms\n", attempt + 1, signalled, f);
-    }
-
+    for (int i = 0; i < draws; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    CHECK(s != NULL);
+    w = poll_fence(s, 20000.0);
     CHECK_MSG(w == GL_ALREADY_SIGNALED || w == GL_CONDITION_SATISFIED, "the fence did not go off: 0x%x", w);
-    if (w == GL_ALREADY_SIGNALED || w == GL_CONDITION_SATISFIED)
-        CHECK_MSG(ok, "3 of 3 tries: the fence went off %.1f ms after it was made (the last), and glFinish then "
-                      "still waited %.1f ms", signalled, f);
+    CHECK_MSG(*n == (GLuint)draws * 256 * 256, "the fence went off with %u of %u fragments done", *n,
+              (GLuint)draws * 256 * 256);
+    glDeleteSync(s);
+    glFinish();
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
+    glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+    glDeleteBuffers(1, &count);
     glDeleteProgram(p);
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     mgl_target_destroy(&t);
 }
 
-// A zero-timeout poll loop with no glFlush ends: the first poll sends the fence
+// the first poll sends the fence
 GPU_TEST(sync, polling_without_a_flush_ends)
 {
     MGLTestTarget t;
@@ -542,7 +517,6 @@ GPU_TEST(sync, polling_without_a_flush_ends)
     mgl_target_destroy(&t);
 }
 
-// A fence made between two draws of one pass keeps both
 GPU_TEST(sync, a_fence_between_draws_keeps_both_draws)
 {
     MGLTestTarget t;
@@ -592,7 +566,6 @@ GPU_TEST(sync, a_fence_between_draws_keeps_both_draws)
     mgl_target_destroy(&t);
 }
 
-// glFinish leaves every fence made before it signalled, with no wait on them
 GPU_TEST(sync, finish_signals_every_fence_made_mid_pass)
 {
     MGLTestTarget t;
@@ -764,10 +737,6 @@ static GLuint commits(void)
     return n;
 }
 
-// glFlush and glFinish with nothing recorded since the last commit send no
-// command buffer. A fence made with nothing drawn still goes off after a
-// glFlush, and a glFinish whose own buffer is empty still waits for the work
-// a glFlush sent before it.
 GPU_TEST(sync, a_flush_with_nothing_recorded_commits_nothing_but_fences_and_finish_still_land)
 {
     MGLTestTarget t;
@@ -819,4 +788,74 @@ GPU_TEST(sync, a_flush_with_nothing_recorded_commits_nothing_but_fences_and_fini
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     mgl_target_destroy(&t);
+}
+
+GPU_TEST(sync, a_memory_barrier_ends_the_pass_only_after_shader_writes)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0, 1); }\n";
+    static const char *fs_plain =
+        "#version 460 core\n"
+        "layout(location = 0) out vec4 f;\n"
+        "void main() { f = vec4(0, 0, 1, 1); }\n";
+    static const char *fs_count =
+        "#version 460 core\n"
+        "layout(std430, binding = 0) buffer Count { uint n; };\n"
+        "layout(location = 0) out vec4 f;\n"
+        "void main() { atomicAdd(n, 1u); f = vec4(0, 0, 1, 1); }\n";
+    static const char *fs_check =
+        "#version 460 core\n"
+        "layout(std430, binding = 0) readonly buffer Count { uint n; };\n"
+        "layout(location = 0) out vec4 f;\n"
+        "void main() { f = n >= 16u ? vec4(0, 1, 0, 1) : vec4(1, 0, 0, 1); }\n";
+    MGLTestTarget t;
+    GLuint plain, count, check, vao, vbo, ssbo, before, after;
+    GLuint zero = 0;
+    unsigned char px[4];
+    char log[512];
+
+    CHECK(mgl_target_create(&t, 4, 4, GL_RGBA8, 0));
+    plain = mgl_build_program(vs, fs_plain, log, sizeof log);
+    count = mgl_build_program(vs, fs_count, log, sizeof log);
+    check = mgl_build_program(vs, fs_check, log, sizeof log);
+    CHECK_MSG(plain && count && check, "%s", log);
+    if (!plain || !count || !check) return;
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glGenBuffers(1, &ssbo);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 4, &zero, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+    glViewport(0, 0, 4, 4);
+
+    glUseProgram(plain);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    MGLget(NULL, MGL_STAT_RENDER_PASSES, &before);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    MGLget(NULL, MGL_STAT_RENDER_PASSES, &after);
+    CHECK_MSG(after == before, "a barrier after plain draws started %u passes, want none", after - before);
+
+    glUseProgram(count);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    MGLget(NULL, MGL_STAT_RENDER_PASSES, &before);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    glUseProgram(check);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    MGLget(NULL, MGL_STAT_RENDER_PASSES, &after);
+    CHECK_MSG(after == before + 1, "a barrier after shader writes started %u passes, want 1", after - before);
+    glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    CHECK_MSG(px[1] == 255 && px[0] == 0, "read %u %u %u, want green", px[0], px[1], px[2]);
+
+    glUseProgram(0);
+    glDeleteBuffers(1, &ssbo);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(plain);
+    glDeleteProgram(count);
+    glDeleteProgram(check);
+    mgl_target_destroy(&t);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }

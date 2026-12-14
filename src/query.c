@@ -41,12 +41,9 @@ bool isQueryName(GLMContext ctx, GLuint name)
     return searchHashTable(&ctx->state.query_table, name) != NULL;
 }
 
-// The query object BeginQuery or QueryCounter uses for id. Core GL takes
-// only names GenQueries or CreateQueries returned (GL 4.6 core 4.2.2). The
-// compatibility profile has no such error: "If id is an unused query object
-// name, the name is marked as used and associated with a new query object"
-// (GL 4.6 compatibility 4.2.2), so there an unused name makes one. ES, which
-// also runs on a compatibility context, keeps the core rule.
+// Core GL takes only names from GenQueries or CreateQueries (GL 4.6 core
+// 4.2.2); the compatibility profile makes a query for an unused name. ES keeps
+// the core rule even on a compatibility context.
 static Query *queryToUse(GLMContext ctx, GLuint id)
 {
     Query *q = findQuery(ctx, id);
@@ -518,8 +515,7 @@ static void queryIntoBuffer(GLMContext ctx, GLuint id, GLuint buffer, GLenum pna
     ERROR_CHECK_RETURN(buf->data.buffer_data, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN((GLuint64)offset + value_size <= (GLuint64)buf->size, GL_INVALID_OPERATION);
 
-    // GPU work recorded earlier may read these bytes, and a staged write
-    // recorded earlier may still land on them: order this write after both
+    // order after earlier GPU reads and staged writes of these bytes
     mglBufferWriteBytes(ctx, buf, (size_t)offset, value_size, &value);
 }
 

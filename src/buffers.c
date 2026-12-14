@@ -108,12 +108,8 @@ Buffer *newBuffer(GLMContext ctx, GLenum target, GLuint name)
     return ptr;
 }
 
-// A glReadPixels into a pixel pack buffer is the way to read pixels without
-// waiting for them: the application collects the bytes a frame or two later.
-// So the copy is only recorded, and the bytes are brought into the buffer the
-// first time something could see them -- a read, a write, a map, or the buffer
-// being used for anything but packing. Project Zomboid's Viewpoint mod reads
-// several pixels this way each frame, and every one waited for the GPU.
+// A read into a pixel pack buffer is only recorded; the bytes land the first
+// time something could see them (a read, write, map, or non-pack use).
 typedef struct PendingRead_t {
     struct PendingRead_t *next;
     uint64_t    owner_id;   // busyId() of the context whose renderer recorded the read
@@ -139,15 +135,9 @@ static void waitForLandings(Buffer *ptr)
         usleep(50);
 }
 
-// Reads are deferred only while a context is alone in its group, but ones
-// left from then can be landed by two contexts on two threads at once, which
-// would take the same list and release each handle twice. So the list is
-// taken whole under the group's lock, and the buffer counted as landing; the
-// lock is let go before the bytes arrive, since that may wait for the GPU and
-// every hash lookup of another context takes the same lock. With company an
-// empty list does not mean the bytes are there: another context may be
-// landing them, and the count is what waits for it. A context alone with no
-// reads waiting skips all of it.
+// Two contexts on two threads may land the same list: take it whole under the
+// group lock, and drop the lock before waiting on the GPU. With company, an
+// empty list doesn't mean the bytes are there; the landing count waits for it.
 void mglBufferFinishReads(GLMContext ctx, Buffer *ptr)
 {
     MGLShareGroup *g = ctx->state.share;
@@ -220,9 +210,8 @@ static PendingRead *landReads(GLMContext ctx, Buffer *ptr, PendingRead *r)
 
         if (r->owner_id == busyId(ctx))
             ctx->mtl_funcs.mtlReadPixelsEnd(ctx, r->handle, at, r->pitch, r->format, r->type);
-        // another context's read: until its owner sends the copy, GL does not
-        // make it visible here (GL 4.6 section 5.3), and its renderer belongs
-        // to another thread and may be gone
+        // another context's read isn't visible here until its owner sends it
+        // (GL 4.6 5.3), and its renderer may be gone
         else if (!ctx->mtl_funcs.mtlReadPixelsCollect(ctx, r->handle, at, r->pitch, r->format, r->type))
             break;
 
@@ -268,16 +257,14 @@ static void dropPendingReads(GLMContext ctx, Buffer *ptr)
     {
         PendingRead *next = r->next;
 
-        // with no destination this only lets go of the handle; it never
-        // reaches a renderer, so any context's table will do
+        // with no destination this only frees the handle, so any context will do
         ctx->mtl_funcs.mtlReadPixelsEnd(ctx, r->handle, NULL, 0, 0, 0);
         free(r);
         r = next;
     }
 }
 
-// Whether a read into this pack buffer can be left for later: only while
-// nothing but a CPU read or write of the buffer can see its contents.
+// only while nothing but CPU access can see the contents
 bool mglBufferDefersReads(GLMContext ctx, Buffer *ptr)
 {
     return ctx->mtl_funcs.mtlReadPixelsBegin && ctx->mtl_funcs.mtlReadPixelsEnd &&
@@ -514,9 +501,8 @@ static void busyFree(GLMContext ctx, Buffer *ptr);
 
 void mglUncountCopied(GLMContext ctx, Buffer *ptr);
 
-// The store goes, not the object: re-specification keeps what views the
-// buffer and where it is bound, so a count for texel-fetch barriers stays;
-// mglForgetBufferViews ends it when the object itself is freed
+// Re-specification keeps views and bindings, so the texel-fetch barrier count
+// stays; mglForgetBufferViews ends it.
 void mglReleaseBufferStorage(GLMContext ctx, Buffer *ptr)
 {
     busyFree(ctx, ptr);
@@ -742,11 +728,9 @@ static bool hasConvertedCopies(Buffer *ptr)
 }
 
 #pragma mark busy ranges
-/* A buffer written while the GPU may be using it starts keeping the byte
-   ranges recorded GPU work can read or write. A later CPU write that touches
-   none of them changes bytes no pending command can see, so it goes straight
-   into memory; one that touches them keeps the ordered paths. Only the
-   context that owns the record keeps it; a second context poisons it. */
+/* Ranges of a buffer that pending GPU work may read or write. A CPU write
+   outside them goes straight into memory. Only the owning context keeps the
+   record; a second context poisons it. */
 
 static uint64_t g_busy_ids;
 
@@ -990,8 +974,8 @@ static bool edgeBytes(GLMContext ctx, Buffer *ptr, MGLBufferBusy *b, size_t a, s
     return false;
 }
 
-// The write done by a blit ordered after the work recorded so far, widened to
-// whole words when needed. True when the blit was recorded.
+// writes through a blit ordered after recorded work, widened to whole words
+// if needed; true when recorded
 static bool stageWrite(GLMContext ctx, Buffer *ptr, MGLBufferBusy *b, size_t lo, size_t hi, const void *data)
 {
     if (b == NULL && ptr->data.busy == NULL && busyDirectOK(ptr) && SHARED(context_count) <= 1)
@@ -1066,8 +1050,6 @@ static void noteTexelBuffer(GLMContext ctx, Texture *tex, bool writes, uint64_t 
     busyUse(ctx, buf, (size_t)off, (size_t)off + (size_t)size, writes, serial);
 }
 
-// uniform and storage blocks, atomic counters, buffer textures and image
-// buffers: what any shader stage can reach
 static void noteShaderBindings(GLMContext ctx, uint64_t serial, bool draw)
 {
     for (int i = 0; i < MAX_UNIFORM_BUFFER_BINDINGS; i++)
@@ -1175,10 +1157,8 @@ void mglBusyNoteDraw(GLMContext ctx, const MGLDrawUse *u)
     size_t clo = u->indirect_offset, chi = 0;
     bool cmds = false;
 
-    // Whether the CPU holds the commands asks about GPU writes recorded by
-    // earlier work, so it is answered before this draw's own uses are noted:
-    // its storage ranges may merge over the commands, but GL reads them when
-    // the draw starts, and a write to them by the draw itself is undefined.
+    // Check before this draw's own uses are noted, which may merge over the
+    // commands; GL reads them when the draw starts.
     if (u->indirect && u->drawcount > 0)
     {
         chi = clo + (size_t)(u->drawcount - 1) * step + cmd_size;
@@ -1377,8 +1357,7 @@ static bool prepareCPUWriteEx(GLMContext ctx, Buffer *ptr, GLintptr offset, GLsi
         // a mapping passes size 0 and is then written anywhere: never direct
         MGLBufferBusy *busy = size > 0 && busyDirectOK(ptr) ? busyOf(ctx, ptr) : NULL;
 
-        // no recorded work that is still pending reads or writes these
-        // bytes, so they can change under it; the storage stays shared, so
+        // no pending work touches these bytes; the storage stays shared, so
         // write_epoch keeps its old value
         if (busy && !busyForCPUWrite(ctx, busy, lo, hi))
         {
@@ -1424,9 +1403,7 @@ static bool prepareCPUWrite(GLMContext ctx, Buffer *ptr, GLintptr offset, GLsize
     return prepareCPUWriteEx(ctx, ptr, offset, size, data, true);
 }
 
-// whether prepareCPUWrite(ctx, ptr, lo, hi - lo, NULL) would wait for the GPU:
-// it would not if the bytes are free (direct), or the buffer can be renamed
-// keep this in step with prepareCPUWriteEx
+// keep in step with prepareCPUWriteEx
 static bool cpuWriteWouldWait(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
 {
     if (!(ptr->data.mtl_data && ptr->data.write_epoch != ctx->gpu_epoch && ctx->idle_epoch != ctx->gpu_epoch))
@@ -1446,7 +1423,6 @@ static bool cpuWriteWouldWait(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
     return true;
 }
 
-// whether a CPU read of [lo, hi) would have to wait for a pending GPU write
 static bool cpuReadWouldWait(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
 {
     if (!(ptr->data.mtl_data && ptr->data.gpu_written && ctx->idle_epoch != ctx->gpu_epoch))
@@ -1835,10 +1811,8 @@ void mglBindBuffer(GLMContext ctx, GLenum target, GLuint buffer)
 
     if (buffer)
     {
-        // core GL binds only names glGenBuffers handed out (GL 4.6 core 6.1,
-        // E.2.2). The compatibility profile has no such error: "Buffer objects
-        // created by binding an unused name to any of the valid targets are
-        // formally equivalent" (GL 4.6 compatibility 6.1). ES binds any name.
+        // core GL binds only names from glGenBuffers (GL 4.6 core 6.1);
+        // compatibility and ES bind any name
         bool any_name = false;
 #ifdef MGL_COMPAT_CONTEXTS
         any_name = ctx->compat != NULL;
@@ -2140,10 +2114,8 @@ kern_return_t initBufferData(GLMContext ctx, Buffer *ptr, GLsizeiptr size, const
         }
     }
 
-    // An orphan of a buffer that already has a Metal buffer takes pooled
-    // storage: draws recorded so far keep the old one, and nothing is
-    // allocated in the steady state. Not for memory the app or a texture
-    // views directly, nor while mapped.
+    // An orphan takes pooled storage, so recorded draws keep the old one. Not for
+    // memory the app or a texture views directly, nor while mapped.
     if (!isUniformConstant && size > 0 && ptr->data.mtl_data && !ptr->mapped &&
         !ptr->data.texture_view &&
         !(ptr->storage_flags & (GL_CLIENT_STORAGE_BIT | GL_MAP_PERSISTENT_BIT)) &&
@@ -2743,12 +2715,9 @@ static void waitForGPUWrites(GLMContext ctx, Buffer *ptr)
     prepareCPURead(ctx, ptr);
 }
 
-// An unsynchronized map skips the write guard, which GL allows for bytes no
-// pending command touches. But a staged write is widened to whole words, and
-// the bytes it adds on either side are the ones the CPU held when it was
-// recorded. If the map shares such a word, the blit would put those old bytes
-// back over what the application writes now. Only a partial first or last word
-// can be shared; wait there if a pending GPU write may cover it.
+// A staged write is widened to whole words with the CPU's bytes from when it
+// was recorded, so it could undo an unsynchronized map's write to a shared
+// partial first or last word. Wait there if a pending GPU write may cover it.
 static void unsyncMapEdges(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
 {
     if (((lo | hi) & 3) == 0 || ptr->data.busy == NULL || ptr->data.mtl_data == NULL ||
@@ -2840,9 +2809,8 @@ void *mglMapNamedBuffer(GLMContext ctx, GLuint buffer, GLenum access)
     return mapBufferRange(ctx, ptr, 0, ptr->size, flags);
 }
 
-// An RGB32 buffer texture reads a copy made when the texture is bound, and a
-// write through a mapping goes past prepareCPUWrite when it is unsynchronized
-// or persistent: an unmap or flush has the next draw make the copy again
+// An RGB32 buffer texture reads a copy made at bind, and unsynchronized or
+// persistent map writes skip prepareCPUWrite: unmap or flush remakes the copy.
 static void noteMappedWrite(GLMContext ctx, Buffer *ptr)
 {
     mglBufferContentsChanged(ctx, ptr);
@@ -3003,6 +2971,10 @@ static void *mapBufferRange(GLMContext ctx, Buffer *ptr, GLintptr offset, GLsize
         // GL_MAP_PERSISTENT_BIT and GL_MAP_COHERENT_BIT need to be together
         ERROR_RETURN_VALUE(GL_INVALID_OPERATION, NULL);
     }
+
+    // a pixel read still to be copied in would land on top of what is written
+    // through the map, unsynchronized or not
+    mglBufferFinishReads(ctx, ptr);
 
     if ((access_flags & GL_MAP_READ_BIT) && !(access_flags & GL_MAP_UNSYNCHRONIZED_BIT))
         waitForGPUWrites(ctx, ptr);

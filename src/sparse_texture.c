@@ -159,8 +159,7 @@ bool mglSparseTexObjectParam(const Texture *tex, GLenum pname, GLint *out)
         // a view of a sparse texture is sparse (8.18)
         case GL_TEXTURE_SPARSE_ARB: *out = mglTexIsSparse(tex); return true;
         case GL_VIRTUAL_PAGE_SIZE_INDEX_ARB: *out = tex->page_index; return true;
-        // a view counts from its first level: the root's levels before it
-        // are not the view's, and from the root's tail on it has none
+        // a view counts from its first level, and has none from the root's tail on
         case GL_NUM_SPARSE_LEVELS_ARB:
             if (tex->view_of)
             {
@@ -298,12 +297,10 @@ size_t mglSparseUnitPages(GLMContext ctx, Texture *tex, GLint level, GLuint base
     return words;
 }
 
-// ARB_sparse_texture section 8.20.2: a view of a sparse texture is sparse,
-// and committing through it commits its root's pages. The region is checked
-// against the view (its level and layer counts, its level sizes), then moved
-// to the root: the view's level n is the root's view_min_level + n, its layer
-// k the root's view_min_layer + k. A level in the root's tail takes the whole
-// tail with it, also the parts outside the view.
+// ARB_sparse_texture 8.20.2: committing through a view commits its root's
+// pages. The region is checked against the view, then moved to the root
+// (view_min_level, view_min_layer). A level in the root's tail commits the
+// whole tail, also the parts outside the view.
 static void pageCommitment(GLMContext ctx, Texture *tex, GLint level, GLint x, GLint y, GLint z,
                            GLsizei w, GLsizei h, GLsizei d, GLboolean commit)
 {

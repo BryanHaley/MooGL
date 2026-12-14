@@ -298,10 +298,8 @@ GPU_TEST(objects, reused_name_still_holds_data)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 
-// Shaders and programs take their names from one set. A deleted shader's name
-// goes back to that set, whether it goes at glDeleteShader or at the detach
-// that frees a shader deleted while attached: the next shader or program can
-// have it, and it is then a shader or a program, never both.
+// Shaders and programs share one name set; a deleted shader's name is reused,
+// also when it is freed at detach.
 GPU_TEST(objects, a_deleted_shaders_name_goes_back_to_programs_and_shaders)
 {
     static const char *fs = "#version 460 core\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n";
@@ -311,8 +309,7 @@ GPU_TEST(objects, a_deleted_shaders_name_goes_back_to_programs_and_shaders)
     {
         GLuint sh[4], prog = glCreateProgram();
 
-        // names other tests of this process still hold set where round 0
-        // starts; reuse means no later round goes higher than it did
+        // no later round may go higher than round 0
         if (round == 1)
             first = peak;
 

@@ -1257,8 +1257,6 @@ GPU_TEST(compute, a_large_shared_vec3_array_fits)
     glDeleteProgram(prog);
 }
 
-/* A dispatch after another dispatch, a draw, a clear or a fence that left an
-   encoder open, reading the image that work went into: it must see it. */
 GPU_TEST(compute, dispatch_after_work_left_open)
 {
     int how = mgl_open_work_child("compute.dispatch_after_work_left_open");
@@ -1309,9 +1307,8 @@ GPU_TEST(compute, dispatch_after_work_left_open)
     mgl_target_destroy(&t);
 }
 
-// A whole glClear waits for the next pass on its framebuffer. A dispatch
-// after it that reads or writes the cleared image comes after the clear,
-// even with the dispatch before the clear's compute encoder still open.
+// A dispatch lands after a whole glClear still waiting for its pass, even
+// with an earlier compute encoder still open.
 static void dispatch_something(void)
 {
     static GLuint prog, buf;

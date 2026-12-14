@@ -118,8 +118,7 @@ static void ps_frame(void *st, int frame)
 
         for (int d = 0; d < PS_DRAWS_PER_PASS; d++)
         {
-            // the tiles move every frame, so a pass that is never cleared still
-            // shows whether this frame's draws landed
+            // tiles move every frame, so uncleared passes still show this frame's draws
             int tile = (p * PS_DRAWS_PER_PASS + d + frame * 7) % s->g.tiles;
 
             glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(tile));
@@ -275,8 +274,7 @@ static int ca_verify(void *st, char *msg, size_t n)
 
     glFinish();
 
-    // the first kept and first discarded tile of a client-pointer draw (0) and a VBO draw (1),
-    // from the last draws of the frame
+    // first kept and first discarded tile of a client-pointer draw (0) and a VBO draw (1)
     for (int d = CA_DRAWS - 1; d >= 0; d--)
     {
         int kind = d & 1;
@@ -449,8 +447,7 @@ const BenchScenario bench_multi_draw_indirect_rewrite = {
 /* =====================================================================
  * clear_mid_pass: on a 1920x1200 target, a scissored, a masked, a
  * glClearBuffer and a whole depth clear each between runs of 50 draws, then
- * a scissored clear of a second target with no draws after it (the game's
- * FBO 7 "clear 500" and FBO 2).
+ * a scissored clear of a second target with no draws after it.
  * ===================================================================== */
 
 #define CMP_RUNS 5
@@ -556,8 +553,7 @@ static int cmp_verify(void *st, char *msg, size_t n)
     if (!check_px(&s->a, &s->g, last, s->g.rgba[last], 1, "A, the last draw", msg, n))
         return 0;
 
-    // the tile nearest the top-right corner that no draw after the
-    // glClearBufferfv covered holds its colour
+    // the top-right tile not drawn after the glClearBufferfv keeps its colour
     for (int t = s->g.tiles - 1; t >= 0; t--)
     {
         int drawn = 0;
@@ -705,10 +701,8 @@ const BenchScenario bench_pass_restart_flush = {
 
 /* =====================================================================
  * present_vsync: a 640x400 window at swap interval 1, 300 full-window
- * draws with a deliberately slow fragment shader so that the GPU needs
- * several ms a frame. What counts is how many frames reach the screen and
- * how long the swap call blocks. Opens a window, so it only runs when
- * --filter names it. MGL_BENCH_PRESENT_ITERS sets the shader's loop count,
+ * draws with a slow fragment shader. Measures frames shown and how long the
+ * swap blocks. MGL_BENCH_PRESENT_ITERS sets the shader's loop count,
  * MGL_BENCH_PRESENT_INTERVAL the swap interval (1 when unset).
  * ===================================================================== */
 
@@ -866,20 +860,12 @@ const BenchScenario bench_present_vsync = {
 };
 
 /* =====================================================================
- * upscale_*: MGL_RENDER_SCALE in a 1280x800-point window (2560x1600 pixels
- * on a Retina display) at swap interval 0 (vsync off). gpu_ms is the GPU
- * time of the whole timed loop per frame (mgl_bench's windowed runs): the
- * scaler, on the frame's command buffer, and the present queue's copies into
- * the drawable. Open windows, so they run only when --filter names them.
+ * upscale_*: MGL_RENDER_SCALE in a 1280x800-point window at swap interval 0.
  *   upscale_fill_sNNN: one full-window draw of a slow fragment shader
  *     (MGL_BENCH_UPSCALE_ITERS, default 224) at render scale 1.00, 0.75,
- *     0.67 and 0.50: what a fill-bound program gains. Each frame ends in
- *     glFinish, so frame_ms is the GPU-bound frame too; at 0.5 a frame is
- *     still over 4 ms of GPU, where GPU time repeats well.
- *   upscale_present_*: a clear only, so the frame is little more than the
- *     present: the scaler's cost against the plain present, with MetalFX
- *     (s050) and bilinear (lin050). No glFinish: frames queue back to back
- *     and keep the GPU busy, since a GPU only partly busy times unsteadily.
+ *     0.67 and 0.50. Each frame ends in glFinish.
+ *   upscale_present_*: a clear only, so it measures the scaler against the
+ *     plain present, with MetalFX (s050) and bilinear (lin050). No glFinish.
  * ===================================================================== */
 
 #define UP_W 1280
@@ -1030,23 +1016,16 @@ UP_SCENARIO(upscale_present_s050, up_present_050, "the same at MGL_RENDER_SCALE=
 UP_SCENARIO(upscale_present_lin050, up_present_lin050, "the same at 0.5 with MGL_RENDER_SCALE_FILTER=linear (only with --filter)")
 
 /* =====================================================================
- * swap_full_redraw: a 2560x1600 window (headless; its buffers turn at a swap
- * as a window's do) redrawn whole every frame, as the game draws its
- * window: a full-screen unblended quad sampling a 2048x2048 texture, then
- * 190 blended quads, then a swap; SFR_SWAPS of those per timed frame, so the
- * frame keeps the GPU busy for several milliseconds (a shorter one times
- * unsteadily: the GPU's clock does not settle). Nothing clears the window,
- * so after each swap the back buffer owes the frame shown
- * (MGL_STAT_BACK_BUFFER_RESTORES, SFR_SWAPS per frame).
- *   swap_full_redraw            as an application that says nothing
- *   swap_full_redraw_undefined  MGL_SWAP_UNDEFINED on: no copy, no load
- *   swap_full_redraw_clear      the frame starts with a glClear of the whole
- *                               window: the bound (no copy, a clear load)
- *   swap_full_redraw_invalidate the frame starts with glInvalidateFramebuffer
- *                               of the window's COLOR (GL 4.6 17.4.4)
- *   swap_full_redraw_blit       the texture reaches the window by a
- *                               glBlitFramebuffer over all of it instead of a
- *                               quad (GL 4.6 18.3.1: every pixel is written)
+ * swap_full_redraw: a 2560x1600 headless window redrawn whole every frame:
+ * a full-screen quad sampling a 2048x2048 texture, 190 blended quads, then a
+ * swap; SFR_SWAPS of those per timed frame. Nothing clears the window, so
+ * each swap restores the back buffer (MGL_STAT_BACK_BUFFER_RESTORES).
+ *   swap_full_redraw            no hints
+ *   swap_full_redraw_undefined  MGL_SWAP_UNDEFINED on
+ *   swap_full_redraw_clear      starts with a glClear of the whole window
+ *   swap_full_redraw_invalidate starts with glInvalidateFramebuffer of COLOR
+ *   swap_full_redraw_blit       a glBlitFramebuffer over the whole window
+ *                               instead of the quad
  * ===================================================================== */
 
 #define SFR_W 2560
@@ -1099,8 +1078,7 @@ static void *sfr_setup(const void *param)
     free(pix);
     pix = NULL;
 
-    // the one tile, which is inset, made to cover the window, and drawn white
-    // so it shows the texture as it is
+    // one white tile stretched over the whole window
     for (int i = 0; i < 4; i++)
     {
         s->full.verts[i].x = s->full.verts[i].u * 2.0f - 1.0f;
@@ -1270,15 +1248,10 @@ const BenchScenario bench_swap_full_redraw_clear = {
 };
 
 /* =====================================================================
- * post_chain_depth_attached: 8 full-screen post-processing passes, run twice
- * a frame, at 2560x1600, each sampling the last one's colour (five taps) into the next
- * of 8 RGBA8 targets, with the depth test off. Each target also keeps a
- * D24S8 depth-stencil texture attached, filled once as a scene would, as
- * engines do that reuse one FBO for a scene and its post passes, so every
- * pass loads and stores depth and stencil it never touches. post_chain_no_depth
- * is the same chain on targets with no depth-stencil attachment at all: the
- * bound on what skipping those loads and stores could save. On M1 Pro the two
- * run alike (docs/ai/design/g1-store-actions.md).
+ * post_chain_depth_attached: 8 full-screen post passes, run twice a frame,
+ * at 2560x1600, each sampling the last one's colour into the next of 8 RGBA8
+ * targets, depth test off. Each target keeps an unused D24S8 attachment.
+ * post_chain_no_depth is the same chain with no depth-stencil attachment.
  * ===================================================================== */
 
 #define PC_PASSES 8
@@ -1303,9 +1276,7 @@ static const char *PC_FS =
     "    o = c * 0.2;\n"
     "}\n";
 
-// Fills depth with a per-pixel hash and stencil with 1, as a scene would
-// leave them, so the depth-stencil images hold content framebuffer compression
-// cannot shrink to nothing
+// A per-pixel hash, so framebuffer compression can't shrink the depth to nothing
 static const char *PC_FS_SEED =
     "#version 330 core\n"
     "in vec2 uv;\n"
@@ -1409,7 +1380,7 @@ static void pc_frame(void *st, int frame)
     glUseProgram(s->prog);
     glBindVertexArray(s->vao);
     glActiveTexture(GL_TEXTURE0);
-    // the chain twice: enough GPU work (about 4.7 ms) for gpu_ms to be steady
+    // twice, so gpu_ms is steady
     for (int round = 0; round < 2; round++)
         for (int i = 0; i < PC_PASSES; i++)
         {
@@ -1459,10 +1430,8 @@ const BenchScenario bench_post_chain_no_depth = {
 /* =====================================================================
  * invalidate_depth_then_switch: a 2560x1600 RGBA8 + D24S8 target is cleared
  * and drawn with three depth-tested full-screen layers, then its depth and
- * stencil are invalidated while its pass is open, as GL programs do before
- * moving on, and a full-screen pass into a second target samples its colour.
- * Measured what a DontCare store of an invalidated depth-stencil saves:
- * nothing beyond noise on M1 Pro (docs/ai/design/g1-store-actions.md).
+ * stencil are invalidated while its pass is open, and a full-screen pass into
+ * a second target samples its colour.
  * ===================================================================== */
 
 static const char *IDS_VS =
@@ -1561,7 +1530,7 @@ static void ids_once(InvalidateDepth *s)
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
-// ten times a frame: enough GPU work (about 5 ms) for gpu_ms to be steady
+// ten times a frame, so gpu_ms is steady
 static void ids_frame(void *st, int frame)
 {
     (void)frame;
@@ -1595,26 +1564,18 @@ const BenchScenario bench_invalidate_depth_then_switch = {
 
 
 /* =====================================================================
- * gbuffer_reentry: a deferred renderer's G-buffer (2560x1600, 4 colour
- * targets RGBA8, RGBA16F, RGBA8, RG16F plus a DEPTH24_STENCIL8 texture),
- * 300 depth-tested draws covering it once, interrupted by small passes on
- * other framebuffers that neither read nor write anything of it: a 512x512
- * atlas update (11 scissored clears and a 32x32 draw) and a 1024x1024
- * blended draw, then later a 128x72 draw. The game's FBO 77 is entered three
- * times a frame this way (77, 114-116, 77, 117, 77). Each re-entry stores
- * every attachment of the G-buffer and loads it again.
+ * gbuffer_reentry: a 2560x1600 G-buffer (RGBA8, RGBA16F, RGBA8, RG16F and
+ * DEPTH24_STENCIL8), 300 depth-tested draws, interrupted by small passes on
+ * other framebuffers: a 512x512 atlas update (11 scissored clears and a 32x32
+ * draw), a 1024x1024 blended draw, and later a 128x72 draw.
  *
- * Three orders of the same work, so the difference in gpu_ms is what
- * keeping the G-buffer's pass open could save at most:
+ * Three orders of the same work:
  * - gbuffer_reentry:         G 0-99, side 1+2, G 100-199, side 3, G 200-299
  * - gbuffer_reentry_once:    side 3 first; G 0-149, side 1+2, G 150-299
- *                            (the game: its second interruption reads the
- *                            G-buffer's depth, so only the first can go)
  * - gbuffer_reentry_hoisted: side 1+2+3 first, then the G-buffer in one pass
- * The same three orders with 60 draws (one commit each, _60) and after
- * unrelated full-screen work (_warm), and gbuffer_commits_{2,3,6}: the _60
- * frame split into more command buffers. docs/ai/design/
- * g3-keep-the-gbuffer-pass-open.md has the results.
+ * The same three orders with 60 draws (_60) and after unrelated full-screen
+ * work (_warm), and gbuffer_commits_{2,3,6}: the _60 frame split into more
+ * command buffers.
  * ===================================================================== */
 
 #define GBR_W 2560
@@ -1635,11 +1596,8 @@ enum { GBR_TWICE = 0, GBR_ONCE = 1, GBR_HOISTED = 2 };
 
 // order, and the grid of the G-buffer's draws
 // flush_mask (the three-entry order only): glFlush after the pass a bit names,
-// 1 G-buffer part 1, 2 atlas, 4 art, 8 G-buffer part 2, 16 small pass; the
-// passes stay the same, only the command buffers they are split into change
-// warm_layers: that many unrelated full-screen blended layers into a target of
-// its own before the G-buffer, so the GPU is busy (and clocked up) as in a
-// GPU-bound game frame rather than idle between short frames
+// 1 G-buffer part 1, 2 atlas, 4 art, 8 G-buffer part 2, 16 small pass
+// warm_layers: unrelated full-screen blended layers drawn before the G-buffer
 typedef struct { int mode, cols, rows, flush_mask, warm_layers; } GBufferReentryParam;
 
 static const char *gbr_fs =
@@ -1772,7 +1730,7 @@ static void gbr_flush_after(GBufferReentry *s, int bit)
         glFlush();
 }
 
-// the game's 114 and 115: an atlas cell update, then a blended art pass
+// an atlas cell update, then a blended art pass
 static void gbr_side_12(GBufferReentry *s, int frame)
 {
     int cx, cy;
@@ -1809,7 +1767,6 @@ static void gbr_side_12(GBufferReentry *s, int frame)
     glDisable(GL_BLEND);
 }
 
-// the game's 117, here not reading the G-buffer
 static void gbr_side_3(GBufferReentry *s)
 {
     glUseProgram(s->sprog);
@@ -1901,8 +1858,7 @@ static int gbr_verify(void *st, char *msg, size_t n)
 
     glFinish();
 
-    // the G-buffer holds this frame's draws: the first, the last, and the
-    // ones on each side of an interruption
+    // the first and last draws, and those on each side of an interruption
     for (int k = 0; k < s->g.tiles; k += s->g.tiles / 6 - 1)
     {
         int tile = gbr_tile(s, k, s->last_frame);
@@ -1943,12 +1899,9 @@ static void gbr_teardown(void *st)
     free(s);
 }
 
-// 300 draws (20x15) as the game's G-buffer: a framebuffer switch after 100 or
-// 150 of them commits (MGL_COMMIT_WORK_BUDGET), so the three orders commit 3,
-// 2 and 1 times. The _60 forms draw 60 larger tiles (10x6), under the budget,
-// so every order commits once and only the passes differ. The _warm forms run
-// that after unrelated full-screen work, so the GPU is busy as in a GPU-bound
-// frame; gbuffer_commits_N splits the _60 frame into N command buffers.
+// 300 draws (20x15): a framebuffer switch after 100 or 150 of them commits
+// (MGL_COMMIT_WORK_BUDGET), so the three orders commit 3, 2 and 1 times. The
+// _60 forms draw 60 tiles (10x6), under the budget, so each commits once.
 static const GBufferReentryParam GBR_P_TWICE = { GBR_TWICE, GBR_COLS, GBR_ROWS };
 static const GBufferReentryParam GBR_P_ONCE = { GBR_ONCE, GBR_COLS, GBR_ROWS };
 static const GBufferReentryParam GBR_P_HOISTED = { GBR_HOISTED, GBR_COLS, GBR_ROWS };

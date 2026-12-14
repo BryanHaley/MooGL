@@ -306,9 +306,8 @@ FfxErrorCode ffxFsr2ContextDispatch(FfxFsr2Context *context, const FfxFsr2Dispat
 
         FFX_RETURN_ON_ERROR(color && depth && motion && output, FFX_ERROR_INVALID_ARGUMENT);
 
-        // every GL texture is resolved above: resolving one may apply clears,
-        // blit or remake it, which must not happen once an encoder of ours is
-        // open on MGL's command buffer
+        // resolve every GL texture first: that may apply clears or remake it, which
+        // can't happen once our encoder is open on MGL's command buffer
         id<MTLTexture> reactiveIn = reactive;
         id<MTLDevice> device = color.device;
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)MGLgetMetalCommandBuffer(gl);

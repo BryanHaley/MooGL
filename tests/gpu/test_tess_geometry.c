@@ -1313,8 +1313,7 @@ GPU_TEST(tess_geometry, same_location_names_pass_through_every_stage)
     mgl_target_destroy(&target);
 }
 
-// GLSL 4.60 section 7.1.1: each stage may redeclare gl_PerVertex, on its input
-// side, its output side or both, with only the members it uses.
+// Each stage may redeclare gl_PerVertex with only the members it uses (GLSL 4.60 7.1.1).
 GPU_TEST(tess_geometry, redeclared_per_vertex_blocks_link_at_every_stage)
 {
     static const char *vs_body =
@@ -1432,9 +1431,7 @@ GPU_TEST(tess_geometry, redeclared_per_vertex_blocks_link_at_every_stage)
         }
 }
 
-// The evaluation stage lays out its own capture with xfb_buffer, xfb_offset
-// and xfb_stride, with no geometry shader after it: the stage MGL puts there
-// has to record what the qualifiers say.
+// The stage MGL adds after the evaluation stage must follow its xfb qualifiers.
 GPU_TEST(tess_geometry, evaluation_stage_records_its_own_layout)
 {
     static const char *tes_points =

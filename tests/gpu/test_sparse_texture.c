@@ -492,11 +492,8 @@ GPU_TEST(sparse_texture, uncommitted_texels_ignore_atomics_and_stores)
     free(three);
 }
 
-// A view of a sparse texture is sparse too (ARB_sparse_texture, 8.18: "a view
-// of a sparse texture ... is considered to be sparse"), so through a view the
-// same holds as through the texture: atomics and stores to a page that is not
-// committed do nothing and loads from it read zero, and the committed page
-// takes the atomic.
+// ARB_sparse_texture 8.18: a view of a sparse texture is sparse too, so a
+// missing page ignores atomics and stores and reads zero through the view.
 GPU_TEST(sparse_texture, a_view_of_a_sparse_texture_keeps_missing_pages_missing)
 {
     static const char *cs =
@@ -561,8 +558,7 @@ GPU_TEST(sparse_texture, a_view_of_a_sparse_texture_keeps_missing_pages_missing)
     free(three);
 }
 
-// The same through a view of the second layer of a sparse array, whose first
-// layer is all committed: the view's pages are the second layer's.
+// the second layer of a sparse array whose first layer is all committed
 GPU_TEST(sparse_texture, a_view_of_a_later_layer_takes_that_layers_pages)
 {
     static const char *cs =
@@ -622,12 +618,9 @@ GPU_TEST(sparse_texture, a_view_of_a_later_layer_takes_that_layers_pages)
     free(five); free(three);
 }
 
-// ARB_sparse_texture section 8.20.2: a view of a sparse texture is sparse, and
-// committing through it commits its root's pages: the view's level n and
-// layer k are the root's view_min_level + n and view_min_layer + k, and a
-// level in the tail takes the root's whole tail, also outside the view.
-// NUM_SPARSE_LEVELS counts from the view's first level. The commit raised
-// INVALID_OPERATION and the count was 0.
+// ARB_sparse_texture 8.20.2: the view's level n and layer k are the root's
+// view_min_level + n and view_min_layer + k, and a level in the tail takes the
+// root's whole tail. NUM_SPARSE_LEVELS counts from the view's first level.
 GPU_TEST(sparse_texture, a_view_commits_its_roots_pages_and_counts_its_own_levels)
 {
     CommitFn commit = commitFn();
@@ -686,15 +679,13 @@ GPU_TEST(sparse_texture, a_view_commits_its_roots_pages_and_counts_its_own_level
     free(four); free(six); free(got);
 }
 
-// The shader the next tests run, as a kernel or a fragment stage: a store to
-// texel (131, 5), in the second page across, then a load of it and of (5, 5)
-// in the first. o.x is what the store left at (131, 5), o.y the first page.
+// A store to texel (131, 5), in the second page, then loads of it and of
+// (5, 5) in the first. o.x is what the store left, o.y the first page.
 #define PAGE_PROBE_BODY \
     "    imageStore(img, ivec2(131, 5), uvec4(9u));\n" \
     "    o = uvec4(imageLoad(img, ivec2(131, 5)).x, imageLoad(img, ivec2(5, 5)).x, 0u, 0u);\n"
 
-// a 256x256 R32UI texture holding 3, sparse with only its left half committed,
-// or plain
+// 256x256 R32UI holding 3; if sparse, only its left half is committed
 static GLuint pageProbeTexture(CommitFn commit, bool sparse)
 {
     GLuint tex, *three = fill(3u, 256 * 256);
@@ -716,8 +707,7 @@ static GLuint pageProbeTexture(CommitFn commit, bool sparse)
     return tex;
 }
 
-// one run of the bound program over unit 0 holding tex: compute when
-// target is NULL, else a draw of the quad into it
+// compute when target is NULL, else a draw of the quad into it
 static void pageProbeRun(GLuint tex, GLuint buf, const MGLTestTarget *target, GLuint out[4])
 {
     static const GLuint nine[4] = { 99, 99, 99, 99 };
@@ -734,12 +724,8 @@ static void pageProbeRun(GLuint tex, GLuint buf, const MGLTestTarget *target, GL
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 
-// One program, its unit holding a plain texture, then a sparse one, then the
-// plain one again, with nothing else changed between runs. A stage runs
-// without its page checks while no unit it uses needs them, so the run on the
-// sparse texture has to switch to the checked function and the next one back:
-// on the sparse texture the store to the missing page is ignored and loads as
-// zero (ARB_sparse_texture2), on the plain one it lands.
+// A stage skips its page checks while no unit needs them, so the sparse run
+// must switch to the checked function and the next run back.
 static void pageProbeAcrossUnits(bool draw)
 {
     static const char *cs =
@@ -789,9 +775,7 @@ static void pageProbeAcrossUnits(bool draw)
     }
     glUseProgram(prog);
 
-    // a dispatch is read back after each; the draws go into one pass, a pixel
-    // each, and are read back together, so that nothing but the unit changes
-    // from one draw to the next
+        // the draws share one pass, a pixel each, so only the unit changes
     for (int k = 0; k < 3; k++)
     {
         if (draw)
@@ -836,9 +820,6 @@ GPU_TEST(sparse_texture, one_draw_program_follows_its_unit_from_plain_to_sparse_
     pageProbeAcrossUnits(true);
 }
 
-// One kernel and one sparse texture; the page under (131, 5) is committed,
-// then decommitted, between dispatches. The store lands while the page is
-// there and is ignored once it is gone.
 GPU_TEST(sparse_texture, a_store_follows_commitment_between_dispatches)
 {
     static const char *cs =
@@ -885,10 +866,7 @@ GPU_TEST(sparse_texture, a_store_follows_commitment_between_dispatches)
     glDeleteTextures(1, &tex);
 }
 
-// A stage whose page-checked function cannot be compiled is not run in its
-// plain form on a sparse unit, which would let the store to the missing page
-// land: the dispatch, or the draw, is left out, with no GL error. Ran plain,
-// storing 9. Sources of their own: a variant compiled before would be reused.
+// Sources of their own: a variant compiled before would be reused.
 GPU_TEST(sparse_texture, a_run_whose_checked_form_cannot_be_compiled_is_left_out)
 {
     static const char *cs =
@@ -950,14 +928,9 @@ GPU_TEST(sparse_texture, a_run_whose_checked_form_cannot_be_compiled_is_left_out
     glDeleteTextures(1, &tex);
 }
 
-// The page checks are fenced under a preprocessor macro in the generated MSL,
-// and an application identifier reaches the MSL under its own name, so one
-// spelled like the macro was turned into the macro's value: the stage stopped
-// linking ("Metal rejected the generated MSL"), or its checked form stopped
-// compiling. The macro is named gl_MGL...: an application cannot declare such
-// a name (GLSL 4.60 section 3.7), and its old name is an ordinary identifier.
-// Each spelling is tried as a uniform, a function and a local, in a kernel and
-// a fragment stage, on a plain unit and on a sparse one (the checked form).
+// The page checks sit under a macro in the generated MSL, and application
+// names reach the MSL as is. Each spelling is tried as a uniform, a function
+// and a local, in a kernel and a fragment stage, on a plain and a sparse unit.
 GPU_TEST(sparse_texture, application_names_do_not_collide_with_the_page_check_macro)
 {
     static const char *names[] = { "MGL_PAGE_CHECKS", "gl_MGLPageChecks" };
@@ -1042,9 +1015,7 @@ GPU_TEST(sparse_texture, application_names_do_not_collide_with_the_page_check_ma
     glDeleteTextures(1, &sparse);
 }
 
-// MGL_TEST_PAGE_CHECKS_OFF makes every stage skip its page checks: the wrong
-// choice. The store to the missing page then lands, which is what the tests
-// above would catch.
+// The store to the missing page lands, which the tests above would catch.
 GPU_TEST(sparse_texture, the_page_checks_off_switch_lets_a_missing_page_store_through)
 {
     static const char *cs =

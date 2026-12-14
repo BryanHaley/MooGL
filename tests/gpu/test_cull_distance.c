@@ -119,11 +119,8 @@ GPU_TEST(cull_distance, every_corner_negative_drops_the_triangle)
     glDeleteProgram(prog);
 }
 
-// Every draw call culls, not only the plain ones: an instanced draw of one
-// instance (with a base instance too), the indirect draws and the multi-draw
-// indirect ones, with 32- and 16-bit indices, a base vertex, and indices past
-// the index count. Each draws the all-negative
-// triangle, which must go, and then the one-negative one, which must stay.
+// Each draw call kind, indexed and not, culls the all-negative triangle
+// and keeps the one-negative one.
 enum {
     CULL_ARRAYS_INSTANCED, CULL_ELEMENTS_INSTANCED, CULL_ELEMENTS_BASE_INSTANCE,
     CULL_ARRAYS_INDIRECT, CULL_ELEMENTS_INDIRECT, CULL_MULTI_ARRAYS_INDIRECT, CULL_MULTI_ELEMENTS_INDIRECT,
@@ -526,10 +523,8 @@ GPU_TEST(cull_distance, a_tessellation_stage_can_cull_a_whole_patch)
     mgl_target_destroy(&t);
 }
 
-// The last stage before the rasteriser need not declare gl_CullDistance or
-// gl_ClipDistance: written with constant indices, each is sized by them. The
-// geometry stage MGL puts behind tessellation passed on only the ones it saw
-// declared, so an evaluation stage's undeclared distances did nothing.
+// gl_CullDistance and gl_ClipDistance need no declaration; constant
+// indices size them.
 GPU_TEST(cull_distance, a_tessellation_stage_culls_and_clips_with_undeclared_distances)
 {
     static const char *vs =
@@ -595,7 +590,6 @@ GPU_TEST(cull_distance, a_tessellation_stage_culls_and_clips_with_undeclared_dis
         for (int clip = 0; clip < 2; clip++)
         {
             char tcs_src[1024], tes_src[1024], log[2048] = "";
-            // the second element, so the size comes from the index
             const char *name = clip ? "gl_ClipDistance" : "gl_CullDistance";
             int at = 1;
             GLuint prog;
@@ -778,9 +772,7 @@ GPU_TEST(cull_distance, distances_pass_through_tessellation)
     mgl_target_destroy(&t);
 }
 
-// Culled draws of a multi-draw each see their own gl_DrawID and the vertex
-// stage's uniforms: two quads side by side, the left from draw 0 and the
-// right from draw 1, coloured by the ID; a third quad's corners all cull.
+// Two quads coloured by draw ID; a third quad's corners all cull.
 GPU_TEST(cull_distance, each_draw_of_a_culled_multi_draw_sees_its_draw_id)
 {
     static const char *VS_ID =
@@ -857,7 +849,6 @@ GPU_TEST(cull_distance, each_draw_of_a_culled_multi_draw_sees_its_draw_id)
 
 /* ---------- culled draws through the geometry path ---------- */
 
-// A vertex stage that culls everything, or nothing, as the uniform says;
 // "cull" 0 makes the same program without the distance.
 static GLuint linkKeep(int cull)
 {
@@ -875,7 +866,6 @@ static GLuint linkKeep(int cull)
     return mgl_build_program(src, FS, log, sizeof log);
 }
 
-// What one indexed draw covers, in pixels.
 static int drawnBy(GLuint prog, float d, GLenum mode, const void *idx, GLenum type, int n)
 {
     // two small corner triangles' worth of vertices, then a middle row
@@ -921,11 +911,8 @@ static int drawnBy(GLuint prog, float d, GLenum mode, const void *idx, GLenum ty
     return green;
 }
 
-// A restart index ends the strip, fan, loop or list it is in, for a culled
-// draw as for any other: what is kept covers what the program without
-// distances covers, and what is culled covers nothing. The culled draw read
-// the restart as vertex 0. Modes with adjacency cull their primitives too,
-// where they went unculled.
+// A restart index ends the primitive in a culled draw too, and adjacency
+// modes cull. Kept output must match the program without distances.
 GPU_TEST(cull_distance, a_culled_draw_follows_restarts_and_adjacency)
 {
 #define R 0xFFFFFFFFu
@@ -983,11 +970,7 @@ GPU_TEST(cull_distance, a_culled_draw_follows_restarts_and_adjacency)
     glDeleteProgram(plain);
 }
 
-// Instances cull one by one, each seeing its own gl_InstanceID counted from
-// zero, the draw's gl_BaseInstance, and its own element of an attribute with
-// a divisor, from the base instance on. Instance i covers column i of four.
-// More than one instance drew unculled, and the one-instance capture saw
-// gl_InstanceID count from the base instance.
+// Instance i covers column i of four.
 GPU_TEST(cull_distance, instances_cull_one_by_one)
 {
     static const char *vs =
@@ -1080,11 +1063,8 @@ GPU_TEST(cull_distance, instances_cull_one_by_one)
     mgl_target_destroy(&t);
 }
 
-// The vertex stage of a culled draw runs once for each vertex the draw names,
-// in each instance, and for no other: it ran once to record the distances and
-// again to draw, and the recording ran every vertex up to the highest index.
-// Indices and a base vertex far from zero still cull, where the recording
-// needed a buffer as large as they are and the draw went unculled.
+// The vertex stage runs once per named vertex per instance, with large
+// indices and base vertex.
 GPU_TEST(cull_distance, a_culled_draw_runs_each_named_vertex_once)
 {
     static const char *vs =
@@ -1181,11 +1161,7 @@ GPU_TEST(cull_distance, a_culled_draw_runs_each_named_vertex_once)
     mgl_target_destroy(&t);
 }
 
-// Transform feedback records primitives before they are clipped or culled
-// (GL 4.6 section 13.2), so a culled one is recorded and not drawn. Through
-// the geometry path a culled primitive was dropped before it was recorded,
-// and a vertex stage's own outputs were never recorded at all, as named by
-// glTransformFeedbackVaryings or by its xfb qualifiers.
+// Transform feedback records primitives before culling (GL 4.6 section 13.2).
 GPU_TEST(cull_distance, transform_feedback_records_culled_primitives)
 {
     static const char *vs_api =
@@ -1314,9 +1290,7 @@ GPU_TEST(cull_distance, transform_feedback_records_culled_primitives)
     mgl_target_destroy(&t);
 }
 
-// A flat value comes from the same vertex of each triangle of a strip whether
-// the program culls or not, with and without a restart in the strip, and the
-// odd triangles keep their winding.
+// Odd triangles keep their winding, with and without a restart.
 GPU_TEST(cull_distance, a_culled_strip_takes_flat_values_from_the_same_vertex)
 {
     static const char *vs_cull =
@@ -1442,11 +1416,7 @@ GPU_TEST(cull_distance, a_culled_strip_takes_flat_values_from_the_same_vertex)
     mgl_target_destroy(&t);
 }
 
-// GL 4.6 section 7.3: only CreateProgram makes a program name. The program
-// MGL draws a culling program's draws with is its own: no name of the share
-// group's finds it, a name the application let go of stays free, and deleting
-// that stale name again is the INVALID_VALUE it always was, not the end of
-// the program the next draw runs.
+// The program MGL uses for a culled draw has no GL name (GL 4.6 section 7.3).
 GPU_TEST(cull_distance, a_culled_draw_takes_no_name)
 {
     char log[2048] = "";
@@ -1530,10 +1500,7 @@ static GLuint shaderFrom(GLenum type, const char *src)
     return sh;
 }
 
-// The program a culled draw runs is made from what the application's program
-// was linked from, and holds none of its shader objects (GL 4.6 sections 7.3
-// and 7.1): a shader recompiled after the link changes nothing until the next
-// one, and a shader deleted and detached is gone.
+// Shaders recompiled or deleted after the link don't change the culled draw.
 GPU_TEST(cull_distance, a_culled_draw_holds_no_shader_of_the_application)
 {
     static const char *vs_green =
@@ -1589,9 +1556,7 @@ GPU_TEST(cull_distance, a_culled_draw_holds_no_shader_of_the_application)
     glDeleteProgram(prog);
 }
 
-// What a culled draw runs is what the link made (GL 4.6 section 7.3): varyings
-// named for recording after the link wait for the next one, and so does a
-// source given to a shader and not compiled before the link.
+// Varyings and sources set after the link wait for the next link.
 GPU_TEST(cull_distance, a_culled_draw_runs_what_was_linked)
 {
     static const char *vs =
@@ -1679,9 +1644,7 @@ GPU_TEST(cull_distance, a_culled_draw_runs_what_was_linked)
     glDeleteProgram(prog);
 }
 
-// A culled draw keeps the interface the link made (GLSL 4.60 section 4.4.1):
-// varyings that meet by location under different names, at a component of
-// their own, and outputs the preprocessor chose or spelt through a macro.
+// Varyings matched by location, at a component, or named through a macro.
 GPU_TEST(cull_distance, a_culled_draw_keeps_the_linked_interface)
 {
     static const char *vs_located =
@@ -1743,21 +1706,10 @@ GPU_TEST(cull_distance, a_culled_draw_keeps_the_linked_interface)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 
-// The shapes of the Khronos functional tests (KHR-GL46.cull_distance.
-// functional_test_item_*): the distances are written through function-like
-// macros, so only the preprocessed text says which elements are written and
-// how large the implicitly sized arrays are; and a macro for clip distances
-// may be defined and never used. The geometry stage a culling program draws
-// through has to carry every element the link saw: read from the text before
-// the preprocessor, the arrays came out one element long, so only element 0
-// of each was passed on, and an unused clip macro made it pass on a clip
-// distance the vertex stage never wrote, which then held whatever an earlier
-// culled draw left in the capture. Here only a later element decides: clip
-// distance 1 keeps the right half, cull distance 2 (or 7) culls. The second
-// case follows a culled draw whose seven clip distances are all negative, the
-// order the Khronos run failed in; what the stale slot holds depends on how
-// the capture memory is reused, so that case does not fail reliably on the
-// old code, while the first one does.
+// Like KHR-GL46.cull_distance.functional_test_item_*: distances written
+// through function-like macros, with an unused clip macro. Clip distance 1
+// keeps the right half; cull distance 2 (or 7) culls. The second case
+// follows a draw with seven negative clip distances.
 GPU_TEST(cull_distance, distances_written_through_macros_cull_and_clip_as_linked)
 {
     static const struct { const char *what, *vs; int clips, kept; } cases[] = {
@@ -1846,8 +1798,7 @@ GPU_TEST(cull_distance, distances_written_through_macros_cull_and_clip_as_linked
     }
 }
 
-// The same for a vertex stage that writes cull distances and is made of two
-// shader objects: the copy MGL draws it through links both.
+// The same, with a vertex stage made of two shader objects.
 GPU_TEST(cull_distance, a_vertex_stage_of_two_shader_objects_culls)
 {
     static const char *vs_main =

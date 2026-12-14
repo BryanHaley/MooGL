@@ -211,9 +211,7 @@ GPU_TEST(texture_view, storage_outlives_the_original)
     glDeleteTextures(1, &c);
 }
 
-// A clear left waiting on a framebuffer is applied before a sub-image written
-// in place through a view of the attached texture, or through the original of
-// an attached view: the region keeps the sub-image, the rest the clear.
+// A waiting clear lands before a sub-image written through a view or its original.
 GPU_TEST(texture_view, a_pending_clear_lands_before_a_sub_image_through_a_view_or_its_original)
 {
     static const GLuint fresh_ds[4] = { 0xFFFFFF07u, 0xFFFFFF07u, 0xFFFFFF07u, 0xFFFFFF07u };

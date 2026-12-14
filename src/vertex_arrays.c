@@ -381,8 +381,7 @@ void setVertexAttrib(GLMContext ctx, GLuint index, GLint size, GLenum type, GLbo
 
     ERROR_CHECK_RETURN(index < MAX_BINDABLE_BUFFERS, GL_INVALID_VALUE);
 
-    // the same pointer again: nothing below would change, so the arrays need
-    // no rebinding
+    // the same pointer again: nothing to rebind
     {
         BufferBinding *b = &VAO_STATE(bindings[index]);
         GLintptr offset = (GLubyte *)pointer - (GLubyte *)NULL;

@@ -539,9 +539,8 @@ GPU_TEST(geometry_shader, instances_each_reach_the_geometry_stage)
     glDeleteProgram(prog);
 }
 
-// An instanced draw's base instance reaches the vertex stage the geometry
-// stage reads from: gl_BaseInstance says it, gl_InstanceID still counts from
-// zero, and an attribute with a divisor starts at the base instance's element.
+// gl_InstanceID still counts from zero; a divisor attribute starts at the
+// base instance's element.
 GPU_TEST(geometry_shader, the_base_instance_reaches_the_vertex_stage)
 {
     static const char *vs =
@@ -633,10 +632,7 @@ GPU_TEST(geometry_shader, the_base_instance_reaches_the_vertex_stage)
     glDeleteProgram(prog);
 }
 
-// The vertex stage runs once for each vertex an index list names, in each
-// instance, and never for a vertex it does not name: the capture ran every
-// vertex from 0 to the highest index, and sized its buffer by that, so
-// indices far from zero drew nothing at all.
+// Including indices far from zero.
 GPU_TEST(geometry_shader, the_vertex_stage_runs_once_for_each_vertex_the_indices_name)
 {
     static const char *vs =
@@ -758,9 +754,7 @@ GPU_TEST(geometry_shader, loops_fans_and_strips_hand_over_their_vertices_in_orde
     glDeleteProgram(tris);
 }
 
-// A restart index ends one strip, fan, loop or list and starts the next: the
-// geometry stage sees each piece's primitives as a draw of that piece alone
-// would hand them over, and never a primitive reaching across the restart.
+// Each piece reaches the geometry stage as if drawn alone.
 GPU_TEST(geometry_shader, a_restart_index_starts_a_new_primitive)
 {
     static const struct {
@@ -927,8 +921,7 @@ GPU_TEST(geometry_shader, pipeline_without_a_vertex_stage_is_an_error)
     glDeleteProgram(fs);
 }
 
-// A geometry stage may use all 1024 locations GL 4.6 guarantees. The link
-// counted one too many and refused it.
+// GL 4.6 guarantees 1024 locations.
 GPU_TEST(geometry_shader, uniforms_fill_every_location)
 {
     static const char *VS =
@@ -1362,8 +1355,6 @@ GPU_TEST(geometry_shader, separate_draws_break_the_pass_once_each)
     mgl_target_destroy(&t);
 }
 
-// A geometry draw sets pipelines of its own on the encoder; a plain draw
-// after it, with the program drawn before it, sets its pipeline again.
 GPU_TEST(geometry_shader, a_geometry_draw_between_two_draws_keeps_the_pipeline)
 {
     static const GLfloat pts[8] = { -0.5f, -0.5f, 0.5f, -0.5f, -0.5f, 0.5f, 0.5f, 0.5f };
@@ -1394,18 +1385,15 @@ GPU_TEST(geometry_shader, a_geometry_draw_between_two_draws_keeps_the_pipeline)
     glClearColor(1, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    // blue everywhere
     glUseProgram(plain);
     glBindVertexArray(quad);
     glUniform4f(loc, 0, 0, 1, 1);
     glDrawArrays(GL_TRIANGLES, 0, 6);
 
-    // a green quad in each quadrant
     glUseProgram(prog);
     glBindVertexArray(vao);
     glDrawArrays(GL_POINTS, 0, 4);
 
-    // white over the left half
     glUseProgram(plain);
     glBindVertexArray(quad);
     glUniform4f(loc, 1, 1, 1, 1);
@@ -1493,9 +1481,6 @@ GPU_TEST(geometry_shader, a_multi_draw_runs_its_geometry_together)
 
 /* ---------- a geometry draw between two draws of a plain program ---------- */
 
-// The geometry path binds its own buffers into the vertex and fragment slots.
-// A plain program drawn again after it, with nothing of its own changed,
-// must still read its own uniform, not the geometry program's.
 GPU_TEST(geometry_shader, a_plain_program_after_a_geometry_draw_reads_its_own_uniform)
 {
     static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
@@ -1572,8 +1557,6 @@ GPU_TEST(geometry_shader, a_plain_program_after_a_geometry_draw_reads_its_own_un
     mgl_target_destroy(&t);
 }
 
-// A geometry program drawn through two vertex arrays in turn, its uniform
-// changed between them: every stage's map has to follow.
 GPU_TEST(geometry_shader, a_vao_switch_under_a_geometry_program_keeps_its_uniform)
 {
     static const GLfloat left[12] = { -1,-1, 0,-1, -1,1,  0,-1, 0,1, -1,1 };
@@ -1647,10 +1630,8 @@ GPU_TEST(geometry_shader, a_vao_switch_under_a_geometry_program_keeps_its_unifor
 
 /* ---------- a texture only the geometry stage samples ---------- */
 
-// The geometry stage is a compute pass opened late in the draw. A texture
-// only it samples is made real before that, or an upload pending on it would
-// end the pass it is being bound into. Two draws in one pass, an upload
-// between them: each sees the texels it was drawn with.
+// The geometry stage runs in a compute pass opened late in the draw. Two
+// draws in one pass with an upload between them.
 GPU_TEST(geometry_shader, an_upload_to_a_texture_only_the_geometry_stage_samples_reaches_the_next_draw)
 {
     static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
@@ -1707,8 +1688,7 @@ GPU_TEST(geometry_shader, an_upload_to_a_texture_only_the_geometry_stage_samples
     glClearColor(0, 0, 1, 1);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    // an update in place, then new storage that is only made real when the
-    // next draw binds it
+    // an update in place, then new storage made real only at the next draw
     glViewport(0, 0, 21, 64);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, green);
@@ -1741,10 +1721,8 @@ GPU_TEST(geometry_shader, an_upload_to_a_texture_only_the_geometry_stage_samples
 
 /* ---------- indices the GPU has not written yet ---------- */
 
-// The geometry emulation reads a draw's indices on the CPU. A
-// glBufferSubData into an element buffer a pending draw reads is a GPU copy,
-// so the CPU copy holds the old indices until it runs: the draw must wait
-// for it, and only when the pending write overlaps its indices.
+// The geometry emulation reads indices on the CPU, so a draw waits for a
+// pending glBufferSubData copy that overlaps its indices.
 
 static const char *TRI_GS =
     "#version 410\n"
@@ -1759,13 +1737,8 @@ static const char *RED_FS =
     "out vec4 o;\n"
     "void main() { o = vec4(1.0, 0.0, 0.0, 1.0); }\n";
 
-// A slow draw that reads the same indices, queued ahead of the write: Metal
-// starts the copy that rewrites them only once the stage reading them is
-// done, so a CPU read that does not wait sees the old ones. Indices are read
-// by the vertex stage, so that is the stage that must be slow: the same six
-// indices in many instances, each running a long vertex shader, all outside
-// the target. A draw slow only in its fragment stage holds the copy back for
-// no longer than its few vertices take.
+// Slow vertex stage: many instances of a long loop, all outside the target,
+// so a CPU read that doesn't wait sees the old indices.
 static const char *SLOW_VS =
     "#version 410\n"
     "layout(location = 0) in vec2 p;\n"
@@ -1820,8 +1793,7 @@ GPU_TEST(geometry_shader, staged_index_write_reaches_a_geometry_draw)
     if (!slow || !mgl_target_create(&big, 2048, 2048, GL_RGBA8, 0))
         SKIP("no slow target");
 
-    // both programs drawn once and finished, so what their first draw sets
-    // up is not what gives the GPU time to catch up
+    // both programs drawn once and finished first
     mgl_target_bind(&t);
     glUseProgram(plain);
     glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
@@ -1829,8 +1801,7 @@ GPU_TEST(geometry_shader, staged_index_write_reaches_a_geometry_draw)
     glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
     glFinish();
 
-    // the slow draw reads [0, 12) too, in every instance, so the copy below
-    // waits for its vertex stage
+    // the slow draw reads [0, 12) too, so the copy below waits for it
     mgl_target_bind(&big);
     glUseProgram(slow);
     glDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0, 16384);
@@ -1848,10 +1819,7 @@ GPU_TEST(geometry_shader, staged_index_write_reaches_a_geometry_draw)
 
     glUseProgram(geo);
     glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
-    // a bound: the wait counts only if the buffer it commits is still running
-    // when checked. The pixels below show the draw read the new indices:
-    // with the slow vertex stage ahead, a read that does not wait sees the
-    // old ones.
+    // at most one wait; the slow draw makes a missed wait show old indices
     CHECK_MSG(statValue(MGL_STAT_GPU_WAITS) - w0 <= 1, "the geometry draw waited %u times, want at most 1",
               statValue(MGL_STAT_GPU_WAITS) - w0);
 
@@ -1898,11 +1866,8 @@ static GLuint gsStat(GLenum which)
     return v;
 }
 
-// A geometry draw reads its indices on the CPU to run the vertex stage once
-// for each vertex they name. Indices the CPU has not changed since are not
-// read again: drawing the same list keeps running each named vertex once a
-// draw, and a list written again, drawn from elsewhere in the buffer, or cut
-// at a restart is read again and drawn as it now is.
+// Unchanged indices aren't read again; rewritten, moved or restart-cut ones
+// are.
 GPU_TEST(geometry_shader, an_unchanged_index_list_is_read_once)
 {
     static const char *vs =
@@ -2009,9 +1974,7 @@ GPU_TEST(geometry_shader, an_unchanged_index_list_is_read_once)
     mgl_target_destroy(&t);
 }
 
-// The vertex shader MGL generates to draw what the geometry stage wrote names
-// nothing an application's output could also be called: an output called v
-// once collided with its own local and the program drew nothing.
+// MGL's generated vertex shader must not clash with an output named v.
 GPU_TEST(geometry_shader, an_output_called_v_is_drawn)
 {
     static const char *vs =
@@ -2054,9 +2017,7 @@ GPU_TEST(geometry_shader, an_output_called_v_is_drawn)
     mgl_target_destroy(&t);
 }
 
-// A vertex stage can be more than one shader object (GL 4.6 7.3): main in one,
-// what it calls in another. The vertex stage MGL rebuilds to feed the geometry
-// stage is linked from all of them.
+// GL 4.6 7.3: main in one shader object, what it calls in another.
 GPU_TEST(geometry_shader, a_vertex_stage_of_two_shader_objects_feeds_the_geometry_stage)
 {
     static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };

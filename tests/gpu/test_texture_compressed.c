@@ -943,9 +943,8 @@ GPU_TEST(texture_compressed, s3tc_compresses_plain_pixels)
 
 /* ---------- readback into a pack buffer a pending draw reads ---------- */
 
-// Reading a texture into a pack buffer is a CPU write into that buffer: a draw
-// recorded before it still reads the old bytes. The buffer here is a 1 MiB
-// uniform buffer, too large to be renamed, so a write is staged or waits.
+// A draw recorded before a read-back into a pack buffer still reads the old
+// bytes. 1 MiB is too large to rename, so the write is staged or waits.
 
 #define PK_W 32
 #define PK_H 32
@@ -1090,9 +1089,7 @@ GPU_TEST(texture_compressed, an_rgtc_image_read_into_a_pack_buffer_lands_after_d
     glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_UNSIGNED_BYTE, (void *)0);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
-    // a pack buffer too large to rename waits once for the draw; a bound, as
-    // the wait counts only if the buffer it commits is still running when
-    // checked; the left half below shows the draw kept its bytes
+    // at most one wait; the left half shows the draw kept its bytes
     CHECK_MSG(pkStat(MGL_STAT_GPU_WAITS) - waits <= 1, "the read waited %u times, want at most 1",
               pkStat(MGL_STAT_GPU_WAITS) - waits);
     pkDraw(1);
@@ -1103,9 +1100,7 @@ GPU_TEST(texture_compressed, an_rgtc_image_read_into_a_pack_buffer_lands_after_d
     pkSceneFree(&s);
 }
 
-// With a pixel pack buffer bound, glGetCompressedTextureSubImage takes its
-// pointer as an offset into the buffer, like every other read-back (GL 4.6
-// section 8.11). It used to write through the offset as an address.
+// GL 4.6 section 8.11: with a pack buffer bound, the pointer is an offset.
 GPU_TEST(texture_compressed, a_compressed_sub_image_lands_in_the_bound_pack_buffer)
 {
     static const unsigned char blocks[16] = { 0x11, 0x22, 0, 0, 0, 0, 0, 0,
@@ -1151,10 +1146,8 @@ GPU_TEST(texture_compressed, a_compressed_sub_image_lands_in_the_bound_pack_buff
     glDeleteTextures(1, &tex);
 }
 
-// GL 4.6 section 6.3.2: a buffer mapped with GL_MAP_PERSISTENT_BIT may be
-// used by other commands, as a pack buffer too. Each texture read-back takes
-// one (glReadPixels already did), and the bytes are seen through the map; an
-// ordinary map is still refused.
+// GL 4.6 section 6.3.2: a persistently mapped buffer can be a pack buffer;
+// an ordinary map is still refused.
 GPU_TEST(texture_compressed, every_read_back_packs_into_a_persistently_mapped_buffer)
 {
     static const unsigned char blocks[16] = { 0x11, 0x22, 0, 0, 0, 0, 0, 0,
@@ -1167,8 +1160,7 @@ GPU_TEST(texture_compressed, every_read_back_packs_into_a_persistently_mapped_bu
     if (!format_is_advertised(GL_COMPRESSED_RED_RGTC1))
         SKIP("RGTC1 not advertised");
 
-    // an 8x4 level: two blocks side by side, every texel of the first 0x11
-    // and of the second 0x33
+    // an 8x4 level: two blocks side by side, the first all 0x11, the second 0x33
     for (int i = 0; i < 32; i++)
         want_plain[i] = (i % 8) < 4 ? 0x11 : 0x33;
     glGenTextures(1, &tex);
@@ -1232,10 +1224,8 @@ GPU_TEST(texture_compressed, every_read_back_packs_into_a_persistently_mapped_bu
 
 /* ---------- a sub-image over blocks the GPU wrote ---------- */
 
-// A compressed sub-image replaces its own blocks and no others. Blocks the GPU
-// copied into the level stay as they are, and the copy lands after the draws
-// recorded before it. MGL used to make the whole texture again from its CPU
-// copy, which never saw what the GPU copied in.
+// A compressed sub-image replaces only its own blocks, keeping blocks the
+// GPU copied in, and lands after earlier draws.
 
 #define DX_RED   0xF800
 #define DX_GREEN 0x07E0
@@ -1253,7 +1243,7 @@ static void dxSolid(GLubyte *blocks, int n, GLushort colour)
     }
 }
 
-// a 16x8 target; a draw fetches one image of the texture texel for pixel into
+// a 16x8 target; a draw puts one image of the texture, texel per pixel, in
 // the 8x8 square at origin x
 typedef struct {
     MGLTestTarget t;
@@ -1568,8 +1558,8 @@ GPU_TEST(texture_compressed, a_compressed_sub_image_does_not_make_the_texture_ag
     dxSceneFree(&s);
 }
 
-// BC7 mode 6 blocks of one colour: both endpoints the colour, every index 0.
-// Each channel is 7 bits plus a shared p-bit, here 1, so 0x7F reads 255.
+// BC7 mode 6 blocks of one colour. 7 bits per channel plus a p-bit of 1, so
+// 0x7F reads 255.
 static void bc7Solid(GLubyte *blocks, int n, GLushort colour)
 {
     unsigned r = colour == DX_RED ? 0x7F : 0, g = colour == DX_GREEN ? 0x7F : 0, b = colour == DX_BLUE ? 0x7F : 0;
@@ -1631,9 +1621,7 @@ static GLuint bc7StorageCopiedRed(GLenum target, GLenum ifmt, int w, int levels,
     return tex;
 }
 
-// A view of the other sRGB-ness holds its blocks in a Metal format other than
-// the original's. A sub-image through it still replaces only its own block, and
-// the original and the view both see it.
+// A view of the other sRGB-ness uses another Metal format.
 GPU_TEST(texture_compressed, a_compressed_sub_image_through_a_view_of_another_format_keeps_the_gpu_copy)
 {
     static const GLenum pairs[2][2] = {
@@ -1684,8 +1672,7 @@ GPU_TEST(texture_compressed, a_compressed_sub_image_through_a_view_of_another_fo
     dxSceneFree(&s);
 }
 
-// The view starts at level 1 and layer 2 of the original: its level 0 is
-// their level 1, layer 2
+// The view starts at the original's level 1, layer 2.
 GPU_TEST(texture_compressed, a_compressed_sub_image_through_a_view_lands_at_the_views_level_and_layer)
 {
     DxScene flat, layered;
@@ -1737,11 +1724,8 @@ GPU_TEST(texture_compressed, a_compressed_sub_image_through_a_view_lands_at_the_
     dxSceneFree(&layered);
 }
 
-// GL 4.6 section 8.17: a mutable texture may be given a level of a size its
-// chain does not have; the texture is then incomplete, but the level is kept
-// and reads back. The Metal texture has the chain's shape, so neither making
-// it again nor a sub-image into that level may copy past the end of the
-// Metal level. Under validation such a copy aborts the process.
+// GL 4.6 section 8.17: a mutable level of a size the chain lacks is kept and
+// reads back. Under Metal validation a copy past the level would abort.
 GPU_TEST(texture_compressed, a_level_of_a_size_the_chain_lacks_is_kept_and_reads_back_under_validation)
 {
     GLubyte blocks[16 * 8], got[9 * 8], green[8];
@@ -1824,9 +1808,7 @@ static GLushort dxBlockAt(const GLubyte *b)
     return (GLushort)(b[0] | b[1] << 8);
 }
 
-// GL 4.6 section 8.18: a view's layers are its original's, and a cube map's
-// layers are its faces. A 2D array view of one takes a sub-image, and reads
-// back, at every layer it has, and refuses one past its last.
+// GL 4.6 section 8.18: a cube map's layers are its faces.
 GPU_TEST(texture_compressed, a_sub_image_through_an_array_view_of_a_cube_map_reaches_every_layer)
 {
     GLubyte blocks[4 * 8], green[8], got[6 * 4 * 8], one[8];
@@ -1874,14 +1856,12 @@ GPU_TEST(texture_compressed, a_sub_image_through_an_array_view_of_a_cube_map_rea
         free(px);
     }
 
-    // the face itself, read through the original
     glBindTexture(GL_TEXTURE_CUBE_MAP, cube);
     memset(got, 0, sizeof got);
     glGetCompressedTexImage(GL_TEXTURE_CUBE_MAP_POSITIVE_X + 3, 0, got);
     CHECK_MSG(dxBlockAt(got + 3 * 8) == DX_GREEN, "face 3 of the original has %04x at its last block, want green",
               dxBlockAt(got + 3 * 8));
 
-    // and read back through the view: one layer, then all of them
     memset(one, 0, sizeof one);
     glGetCompressedTextureSubImage(view, 0, 4, 4, 5, 4, 4, 1, sizeof one, one);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
@@ -1906,7 +1886,6 @@ GPU_TEST(texture_compressed, a_sub_image_through_an_array_view_of_a_cube_map_rea
     glGetCompressedTextureSubImage(cube, 0, 0, 0, 5, 4, 4, 1, sizeof one, one);
     CHECK_MSG(dxBlockAt(one) == DX_RED, "face 5 of the original reads %04x, want red", dxBlockAt(one));
 
-    // the cube map itself takes its faces as zoffset
     glCompressedTextureSubImage3D(cube, 0, 0, 0, 4, 4, 4, 1, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
     memset(one, 0, sizeof one);
@@ -1919,8 +1898,7 @@ GPU_TEST(texture_compressed, a_sub_image_through_an_array_view_of_a_cube_map_rea
     dxSceneFree(&s);
 }
 
-// The same through a 2D array view that starts part way into a cube map
-// array: its layer n is the original's layer-face 7 + n.
+// The view's layer n is the original's layer-face 7 + n.
 GPU_TEST(texture_compressed, a_sub_image_through_an_array_view_of_a_cube_map_array_lands_in_its_layer)
 {
     GLubyte blocks[4 * 8], green[8], got[4 * 4 * 8], one[8];

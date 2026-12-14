@@ -181,11 +181,8 @@ static void singleBuffered(void)
     CGLDestroyPixelFormat(pix);
 }
 
-// kCGLPFABackingStore asks for the back buffer to survive a swap
-// (CGLTypes.h: "back buffer contents are valid after swap"). With
-// MGL_SWAP_UNDEFINED in the environment, a context of such a format keeps it
-// anyway, and its pixel format says so; one that did not ask follows the
-// variable. Without it, every format keeps the back buffer.
+// a kCGLPFABackingStore format keeps the back buffer across a swap even with
+// MGL_SWAP_UNDEFINED set; other formats follow the variable
 static void backingStore(void)
 {
     CGLPixelFormatAttribute keep[] = {
@@ -237,9 +234,8 @@ static void backingStore(void)
     free(saved);
 }
 
-// CGLFlushDrawable into CGLSetOffScreen memory copies the frame the swap
-// shows, whatever read and pack state the application has, and leaves that
-// state as it was, with no GL error
+// CGLFlushDrawable into CGLSetOffScreen memory copies the frame, whatever the
+// read and pack state, and leaves that state as it was
 static void offscreen(void)
 {
     CGLPixelFormatAttribute attrs[] = {

@@ -210,8 +210,7 @@ GPU_TEST(occlusion_query, primitives_generated_counts_primitives)
     mgl_target_destroy(&t);
 }
 
-// Clears are not rendering: a scissored glClear, a masked glClear and a masked
-// glClearBuffer*, each drawn rather than a load action, add no samples
+// scissored or masked clears are drawn, but still add no samples
 GPU_TEST(occlusion_query, a_clear_inside_a_query_adds_no_samples)
 {
     static const GLfloat grey[4] = { 0.5f, 0.5f, 0.5f, 1 };

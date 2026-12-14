@@ -377,9 +377,8 @@ GPU_TEST(buffer_texture, an_rgb32_buffer_reads_three_channels_and_one)
 
 /* ---------- streamed writes beside ranges a pending draw reads ---------- */
 
-// A buffer texture views exactly its range, so a write beside the range of
-// a pending draw goes straight into memory and a write into it is done by
-// the GPU after the draw.
+// A write beside the range a pending draw reads goes straight into memory; a
+// write into it is done by the GPU after the draw.
 
 #define SW 32
 #define SH 32
@@ -402,8 +401,8 @@ static void busyPixel(const MGLTestTarget *t, int x, int y, unsigned char out[4]
     free(px);
 }
 
-// The first write after a draw starts the buffer's busy ranges with the
-// whole buffer busy until that draw is done; after glFinish they are exact.
+// After a draw the whole buffer counts as busy until the draw is done; after
+// glFinish the busy ranges are exact.
 static void primeTracking(GLenum target)
 {
     static const unsigned char junk[16] = { 0 };
@@ -446,8 +445,7 @@ static const char *BUSY_FS_R8 =
     "layout(location = 0) out vec4 frag;\n"
     "void main() { frag = vec4(texelFetch(bytes, idx).r, 0.0, 0.0, 1.0); }\n";
 
-// A draw whose fragment stage reads the buffer texture in a long loop:
-// copies that rewrite its bytes wait for that stage.
+// reads the buffer texture in a long loop, so copies into it wait for this stage
 static const char *SLOW_FS_R8 =
     "#version 460 core\n"
     "uniform samplerBuffer bytes;\n"
@@ -550,10 +548,9 @@ static void ringColour(int k, unsigned char out[4])
     out[3] = 255;
 }
 
-// The mod's stream: each submit writes its record at the head of a ring and
-// draws from it. Once the ring wraps, the head lands on records draws that
-// have not run yet still read, and those writes must wait their turn on the
-// GPU while the rest go straight into memory.
+// A mod's stream: each submit writes its record at the head of a ring and
+// draws from it. Once the ring wraps, writes onto records still read must wait
+// on the GPU while the rest go straight into memory.
 GPU_TEST(buffer_texture, a_ring_that_wraps_onto_ranges_still_read_keeps_each_draw_s_bytes)
 {
     TboSetup b;
@@ -608,9 +605,9 @@ GPU_TEST(buffer_texture, a_ring_that_wraps_onto_ranges_still_read_keeps_each_dra
     tboTeardown(&b);
 }
 
-// Unaligned writes widen to whole words. The bytes added at the edges are
-// taken from the CPU copy when no GPU write is pending on them, or from the
-// newest staged copy's first or last word; otherwise the write waits.
+// Unaligned writes widen to whole words. Edge bytes come from the CPU copy when
+// no GPU write is pending on them, or from the newest staged copy's first or
+// last word; otherwise the write waits.
 GPU_TEST(buffer_texture, unaligned_writes_beside_and_into_a_busy_range)
 {
     static const unsigned char outside[3] = { 1, 2, 3 };
@@ -627,8 +624,7 @@ GPU_TEST(buffer_texture, unaligned_writes_beside_and_into_a_busy_range)
     glUniform1i(glGetUniformLocation(b.prog, "idx"), 5);
     primeTracking(GL_TEXTURE_BUFFER);
 
-    // a slow draw on a large target of its own reads byte 8197 too, so the
-    // copies below wait for its fragment stage
+        // a slow draw reads byte 8197 too, so the copies below wait for it
     MGLTestTarget big;
     char slog[1024];
     GLuint sp = mgl_build_program(BUSY_VS, SLOW_FS_R8, slog, sizeof slog);
@@ -668,12 +664,8 @@ GPU_TEST(buffer_texture, unaligned_writes_beside_and_into_a_busy_range)
     glViewport(SW / 2, 0, SW / 2, SH);
     glDrawArrays(GL_TRIANGLES, 0, 6);           // reads byte 8197: c4[0]
 
-    // bytes 8192, 8193 and 8195 are pending in an older copy, and word 8192
-    // is not an end word of the newest one: today's wait, which sends the
-    // pending work: one commit, and at most one wait (a bound: none is counted
-    // when the buffer it commits has completed by the time it looks). The
-    // model check below shows that it waited: the slow draw holds the copies
-    // back, so a write that does not wait takes stale edge bytes
+        // bytes 8192, 8193 and 8195 are pending in an older copy, so this write
+        // waits: one commit and at most one counted wait
     GLuint commits = busyStat(MGL_STAT_COMMITS);
 
     waits = busyStat(MGL_STAT_GPU_WAITS);
@@ -688,8 +680,7 @@ GPU_TEST(buffer_texture, unaligned_writes_beside_and_into_a_busy_range)
     busyPixel(&b.t, 3 * SW / 4, SH / 2, c);
     CHECK_MSG(abs(c[0] - c4[0]) <= 1, "second draw read %d, want %d", c[0], c4[0]);
 
-    // a CPU model of every write in order: edge bytes taken from a stale CPU
-    // copy would put old bytes back
+        // a CPU model of every write in order: stale edge bytes would show
     glFinish();
     glGetBufferSubData(GL_TEXTURE_BUFFER, base, sizeof back, back);
     for (int i = 0; i < 64; i++)
@@ -700,9 +691,8 @@ GPU_TEST(buffer_texture, unaligned_writes_beside_and_into_a_busy_range)
     tboTeardown(&b);
 }
 
-// New storage for the buffer under a buffer texture, or new bytes in one an
-// RGB32 texture reads through a copy, reach the next draw in the same pass,
-// with or without binding the same texture again (§8.9, §5.3.3 rule 1).
+// New storage, or new bytes in a buffer an RGB32 texture reads through a copy,
+// reach the next draw in the same pass (§8.9, §5.3.3 rule 1).
 static const char *FS_TBO_RGB =
     "#version 460 core\n"
     "uniform samplerBuffer colours;\n"
@@ -714,7 +704,7 @@ enum {
     TBO_BUFFER_STORAGE,     // glBufferStorage on a buffer glBufferData made mutable
     // RGB32 rows: the texture reads a four-channel copy of the buffer
     TBO_RGB32_SUBDATA,      // a guard only: glBufferSubData on the busy buffer
-                            // ends the pass, so both old and new code re-copy
+                            // ends the pass
     TBO_RGB32_UNSYNC_UNMAP, // an unsynchronized map, written, unmapped
     TBO_RGB32_PERSIST_UNMAP,// an unsynchronized persistent map, written, unmapped
     TBO_RGB32_PERSIST_FLUSH,// one persistent explicit-flush map for the whole test
@@ -722,9 +712,7 @@ enum {
                             // written with no GL call after it (§6.2)
     TBO_RGB32_PERSIST_BARRIER, // a guard: one persistent map, neither
                             // coherent nor flushed, and glMemoryBarrier
-                            // (CLIENT_MAPPED) makes the write visible (§6.2);
-                            // the barrier ends the pass, so the old code also
-                            // copied again
+                            // (CLIENT_MAPPED) makes the write visible (§6.2)
     TBO_MODES
 };
 
@@ -834,8 +822,8 @@ static void tboChangeBetweenDraws(int mode, int rebind)
     glViewport(SW / 2, 0, SW / 2, SH);
     glDrawArrays(GL_TRIANGLES, 0, 6);
 
-    // every row but the guards must stay in one pass to test anything; a
-    // glMemoryBarrier always ends the pass, so that row is a guard as well
+        // the rows must stay in one pass to test anything; glMemoryBarrier always
+        // ends the pass, so that row is a guard
     if (mode != TBO_RGB32_SUBDATA && mode != TBO_RGB32_PERSIST_BARRIER)
         CHECK_MSG(busyStat(MGL_STAT_RENDER_PASSES) == passes, "%s: the change ended the pass",
                   TBO_MODE_NAME[mode]);
@@ -865,9 +853,8 @@ GPU_TEST(buffer_texture, a_buffer_change_between_draws_reaches_the_texture)
             tboChangeBetweenDraws(mode, rebind);
 }
 
-// An RGB32 buffer texture reads a copy made from the buffer's CPU bytes, so a
-// glCopyBufferSubData into its buffer is done on the CPU, waiting for a
-// staged write in the source, and the texture's copy is made again.
+// An RGB32 buffer texture reads a copy made from the CPU bytes, so this copy is
+// done on the CPU after waiting for the staged write.
 GPU_TEST(buffer_texture, a_copy_into_an_rgb32_texel_buffer_out_of_a_staged_write_reaches_the_texture)
 {
     static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
@@ -895,9 +882,8 @@ GPU_TEST(buffer_texture, a_copy_into_an_rgb32_texel_buffer_out_of_a_staged_write
     glBindBuffer(GL_TEXTURE_BUFFER, b.buf);
     BUSY_WRITE(GL_TEXTURE_BUFFER, 4096, 16, green, 1, 0);
 
-    // the CPU path sends the staged write and waits for it: one commit, and
-    // at most one wait (a bound: none is counted when the command buffer has
-    // already completed by the time it looks, which work this small can)
+        // the CPU path sends the staged write and waits: one commit, at most one
+        // counted wait
     glBindBuffer(GL_COPY_READ_BUFFER, b.buf);
     waits = busyStat(MGL_STAT_GPU_WAITS);
     commits = busyStat(MGL_STAT_COMMITS);
@@ -920,8 +906,7 @@ GPU_TEST(buffer_texture, a_copy_into_an_rgb32_texel_buffer_out_of_a_staged_write
     tboTeardown(&b);
 }
 
-// A buffer texture unit with no texture, or a texture with no buffer
-// attached, reads undefined values (GL 4.6 §8.9); the draw still happens.
+// GL 4.6 §8.9: an empty buffer texture unit reads undefined values
 GPU_TEST(buffer_texture, a_draw_reading_an_empty_buffer_texture_still_draws)
 {
     static const char *vs =
@@ -972,10 +957,8 @@ GPU_TEST(buffer_texture, a_draw_reading_an_empty_buffer_texture_still_draws)
     glDeleteProgram(prog);
 }
 
-// An RGB32 buffer texture reads a four-channel copy of its buffer. When a
-// shader writes that buffer (a compute dispatch through a storage block), the
-// draw after glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT) reads what the
-// shader wrote (§7.13.2), without and with binding the texture again.
+// An RGB32 buffer texture reads a four-channel copy of its buffer, which must
+// be made again after a shader writes the buffer and a barrier (§7.13.2).
 GPU_TEST(buffer_texture, an_rgb32_buffer_a_shader_wrote_is_read_after_a_barrier)
 {
     static const char *cs =
@@ -1073,10 +1056,8 @@ GPU_TEST(buffer_texture, an_rgb32_buffer_a_shader_wrote_is_read_after_a_barrier)
     mgl_target_destroy(&t);
 }
 
-// The RGB32 copy of a buffer a shader writes is made again after a barrier
-// however the buffer got there: re-specified by glBufferData or
-// glBufferStorage after its view was made, or holding a name a deleted
-// buffer had, whose old view is deleted afterwards
+// buffer re-specified by glBufferData or glBufferStorage after its view was
+// made, or holding a name a deleted buffer had
 GPU_TEST(buffer_texture, an_rgb32_buffer_respecified_or_named_again_is_read_after_a_barrier)
 {
     static const char *cs =
@@ -1167,9 +1148,7 @@ GPU_TEST(buffer_texture, an_rgb32_buffer_respecified_or_named_again_is_read_afte
     mgl_target_destroy(&t);
 }
 
-// A store through a resident bindless image handle over another view of the
-// buffer is a GPU write the RGB32 copy has to be made again after: the
-// barrier waits for it like one through a bound image unit
+// a store through a bindless image handle on another view of the buffer
 GPU_TEST(buffer_texture, an_rgb32_buffer_written_through_a_bindless_image_is_read_after_a_barrier)
 {
     static const char *cs =
@@ -1250,9 +1229,8 @@ GPU_TEST(buffer_texture, an_rgb32_buffer_written_through_a_bindless_image_is_rea
     mgl_target_destroy(&t);
 }
 
-// The texel-fetch barrier waits for the GPU only when a buffer an RGB32 buffer
-// texture copies may have been written by it: an RGB32 texture alone, one
-// made and deleted, or a written buffer since deleted, costs nothing.
+// No wait for an RGB32 texture alone, one made and deleted, or a written
+// buffer since deleted.
 GPU_TEST(buffer_texture, texel_fetch_barriers_with_no_shader_writes_do_not_wait)
 {
     static const float red[3] = { 1, 0, 0 };
@@ -1309,9 +1287,8 @@ GPU_TEST(buffer_texture, texel_fetch_barriers_with_no_shader_writes_do_not_wait)
     busyPixel(&t, SW / 2, SH / 2, c);
     CHECK_MSG(TBO_IS(c, 1, 0, 0), "after the barriers gave %d,%d,%d, want red", c[0], c[1], c[2]);
 
-    // a buffer that stays bound where a dispatch writes it, once its RGB32
-    // view is gone, has no copy for a barrier to wait for; a new view on it,
-    // still bound, makes it count again
+        // a buffer still bound for a dispatch but with no RGB32 view has nothing
+        // to wait for; a new view on it counts again
     {
         static const char *cs =
             "#version 460 core\n"
@@ -1373,8 +1350,7 @@ GPU_TEST(buffer_texture, texel_fetch_barriers_with_no_shader_writes_do_not_wait)
         glDeleteProgram(comp);
     }
 
-    // an image store through another view of the buffer is a GPU write the
-    // barrier has to wait for
+        // an image store through another view of the buffer
     {
         static const char *cs =
             "#version 460 core\n"
@@ -1411,10 +1387,8 @@ GPU_TEST(buffer_texture, texel_fetch_barriers_with_no_shader_writes_do_not_wait)
     mgl_target_destroy(&t);
 }
 
-// Transform feedback writes its buffers in command order, so a draw after
-// glEndTransformFeedback reads what was captured with no barrier (§13.3).
-// An RGB32 buffer texture reads a copy of its buffer: the capture has to reach
-// the copy, with the texture left bound and with it bound again.
+// Transform feedback needs no barrier before a draw reads its buffers (§13.3);
+// the capture must reach an RGB32 texture's copy too.
 GPU_TEST(buffer_texture, an_rgb32_buffer_transform_feedback_captured_into_is_read_after_end)
 {
     static const char *vs =

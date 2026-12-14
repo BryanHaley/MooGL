@@ -342,11 +342,8 @@ GPU_TEST(shader_cache, a_damaged_entry_is_made_again)
     mgl_target_destroy(&t);
 }
 
-// The fragment stage's MSL is cached with the texture wrapper fenced
-// (program.c, mglFenceTexWrap); a program built from the cache still takes
-// the plain function where nothing needs the wrapper and the wrapped one
-// where a texture has a LOD bias, draw by draw in one pass. MSL cached before
-// the fence is never found: the cache key holds the fence's scheme.
+// A cached program still picks the plain or LOD-bias-wrapped fragment
+// function draw by draw (see mglFenceTexWrap in program.c).
 static void wrapFromCache(MGLTestTarget *t, unsigned char got[3][4])
 {
     static const char *vs =

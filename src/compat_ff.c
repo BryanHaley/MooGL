@@ -980,23 +980,20 @@ typedef struct {
     short builtin, index;
 } CacheEntry;
 
-// Where a program's built-ins are, worked out from its link at the first draw
-// and never changed after: any context drawing the program reads it, so it is
-// put in place whole (mglCompatWriteBuiltins).
+// Worked out at the first draw and never changed after; any context drawing
+// the program reads it, so it's put in place whole (mglCompatWriteBuiltins).
 struct MGLBuiltinCache_t {
     CacheEntry *e;
     int n;
-    // every entry lives in the context's storage (a driver id): only then
-    // may a context skip a write against its own last value. A built-in that
-    // got no id (out of memory, driverIdFor) is in the program's storage,
-    // which another context may have written.
+    // only when every entry lives in the context's storage may a write be skipped
+    // against the context's last value; one without a driver id is in the
+    // program's storage, which another context may have written
     bool all_own;
 };
 
-// What a context last wrote of each built-in, into its own storage of the
-// uniforms the driver writes (driver_ids, uniforms.c), which every program it
-// draws shares. A slot per built-in element, allocated at the context's
-// first draw that writes one (ctx->compat_written).
+// What a context last wrote of each built-in into its own driver storage
+// (driver_ids), shared by every program it draws. Allocated at the first
+// draw that writes one (ctx->compat_written).
 #define MGL_BUILTIN_ELEMENTS 8
 _Static_assert(MGL_COMPAT_UNITS <= MGL_BUILTIN_ELEMENTS && MGL_COMPAT_LIGHTS <= MGL_BUILTIN_ELEMENTS &&
                MGL_COMPAT_PLANES <= MGL_BUILTIN_ELEMENTS, "a built-in array is longer than its slots");
@@ -1006,16 +1003,15 @@ typedef struct {
     bool written;
 } WrittenBuiltin;
 
-// A context switching between programs keeps, for the last few it drew,
-// whether every entry of theirs was written since the inputs last changed.
+// Per recently drawn program: whether every entry was written since the
+// inputs last changed.
 #define MGL_SETTLED_PROGRAMS 16
 
 typedef struct {
     // what every value() input was, and a count moved on when one changes
     GLuint compat_id, matrix_serial, values_serial, epoch;
     GLfloat point_size;
-    // the programs (by link_serial, which no two links share) whose entries
-    // all matched what value() computed at that epoch: none can differ
+    // programs (by link_serial) whose entries all matched value() at that epoch
     GLuint settled_link[MGL_SETTLED_PROGRAMS], settled_epoch[MGL_SETTLED_PROGRAMS];
     WrittenBuiltin slot[];
 } WrittenBuiltins;
@@ -1172,8 +1168,7 @@ static struct MGLBuiltinCache_t *buildCache(GLMContext ctx, Program *prog)
             else
                 snprintf(name, sizeof(name), "%s", builtins[b].name);
 
-            // a program first drawn after a failed relink runs the
-            // executable it kept, whose matrices still need writing
+            // after a failed relink the kept executable's matrices still need writing
             loc = mglUniformLocationOf(prog, name);
 
             if (loc < 0)
@@ -1203,10 +1198,8 @@ static struct MGLBuiltinCache_t *buildCache(GLMContext ctx, Program *prog)
     return cache;
 }
 
-// The built-ins a link has, for the storage of the uniforms the driver
-// writes (mglAssignDriverStorage, uniforms.c). Looked up by name only for
-// the built-in variables the program declares: all of them, several hundred
-// names with their elements, cost every link a fifth of a millisecond.
+// Only the built-ins the program declares are looked up by name; looking up
+// all of them costs every link noticeably.
 static bool declaresVariable(Program *prog, const char *var, size_t n)
 {
     for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++)
@@ -1326,8 +1319,7 @@ static void ffValues(GLMContext ctx, GLfloat *mat, GLfloat *normal, GLfloat *vec
         memcpy(g + 16, C->tex[u].eye_plane, 64);
 
         memcpy(frag + (FG_ENV + u) * 4, C->tex[u].color, 16);
-        // the unit's LOD bias reaches the lookup through the texture
-        // parameters, as it does for any program (texParamFor)
+        // the unit's LOD bias reaches the lookup through the texture parameters
         frag[(FG_SCALE + u) * 4 + 0] = 0.0f;
         frag[(FG_SCALE + u) * 4 + 1] = C->tex[u].rgb_scale;
         frag[(FG_SCALE + u) * 4 + 2] = C->tex[u].alpha_scale;
@@ -1403,8 +1395,8 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
         }
     }
 
-    // made by the first context to draw the program; another may be making
-    // it at the same time, and keeps the one put in place first
+    // another context may be making it at the same time; the first one put in
+    // place wins
     cache = (struct MGLBuiltinCache_t *)__atomic_load_n(&prog->compat_cache, __ATOMIC_ACQUIRE);
     if (cache == NULL)
     {
@@ -1434,13 +1426,11 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
         ctx->compat_written = w;
     }
 
-    // without the context's storage (driver_ids) for every one, the program's
-    // own holds some values, which another context may have written: every
-    // one is written
+    // without driver storage for every entry, some values are in the program's
+    // storage, which another context may have written, so write them all
     bool own = cache->all_own;
 
-    // value() reads only the matrices (matrix_serial), the lights, materials,
-    // light model, clip planes, texgen planes, texture environment and fog
+    // value() reads only the matrices (matrix_serial), the fixed-function state
     // (values_serial) and the point size
     {
         GLfloat ps = STATE_VAR(point_size);
@@ -1480,8 +1470,8 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
         if (n == 0 || (own && wb->written && !memcmp(wb->last, v, (size_t)n * sizeof(GLfloat))))
             continue;
 
-        // into prog, the struct this context draws with: by name would reach
-        // the struct a relink in another context put in its place
+        // into prog, not by name: a name would reach the struct a relink in another
+        // context put in its place
         switch (b->kind)
         {
             case K_MAT4: mglWriteProgramUniformFloats(ctx, prog, e->loc, v, 4, 4); break;

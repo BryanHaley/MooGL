@@ -127,10 +127,7 @@ GPU_TEST(conditional_render, a_failed_query_throws_draws_and_clears_away)
     mgl_target_destroy(&t);
 }
 
-// GL 4.6 2.4 counts BlitFramebuffer, Clear, ClearBuffer* and DispatchCompute*
-// as rendering commands, all of which 10.9 discards when the query failed.
-// The blit is the check that fails without its fix; the glClearBuffer* ones
-// are guards (they were already discarded).
+// Blits, clears and dispatches are rendering commands too (GL 4.6 2.4, 10.9).
 GPU_TEST(conditional_render, a_failed_query_throws_blits_and_buffer_clears_away)
 {
     char err[1024] = { 0 };

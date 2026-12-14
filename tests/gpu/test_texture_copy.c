@@ -513,11 +513,8 @@ static bool depthLevelIs(GLenum format, GLint level, GLfloat d0, GLfloat d1)
     return ok;
 }
 
-// GL 4.6 §8.14.4 makes no exception for depth: the levels of a depth texture
-// are made from level 0 like any other (Metal's own mipmap blit refuses depth
-// formats), in every depth format, depth-stencil ones by their depth. Each
-// layer of an array is reduced on its own. Only the levels after
-// GL_TEXTURE_BASE_LEVEL, up to GL_TEXTURE_MAX_LEVEL, are made, from the base.
+// Mipmaps of depth textures, in every depth format, per array layer, and
+// only from base level to max level. Metal's mipmap blit refuses depth.
 GPU_TEST(texture_copy, generate_mipmap_fills_the_levels_of_a_depth_texture)
 {
     static const GLenum formats[] = { GL_DEPTH_COMPONENT32F, GL_DEPTH32F_STENCIL8, GL_DEPTH_COMPONENT16,
@@ -724,10 +721,7 @@ GPU_TEST(texture_copy, copy_tex_image_cube_face_must_be_square)
     glDeleteTextures(1, &cube);
 }
 
-/* glCopyTexSubImage after a dispatch, a draw, a clear or a fence that left an
-   encoder open: the copy's blit or drawn pass must not open while it is (Metal
-   aborts the process), and must see that work. RGBA8 is a byte copy, RGBA16F
-   one drawn across. */
+/* RGBA8 is a byte copy, RGBA16F one drawn across. */
 GPU_TEST(texture_copy, copy_tex_sub_image_after_work_left_open)
 {
     int how = mgl_open_work_child("texture_copy.copy_tex_sub_image_after_work_left_open");

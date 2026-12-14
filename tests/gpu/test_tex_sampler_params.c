@@ -716,8 +716,8 @@ GPU_TEST(tex_sampler_params, border_survives_nested_helper_calls)
     glDeleteProgram(prog);
 }
 
-// Draws with two textures in a sampler array, each with its own border
-// colour, and checks that sampling outside element 1 reads element 1's border
+// two textures in a sampler array, each with its own border colour: sampling
+// outside element 1 must read element 1's border
 static void arrayBorderCase(const char *fs)
 {
     static const char *VS =
@@ -939,10 +939,8 @@ GPU_TEST(tex_sampler_params, texture_lod_bias_moves_the_level)
     mgl_target_destroy(&target);
 }
 
-// GL 4.6 8.14.3: an immutable-format texture's base level is clamped to its
-// last level, so BASE_LEVEL 10 on a three-level texture samples level 2, with
-// a mipmap filter and without. It was judged incomplete (base level past the
-// levels) and read black.
+// GL 4.6 8.14.3: an immutable texture clamps its base level to its last level,
+// so BASE_LEVEL 10 on three levels samples level 2, with and without mipmaps.
 GPU_TEST(tex_sampler_params, an_immutable_base_level_past_the_last_level_samples_the_last_level)
 {
     static const char *VS =
@@ -1116,8 +1114,7 @@ GPU_TEST(tex_sampler_params, cube_edges_are_not_seamless_by_default)
     mgl_target_destroy(&target);
 }
 
-// Turning GL_TEXTURE_CUBE_MAP_SEAMLESS on or off between two draws of one
-// pass, with nothing else changed, reaches the second draw: off, on, off.
+// in one pass, with nothing else changed: off, on, off
 GPU_TEST(tex_sampler_params, toggling_seamless_cube_maps_between_draws_is_seen)
 {
     static const char *VS =
@@ -1549,9 +1546,8 @@ GPU_TEST(tex_sampler_params, a_shader_samples_twenty_textures_of_mixed_kinds)
 
 /* ---------- what a draw samples after the slots last held something else ---------- */
 
-/* The renderer skips texture and sampler slots that already hold what a draw
-   wants. Each of these changes what a slot must hold without the GL binding
-   changing, and fails if the skip believed a stale record. */
+/* The renderer skips slots that already hold what a draw wants. Each of these
+   changes what a slot must hold without changing the GL binding. */
 
 #define SH_W 32
 #define SH_H 32
@@ -1687,8 +1683,7 @@ GPU_TEST(tex_sampler_params, a_sampler_object_change_between_draws_is_seen)
     shadow_rig_free(&r);
 }
 
-// The same, with both draws in one render pass: the second draw has nothing
-// else dirty, so only the sampler change can make it send a new sampler.
+// both draws in one pass: only the sampler change can make it send a new one
 GPU_TEST(tex_sampler_params, a_sampler_object_change_in_the_same_pass_is_seen)
 {
     // left texel black, right texel white: the middle is their boundary
@@ -1757,11 +1752,8 @@ GPU_TEST(tex_sampler_params, a_sampler_object_change_in_the_same_pass_is_seen)
     shadow_rig_free(&r);
 }
 
-// Two sampler objects swapped on one unit for 2000 draws in one render pass,
-// each draw sending its sampler again: each keeps sampling with its own
-// filter. The renderer keeps every sampler its slot shadow names alive for the
-// pass; it kept one entry per send, 2000 here, and now one per sampler. A
-// guard: how many it holds is not visible to a test.
+// Two samplers swapped on one unit for 2000 draws in one pass. A guard: how
+// many samplers the renderer keeps alive is not visible to a test.
 GPU_TEST(tex_sampler_params, samplers_swapped_on_every_draw_of_a_pass_keep_their_filters)
 {
     // left texel black, right texel white: the middle is their boundary
@@ -1868,7 +1860,7 @@ GPU_TEST(tex_sampler_params, a_texture_still_bound_reaches_the_next_pass)
 }
 
 // GL 4.6 §11.1.3.5: a sampler whose unit holds no texture, or an incomplete
-// one, reads (0,0,0,1); the draw still happens, for every kind of sampler
+// one, reads (0,0,0,1)
 GPU_TEST(tex_sampler_params, every_kind_of_sampler_with_nothing_bound_reads_black)
 {
     static const char *vs =
@@ -1920,10 +1912,8 @@ GPU_TEST(tex_sampler_params, every_kind_of_sampler_with_nothing_bound_reads_blac
     glDeleteProgram(prog);
 }
 
-// Each kind of shadow sampler with nothing on its unit gets a depth stand-in:
-// Metal's validation refuses a colour texture where the shader takes a depth
-// one. The comparison reads 0 against an incomplete texture's depth of 0 with
-// GL_LESS. Runs under Metal's validation in a child.
+// Shadow samplers with nothing bound get a depth stand-in: Metal's validation
+// refuses a colour texture there. Runs under Metal's validation in a child.
 GPU_TEST(tex_sampler_params, every_kind_of_shadow_sampler_with_nothing_bound_draws_under_validation)
 {
     static const char *vs =
@@ -1968,12 +1958,9 @@ GPU_TEST(tex_sampler_params, every_kind_of_shadow_sampler_with_nothing_bound_dra
     glDeleteProgram(prog);
 }
 
-// A sampler with nothing on its unit reads a stand-in, which samples black
-// whatever the coordinate. The shader reads its border mode, border colour and
-// LOD bias from the same per-slot parameters as a real texture's, so they have
-// to be sent, as the defaults, even when no real sampler sits above it. What
-// lies past the bytes sent is whatever Metal left there, so MGLset fills it
-// with 0xFF here, which reads as a border on every axis.
+// The shader reads border mode, border colour and LOD bias from per-slot
+// parameters even for a stand-in, so defaults must be sent. MGLset fills the
+// bytes past them with 0xFF, which reads as a border on every axis.
 GPU_TEST(tex_sampler_params, a_stand_in_above_the_last_real_sampler_reads_black)
 {
     static const char *VS =
@@ -2052,15 +2039,11 @@ GPU_TEST(tex_sampler_params, a_stand_in_above_the_last_real_sampler_reads_black)
 
 /* ---------- the texture-parameter wrapper, chosen per draw ---------- */
 
-// A stage is compiled without the wrapper that applies the LOD bias, a border
-// colour Metal cannot hold and the per-face clamp of a cube map without
-// seamless filtering, and with it only for a draw whose slots need it
-// (docs/ai/design/texture-wrapper-only-where-needed.md). These draw one
-// program three times in one pass, changing only what decides between the
-// draws, each into its own 8x8 slot of the target, and read back once:
-// a readback between draws would dirty state that rebuilds the pipeline
-// anyway and hide a missing rebuild. Each runs both ways round, plain then
-// wrapped then plain, and wrapped then plain then wrapped.
+// A stage gets the wrapper (LOD bias, a border colour Metal cannot hold, the
+// per-face clamp of a non-seamless cube) only for draws whose slots need it.
+// Each test draws one program three times in one pass, each into its own 8x8
+// slot, and reads back once: a readback between draws would hide a missing
+// pipeline rebuild. Each runs plain-wrapped-plain and wrapped-plain-wrapped.
 
 enum { WRAP_BIAS, WRAP_DSA_BIAS, WRAP_BORDER, WRAP_SAMPLER, WRAP_SHARED_SAMPLER, WRAP_UNIFORM, WRAP_CUBE };
 enum { SHAPE_PLAIN, SHAPE_GEOMETRY, SHAPE_TESS, SHAPE_CULL, SHAPE_TESS_VERTEX, SHAPE_TESS_CONTROL };
@@ -2424,10 +2407,9 @@ GPU_TEST(tex_sampler_params, the_wrapper_follows_sampler_objects_and_sampler_uni
     wrapCase("sampler uniform moved, wrapped first", WRAP_UNIFORM, SHAPE_PLAIN, 1);
 }
 
-// the stages MGL runs another way choose their functions before binding:
 // the geometry kernel, the evaluation stage as the vertex function, the
-// vertex and control stages in the tessellation kernels, and the twin with a
-// geometry stage that cull distances draw with
+// vertex and control stages in the tessellation kernels, and the cull-distance
+// geometry twin
 GPU_TEST(tex_sampler_params, the_wrapper_follows_the_state_in_emulated_stages)
 {
     wrapCase("geometry stage, plain first", WRAP_BORDER, SHAPE_GEOMETRY, 0);
@@ -2446,10 +2428,9 @@ GPU_TEST(tex_sampler_params, the_wrapper_follows_the_state_in_emulated_stages)
 // program does not have is location -1, which glUniform ignores
 static bool wrapNamesValues;
 
-// An application shader with names like the wrapper's own: draws it plain
-// (no bias) and then wrapped (a bias of one) into two slots. Level 0 is red
-// and level 1 green; blue and alpha are what the shader computed from its own
-// values, which must be the same in both forms.
+// An application shader with names like the wrapper's own, drawn plain (no
+// bias) then wrapped (bias of one). Blue and alpha come from the shader's own
+// values and must match in both forms.
 static void wrapNamesCase(const char *what, const char *fs, int want_b, int want_a)
 {
     static const char *VS = "#version 450\n" WRAP_VS_BODY
@@ -2512,14 +2493,12 @@ static void wrapNamesCase(const char *what, const char *fs, int want_b, int want
     mgl_target_destroy(&target);
 }
 
-// The plain function reads no parameter record, so the fence rewrites each
-// read of a record's lodBias. It must leave the application's own lodBias
-// members alone, whatever their names look like.
+// the fence rewrites reads of a record's lodBias; the application's own
+// lodBias members must keep their values
 GPU_TEST(tex_sampler_params, an_application_lod_bias_member_keeps_its_value_in_both_forms)
 {
-    // names that read like a record's; a shader with any other .lodBias read
-    // besides is left unfenced, which would hide a wrong rewrite, so the
-    // plain name is a case of its own
+        // any other .lodBias read would leave the shader unfenced and hide a wrong
+        // rewrite, so the plain name is a case of its own
     static const char *FS_NAMES = "#version 450\n"
         "struct P { float lodBias; };\n"
         "uniform P uTexParams;\nuniform P myTexP;\n"
@@ -2551,11 +2530,9 @@ GPU_TEST(tex_sampler_params, an_application_lod_bias_member_keeps_its_value_in_b
     wrapNamesValues = false;
 }
 
-// The fence's macros start with gl_MGL, as every function-variant macro does
-// (MGL_FN_MACRO_PREFIX): GLSL 4.60 3.7 makes declaring a gl_ identifier an
-// error, so no application name is one. Their first spellings, as a uniform,
-// a function and a local, link and read their own values plain and wrapped;
-// the new spellings are refused by the compiler.
+// The wrapper macros start with gl_MGL, which no application can declare
+// (GLSL 4.60 3.7). The first spellings link and read their own values; the
+// gl_MGL ones are refused by the compiler.
 GPU_TEST(tex_sampler_params, application_names_do_not_collide_with_the_wrapper_macros)
 {
     static const char *names[] = { "MGL_TEX_WRAP", "MGL_LOD_BIAS", "gl_MGLTexWrap", "gl_MGLLodBias" };
@@ -2598,7 +2575,6 @@ GPU_TEST(tex_sampler_params, application_names_do_not_collide_with_the_wrapper_m
         }
 }
 
-// a dispatch chooses its kernel by the units as they are at each dispatch
 GPU_TEST(tex_sampler_params, the_wrapper_follows_the_state_in_a_dispatch)
 {
     static const char *CS =
@@ -2655,14 +2631,10 @@ GPU_TEST(tex_sampler_params, the_wrapper_follows_the_state_in_a_dispatch)
     }
 }
 
-// A draw whose stage needs the texture-parameter wrapper (a LOD bias) and
-// whose wrapped form cannot be compiled is left out; the draws after it with
-// no state change between them, or only the viewport, or a flush, ran the
-// plain form still bound: the bias ignored, a wrong picture. Every one is
-// left out, and the plain form draws again once the bias is gone. Both
-// failure modes (1: a compiler error, remembered; 2: an internal one, tried
-// again). A source of its own for each mode: a program built from the same
-// source shares the variants (and failures) made before.
+// After a draw left out for a failed wrapped form, later draws with nothing
+// changed (or only the viewport, or a flush) are left out too, and the plain
+// form draws again once the bias is gone. Both failure modes (1: a compiler
+// error, remembered; 2: an internal one, tried again), each with its own source.
 GPU_TEST(tex_sampler_params, draws_after_one_left_out_for_a_failed_wrapper_are_left_out_too)
 {
     static const unsigned char grey[4] = { 100, 100, 100, 255 };

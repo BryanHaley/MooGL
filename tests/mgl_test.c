@@ -7,6 +7,7 @@
  */
 
 #include <mach-o/dyld.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <sys/wait.h>
@@ -90,10 +91,55 @@ static int matches(const char *pat, const MGLTestCase *tc)
     return 0;
 }
 
-// A test whose failure is Metal aborting the process runs its body in a
-// child of this binary, once for each kind of work left open, so the run
-// survives the abort and names the kind that caused it
 extern char **environ;
+
+static double now_ms(void);
+
+// Returns the wait status, or -1 if exe did not start. Kills the child after
+// MGL_CHILD_TIMEOUT seconds (default 300).
+static int spawnAndWait(char *exe, char **argv, char **envp, int fd)
+{
+    int secs = 300;
+
+    for (char **e = envp; *e; e++)
+        if (!strncmp(*e, "MGL_CHILD_TIMEOUT=", 18) && atoi(*e + 18) > 0)
+        {
+            secs = atoi(*e + 18);
+            break;
+        }
+
+    double deadline = now_ms() + 1000.0 * secs;
+    posix_spawn_file_actions_t fa;
+    int status = -1;
+    pid_t pid;
+
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fd, 1);
+    posix_spawn_file_actions_adddup2(&fa, fd, 2);
+    if (posix_spawn(&pid, exe, &fa, NULL, argv, envp) != 0)
+        pid = 0;
+    posix_spawn_file_actions_destroy(&fa);
+    if (pid == 0)
+        return -1;
+
+    for (;;)
+    {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+
+        if (r == pid)
+            return status;
+        if (r < 0)
+            return -1;
+        if (now_ms() > deadline)
+        {
+            dprintf(fd, "FAIL: the child was still running after the time limit and was killed\n");
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            return status;
+        }
+        usleep(20000);
+    }
+}
 
 int mgl_open_work_child(const char *test)
 {
@@ -116,8 +162,6 @@ int mgl_open_work_child(const char *test)
         char *argv[] = { exe, "--filter", (char *)test, NULL };
         char *envp[512];
         int n = 0, fd, status = 0, passed = 0;
-        posix_spawn_file_actions_t fa;
-        pid_t pid;
         FILE *f;
 
         snprintf(out, sizeof out, "%s/mgl_open_work_XXXXXX", tmp && *tmp ? tmp : "/tmp");
@@ -133,12 +177,7 @@ int mgl_open_work_child(const char *test)
         envp[n++] = var;
         envp[n] = NULL;
 
-        posix_spawn_file_actions_init(&fa);
-        posix_spawn_file_actions_adddup2(&fa, fd, 1);
-        posix_spawn_file_actions_adddup2(&fa, fd, 2);
-        if (posix_spawn(&pid, exe, &fa, NULL, argv, envp) != 0 || waitpid(pid, &status, 0) != pid)
-            status = -1;
-        posix_spawn_file_actions_destroy(&fa);
+        status = spawnAndWait(exe, argv, envp, fd);
         close(fd);
 
         first[0] = 0;
@@ -175,8 +214,6 @@ int mgl_run_in_child(const char *test, const char *const *env)
     char *envp[512];
     uint32_t len = sizeof exe;
     int n = 0, fd, status = 0, passed = 0;
-    posix_spawn_file_actions_t fa;
-    pid_t pid;
     FILE *f;
 
     if (getenv("MGL_IN_CHILD"))
@@ -194,9 +231,7 @@ int mgl_run_in_child(const char *test, const char *const *env)
     if (fd < 0)
         return 0;
 
-    // the caller's variables, then the inherited ones it does not set: getenv
-    // returns the first match, and an inherited value must not win over the
-    // one the test asked for
+    // getenv returns the first match, so the test's own variables go first
     envp[n++] = "MGL_IN_CHILD=1";
     for (int i = 0; env && env[i] && n < 500; i++)
         envp[n++] = (char *)env[i];
@@ -212,12 +247,7 @@ int mgl_run_in_child(const char *test, const char *const *env)
     }
     envp[n] = NULL;
 
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, fd, 1);
-    posix_spawn_file_actions_adddup2(&fa, fd, 2);
-    if (posix_spawn(&pid, exe, &fa, NULL, argv, envp) != 0 || waitpid(pid, &status, 0) != pid)
-        status = -1;
-    posix_spawn_file_actions_destroy(&fa);
+    status = spawnAndWait(exe, argv, envp, fd);
     close(fd);
 
     // the first line that says what went wrong: a check, or Metal's message

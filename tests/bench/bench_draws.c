@@ -4,11 +4,8 @@
  * bench_draws.c
  * MGL
  *
- * The per-draw path: texture switching, the no-change floor, uniforms,
- * program switching, redundant state, uniform-location lookups and the
- * alpha test switched between draws.
- * All draw into one 1920x1200 colour + depth FBO, depth test on (LEQUAL),
- * small quads from a 40x38 grid in one VAO/VBO/IBO.
+ * Per-draw CPU cost: texture, uniform and program switches, redundant state,
+ * uniform lookups and the alpha test.
  */
 
 #include <stdbool.h>
@@ -26,8 +23,7 @@
 #define DRAWS 1500
 #define TEX_UNITS 4
 #define TEX_POOL 300
-// Pool textures are 256x256 rather than the game's 1024x1024: binding cost
-// does not depend on size and 300 x 4 MB would be 1.2 GB.
+// Smaller than the game's 1024x1024; binding cost doesn't depend on size.
 #define TEX_SIZE 256
 #define TEXPARAMS_PER_BIND 2
 // more than 8 plain uniforms and more than 16 in all: the plain table
@@ -92,8 +88,7 @@ enum { A_ONE, A_TEN, A_FORTY, A_STATES };
 enum { L_PLAIN, L_ALPHA };
 #define LAYOUTS 6
 
-// reps: the frame repeats its draws this many times (0 means once), to lift a
-// sub-millisecond frame into the band where GPU time is stable
+// reps: times the frame repeats its draws (0 means once)
 typedef struct { int mode; int switch_every; int reps; } DrawsParam;
 
 static void set_samplers(GLuint prog, int n)
@@ -146,7 +141,6 @@ static void make_uniforms(Draws *s)
         float x0, y0, x1, y1;
         float *m = s->mat[d];
 
-        // translate tile 0 onto tile d (column-major)
         bench_tile_ndc(&s->g, d, &x0, &y0, &x1, &y1);
         memset(m, 0, 16 * sizeof *m);
         m[0] = m[5] = m[10] = m[15] = 1.0f;
@@ -232,8 +226,7 @@ static float table_value(int d)
     return (float)((d * 37) % 101) / 100.0f;
 }
 
-// the red channel of tile d (d >= TABLE_UNIFORMS - 1: every uniform was set
-// by this frame's draws d - 16 .. d)
+// the red channel of tile d, for d >= TABLE_UNIFORMS - 1
 static float table_sum(int d)
 {
     float sum = 0.0f;
@@ -275,8 +268,7 @@ static void *draws_setup(const void *param)
     case M_REDUNDANT:
         if (!(s->prog = bench_program(BENCH_VS, FS_TEX4, "tex4"))) goto fail;
         set_samplers(s->prog, 4);
-        // the identical draws all cover tile 0: with LESS the first one wins and
-        // early depth rejects the rest, so frame_ms is not 1500x overdraw
+        // the draws all cover tile 0; LESS lets early depth reject all but the first
         if (s->mode != M_TEXSWITCH)
             glDepthFunc(GL_LESS);
         break;
@@ -316,7 +308,7 @@ static void *draws_setup(const void *param)
                      "layout(location = 0) out vec4 o;\n"
                      "void main() { o = texture(t0, v_uv) * vec4(%d.0 / 255.0, %d.0 / 255.0, %d.0 / 255.0, %s); }\n",
                      s->prog_rgb[p][0], s->prog_rgb[p][1], s->prog_rgb[p][2],
-                     // under the alpha test (GREATER 0.5) every fragment is discarded
+                     // fails the alpha test
                      s->mode == M_ALPHA ? "0.25" : "1.0");
             if (!(s->progs[p] = bench_program(BENCH_VS, fs, "switch"))) goto fail;
         }
@@ -345,8 +337,7 @@ static void *draws_setup(const void *param)
 
     case M_LAYOUTS:
     {
-        // location 1 (uv) is unused by FS_VAO4: each VAO reads it with its
-        // own size and offset, a vertex layout of its own that draws alike
+        // uv is unused by FS_VAO4; varying it gives each VAO its own layout
         static const struct { int size, offset; } uv[LAYOUTS] = {
             { 2, 8 }, { 1, 8 }, { 2, 0 }, { 1, 4 }, { 2, 4 }, { 1, 12 },
         };
@@ -500,20 +491,13 @@ static void frame_progswitch(void *st, int frame)
     }
 }
 
-// alpha_toggle_*: one program; ten, each drawn with the test off then on;
-// forty in rotation, each drawn with the test on one round and off the next;
-// one program in eight pipeline states that draw alike but for the alpha test
 static int alpha_prog(const Draws *s, int d)
 {
     return s->switch_every == A_ONE || s->switch_every == A_STATES ? 0 :
            s->switch_every == A_TEN ? (d / 2) % 10 : d % 40;
 }
 
-// alpha_toggle_8_states: state b of four, each drawing the source colour:
-// blending ONE over ZERO on or off, and the stencil test, which passes
-// everything with its first settings (ALWAYS, KEEP), on or off. Both are state the
-// memo keys on; blend factors are not used, as a change of them is new
-// state to the memo even when it goes back to the old factors.
+// Blend and stencil toggles that don't change the output.
 static void alpha_states(int b)
 {
     if (b & 1)
@@ -672,8 +656,7 @@ static void frame_vaoswitch(void *st, int frame)
     }
 }
 
-// layouts_cycling_*: a vertex layout of its own each draw, more than the
-// pipeline memo keeps, so every draw looks its pipeline up
+// more layouts than the pipeline memo keeps
 static void frame_layouts(void *st, int frame)
 {
     Draws *s = st;
@@ -694,8 +677,7 @@ static void frame_layouts(void *st, int frame)
         }
         glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(d));
     }
-    // only the alpha variant touches the alpha test, so the plain one also
-    // runs in a core-only build
+    // keeps the plain variant core-only
     if (s->switch_every == L_ALPHA)
         glDisable(GL_ALPHA_TEST);
 }
@@ -834,7 +816,6 @@ static int draws_verify(void *st, char *msg, size_t n)
 
     case M_LAYOUTS:
     {
-        // every tile its colour: alpha 1 passes the test (GREATER 0.5)
         static const int tl[] = { 0, 1, 5, 777, 1000, DRAWS - 1 };
 
         for (int i = 0; i < 6; i++)
@@ -979,10 +960,8 @@ const BenchScenario bench_vao_switch_same_program = {
 
 /* ---------- draws_image_units ---------- */
 
-// The per-draw CPU cost of a program with an image uniform: which stages take
-// their sparse-page checks is worked out only when the program, a texture or
-// an image unit changes, never per draw. One storage image (plain, bound once),
-// one uniform changed per draw, and a sampled texture rebound every 10th draw.
+// Per-draw CPU cost with a storage image bound, a uniform changed per draw
+// and a texture rebound every 10th draw.
 typedef struct {
     BenchTarget t;
     BenchGrid g;
@@ -1103,12 +1082,8 @@ const BenchScenario bench_draws_image_units = {
 
 /* ---------- draws_geometry, draws_geometry_images ---------- */
 
-// The per-draw CPU cost of the geometry-shader emulation, with and without a
-// storage image in the geometry stage: the emulation picks its stages'
-// functions (page checks or not) from the selection cached on the dirty
-// bits, never by scanning the image units per draw. The same frame as
-// draws_image_units, with fewer draws: a uniform changed per draw and a
-// sampled texture rebound every 10th.
+// Like draws_image_units with a geometry shader, with and without a storage
+// image in the geometry stage.
 #define GS_DRAWS 300
 
 typedef struct {
@@ -1299,10 +1274,7 @@ const BenchScenario bench_draws_geometry_images = {
 
 /* ---------- multidraw_* ---------- */
 
-// One ordinary program drawing n tiles, as n single draws or as one
-// multi-draw (direct or indirect, indexed or not), nothing changed between
-// draws. In a compatibility context a multi-draw reaches the backend whole
-// when the compatibility layer has nothing to emulate for it.
+// n tiles as n single draws or one multi-draw, nothing changed between draws.
 enum { MD_ELEMENTS, MD_MULTI_ELEMENTS, MD_ELEMENTS_INDIRECT, MD_ARRAYS, MD_MULTI_ARRAYS, MD_ARRAYS_INDIRECT };
 
 typedef struct {
@@ -1495,12 +1467,8 @@ MULTIDRAW(multidraw_arrays_indirect_3000, MD_ARRAYS_INDIRECT, 3000, "multidraw_a
 
 /* ---------- the texture wrapper chosen per draw ---------- */
 
-// 1,200 draws rotating through 12 programs, more pipeline states than the
-// pipeline memo holds, each sampling one texture through a sampler object.
-// Steady: the sampler never needs the texture wrapper. Toggle: each program
-// alternates, from one turn of the rotation to the next, between a sampler
-// with a LOD bias (the wrapped function) and one without (the plain one), so
-// 24 pipeline states rotate and the choice changes on every draw.
+// 12 programs in rotation, more than the pipeline memo holds. Toggle swaps
+// between a sampler with a LOD bias (needs the wrapper) and one without.
 #define WRAP_PROGS 12
 #define WRAP_COLS 40
 #define WRAP_ROWS 30
@@ -1528,9 +1496,7 @@ static void *wrap_setup(const void *param)
     {
         char fs[512];
 
-        // a function of its own per program, drawing the same colour to the
-        // byte: the factor must differ in float (1e-9 would round to 1.0, and
-        // all twelve would share one function and one pipeline)
+        // distinct programs, same output; 1e-9 would round to 1.0
         snprintf(fs, sizeof fs,
                  "#version 460 core\n"
                  "uniform sampler2D t0;\n"
@@ -1576,8 +1542,6 @@ static void wrap_frame(void *st, int frame)
     for (int i = 0; i < s->g.tiles; i++)
     {
         glUseProgram(s->prog[i % WRAP_PROGS]);
-        // toggled: every draw takes the other selection from the one before,
-        // and each program the other from its last draw (24 states)
         glBindSampler(0, s->smp[s->toggle ? (i + i / WRAP_PROGS) & 1 : 0]);
         glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(i));
     }
@@ -1670,8 +1634,7 @@ static const char *RELINK_VS =
     "#version 460 core\n"
     "layout(location = 0) in vec2 pos;\n"
     "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
-// the two sources a reload alternates between; each is linked from the
-// shader cache after its first time, as an unchanged reload would be
+// a reload alternates between these
 static const char *RELINK_FS[2] = {
     "#version 460 core\n"
     "uniform vec4 tint = vec4(1, 0, 0, 1);\n"
@@ -1733,7 +1696,7 @@ static void *relink_setup(const void *param)
     return s;
 }
 
-// the program stays current: the reload links it in use, then the frame draws
+// relinks the program while it is current
 static void relink_frame(void *st, int frame)
 {
     Relink *s = st;
@@ -1785,9 +1748,7 @@ const BenchScenario bench_program_relink_every_frame = {
 
 /* ---------- draws whose program the driver writes uniforms for before each draw ---------- */
 
-// The geometry, tessellation and transform-feedback emulation, and the alpha
-// test, each have the driver write uniforms of its own before every draw of a
-// program that uses them: these time those draws, nothing else changing.
+// The emulated stages and the alpha test write driver uniforms before each draw.
 enum { EMUL_DRAWS = 500 };
 
 typedef enum { EMUL_GEOMETRY, EMUL_TESS, EMUL_XFB, EMUL_ALPHA_TOGGLE, EMUL_ALPHA_STEADY } EmulKind;

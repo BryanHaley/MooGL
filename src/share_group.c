@@ -212,9 +212,8 @@ void mglSweepHeldObjects(GLMContext ctx)
 
     pthread_mutex_lock(&g->lock);
 
-    // what goes is taken off the list here and freed once the lock is let
-    // go: freeing a buffer may wait for another context's landing of its
-    // reads, which takes this lock to finish (d994a96)
+    // freed after the lock is let go: freeing a buffer may wait for another
+    // context to land its reads, which takes this lock
     free_now = malloc(g->held_count * sizeof(*free_now));
     for (GLuint i = 0; i < g->held_count; i++)
     {

@@ -151,11 +151,7 @@ TEST(shaders, array_of_arrays_element_numbering)
     CHECK_EQ_INT(mglArrayOfArraysElement("[0].x", dims, 2), -1);
 }
 
-/*
- * Shaders saved by Windows editors often start with a UTF-8 byte order mark.
- * The drivers games are written against skip it; glslang takes it for a token
- * ahead of #version. glGetShaderSource still gives back what was given.
- */
+/* Windows editors often save a UTF-8 byte order mark; glGetShaderSource still returns it. */
 GPU_TEST(shader_compile, a_leading_byte_order_mark_is_skipped)
 {
     static const char *vs =

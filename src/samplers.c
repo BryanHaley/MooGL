@@ -299,9 +299,8 @@ static bool sampler_value_ok(GLenum pname, GLint value)
     return true;
 }
 
-// The Metal sampler is made again from the new parameters. The unit's slot
-// on the encoder still holds the old one, so the next draw must send the
-// texture state again even though no binding changed.
+// The encoder still holds the old Metal sampler, so the next draw must resend
+// texture state even though no binding changed.
 static void samplerChanged(GLMContext ctx, Sampler *ptr)
 {
     ptr->dirty_bits |= DIRTY_SAMPLER_PARAM;
@@ -412,7 +411,7 @@ void mglSamplerParameterf(GLMContext ctx, GLuint sampler, GLenum pname, GLfloat 
 
     ptr = findSampler(ctx, sampler);
 
-    // ARB_bindless_texture: a sampler a handle names keeps its parameters
+    // ARB_bindless_texture: a sampler with a handle keeps its parameters
     ERROR_CHECK_RETURN(ptr && !ptr->has_handle, GL_INVALID_OPERATION);
 
     // a border colour needs four values
@@ -430,7 +429,7 @@ void mglSamplerParameteri(GLMContext ctx, GLuint sampler, GLenum pname, GLint pa
 
     ptr = findSampler(ctx, sampler);
 
-    // ARB_bindless_texture: a sampler a handle names keeps its parameters
+    // ARB_bindless_texture: a sampler with a handle keeps its parameters
     ERROR_CHECK_RETURN(ptr && !ptr->has_handle, GL_INVALID_OPERATION);
 
     if (pname == GL_TEXTURE_BORDER_COLOR)
@@ -447,7 +446,7 @@ void mglSamplerParameterfv(GLMContext ctx, GLuint sampler, GLenum pname, const G
 
     ptr = findSampler(ctx, sampler);
 
-    // ARB_bindless_texture: a sampler a handle names keeps its parameters
+    // ARB_bindless_texture: a sampler with a handle keeps its parameters
     ERROR_CHECK_RETURN(ptr && !ptr->has_handle, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(param, GL_INVALID_VALUE);
 
@@ -467,7 +466,7 @@ void mglSamplerParameteriv(GLMContext ctx, GLuint sampler, GLenum pname, const G
 
     ptr = findSampler(ctx, sampler);
 
-    // ARB_bindless_texture: a sampler a handle names keeps its parameters
+    // ARB_bindless_texture: a sampler with a handle keeps its parameters
     ERROR_CHECK_RETURN(ptr && !ptr->has_handle, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(param, GL_INVALID_VALUE);
 
@@ -487,7 +486,7 @@ void mglSamplerParameterIiv(GLMContext ctx, GLuint sampler, GLenum pname, const 
 
     ptr = findSampler(ctx, sampler);
 
-    // ARB_bindless_texture: a sampler a handle names keeps its parameters
+    // ARB_bindless_texture: a sampler with a handle keeps its parameters
     ERROR_CHECK_RETURN(ptr && !ptr->has_handle, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(param, GL_INVALID_VALUE);
 
@@ -507,7 +506,7 @@ void mglSamplerParameterIuiv(GLMContext ctx, GLuint sampler, GLenum pname, const
 
     ptr = findSampler(ctx, sampler);
 
-    // ARB_bindless_texture: a sampler a handle names keeps its parameters
+    // ARB_bindless_texture: a sampler with a handle keeps its parameters
     ERROR_CHECK_RETURN(ptr && !ptr->has_handle, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(param, GL_INVALID_VALUE);
 

@@ -5,17 +5,7 @@
  * MGL
  *
  * game_frame: one frame shaped like the measured Project Zomboid frame.
- * Every count is in GameRecipe; change GAME_RECIPE to follow a new trace.
- *
- * Frame order:
- *   compute dispatch (SSBO), texture uploads
- *   for each pass: bind FBO, clear on some, then its share of the VAO draws:
- *     program switch when due; 4 textures bound (+ redundant glTexParameteri);
- *     glUniform4f/1f/1i; a stream-buffer glBufferSubData before some draws;
- *     glDrawElements. The draws read the stream buffer through a buffer texture.
- *   the MDI pass adds one glMultiDrawElementsIndirect; after it the readers
- *   issue or poll their PBO readbacks; glCopyBufferSubData out of the stream
- *   buffer; the last pass adds the client-array draws with alpha test.
+ * Every count is in GameRecipe.
  */
 
 #include <stdio.h>
@@ -615,8 +605,7 @@ static int game_verify(void *st, char *msg, size_t n)
         if (!game_check(main_fbo, &s->g, k, e, 3, "last VAO draw", msg, n)) return 0;
     }
 
-    // client draws: one drawn, one discarded by the alpha test (FBO 0 is not cleared in
-    // the last pass, so a discarded tile shows whatever pass 0 left there: the clear)
+    // client draws: one drawn, one discarded by the alpha test (shows pass 0's clear)
     {
         int kept = 0, dropped = 0;
         const unsigned char *tc = s->pool.rgba[0];

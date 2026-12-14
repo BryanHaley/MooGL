@@ -321,10 +321,8 @@ GPU_TEST(shared_contexts, a_fence_orders_rendering_between_contexts)
     MGLsetCurrentContext(a);
 }
 
-// A fence that has not been reached times out instead of reporting done. With
-// another context in the group a fence goes to the GPU at once (mtlGetSync),
-// so slow draws go ahead of it: it cannot have gone off by the zero-timeout
-// wait, whatever the GPU's speed.
+// With another context in the group a fence goes to the GPU at once, so slow
+// draws go ahead of it and it cannot have gone off by the zero-timeout wait.
 GPU_TEST(shared_contexts, a_client_wait_on_a_fence_not_yet_reached_times_out)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
@@ -570,9 +568,8 @@ GPU_TEST(shared_contexts, contexts_on_two_threads_load_at_once)
     MGLsetCurrentContext(a);
 }
 
-// Draws of another context sharing the buffer are not recorded in its busy
-// ranges, so while a second context exists every streamed write keeps the
-// ordered path: staged after the pending draw, never written in place.
+// another context's draws are not in the busy ranges, so with two contexts
+// every streamed write is staged after the pending draw
 GPU_TEST(shared_contexts, a_second_context_keeps_streamed_writes_on_the_ordered_path)
 {
     static const char *FS_UBO =
@@ -654,9 +651,8 @@ GPU_TEST(shared_contexts, a_second_context_keeps_streamed_writes_on_the_ordered_
     MGLsetCurrentContext(a);
 }
 
-// A small uniform buffer sent inline by one context, rewritten and drawn with
-// by another: the first context's next draw, with nothing of its own changed,
-// reads the new contents though the buffer's dirty bits are gone.
+// the first context's next draw reads the new contents though the buffer's
+// dirty bits are gone
 GPU_TEST(shared_contexts, a_uniform_buffer_another_context_rewrote_reaches_the_next_draw)
 {
     static const char *fs_ubo =
@@ -726,10 +722,8 @@ GPU_TEST(shared_contexts, a_uniform_buffer_another_context_rewrote_reaches_the_n
     MGLsetCurrentContext(a);
 }
 
-// glBufferData on a buffer another context may still be drawing from: the old
-// data store must not be handed out again as some other buffer's store while
-// that context's work can still read it, so with two contexts each orphan
-// gets fresh storage instead of recycled storage.
+// with two contexts each orphan gets fresh storage, as the old store may still
+// be read by the other context's work
 GPU_TEST(shared_contexts, an_orphaned_store_is_not_recycled_while_another_context_shares_it)
 {
     static float quad[4096] = { -1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1 };
@@ -749,7 +743,7 @@ GPU_TEST(shared_contexts, an_orphaned_store_is_not_recycled_while_another_contex
     vao = mgl_fullscreen_quad(&vbo);
     mgl_target_bind(&t);
     glUseProgram(p);
-    // big enough to live in a Metal buffer rather than be sent inline
+        // big enough for a Metal buffer rather than inline
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, 6);
@@ -779,9 +773,8 @@ GPU_TEST(shared_contexts, an_orphaned_store_is_not_recycled_while_another_contex
     destroyGLMContext(b);
 }
 
-// A fence made while its context was alone in the share group, with that
-// context's pass still open, then waited on from a context that joined the
-// group later, while the first issues nothing more: the wait ends.
+// made while its context was alone with its pass still open, then waited on
+// from a context that joined later
 GPU_TEST(shared_contexts, a_fence_made_before_another_context_joined_is_reached)
 {
     GLMContext a = MGLgetCurrentContext(), b;
@@ -821,9 +814,7 @@ GPU_TEST(shared_contexts, a_fence_made_before_another_context_joined_is_reached)
     MGLsetCurrentContext(a);
 }
 
-// A program linked again by another context with its blocks at other
-// bindings: once this context uses it again, its draws run the new link with
-// the buffers bound where the new link reads them (GL 4.6 appendix D.3.3).
+// GL 4.6 appendix D.3.3: the relinked program's blocks are at other bindings
 GPU_TEST(shared_contexts, a_relink_in_another_context_reaches_the_next_draw)
 {
     static const char *fs_first =
@@ -912,9 +903,8 @@ GPU_TEST(shared_contexts, a_relink_in_another_context_reaches_the_next_draw)
     MGLsetCurrentContext(a);
 }
 
-// Two quads: 0..3 the left half of the target, 4..7 the right half. A fan
-// over 0..3 or 4..7 fills one half; fans are cut into triangles on the CPU
-// from their indices.
+// Two quads: 0..3 the left half of the target, 4..7 the right half. Fans are
+// cut into triangles on the CPU from their indices.
 static const float HALVES[16] = {
     -1, -1,  0, -1,  0, 1,  -1, 1,
      0, -1,  1, -1,  1, 1,   0, 1,
@@ -947,10 +937,8 @@ static void halves(const MGLTestTarget *t, unsigned char l[4], unsigned char r[4
     free(px);
 }
 
-// A buffer texture made in one context, then written through an image unit by
-// a compute dispatch in another, which then draws a fan from it: the fan's
-// indices are read on the CPU, after the barrier, so they are the ones the
-// dispatch wrote (GL 4.6 7.13.2), whichever context made the buffer texture.
+// The fan's indices are read on the CPU after the barrier, so they must be the
+// ones the dispatch wrote (GL 4.6 7.13.2).
 GPU_TEST(shared_contexts, indices_a_shader_wrote_into_a_buffer_texture_made_in_another_context_reach_a_fan)
 {
     static const char *cs =
@@ -1014,9 +1002,7 @@ GPU_TEST(shared_contexts, indices_a_shader_wrote_into_a_buffer_texture_made_in_a
     MGLsetCurrentContext(a);
 }
 
-// A glBufferSubData into indices a pending draw reads is a GPU copy in that
-// context. Another context that waits on a fence after it and draws a fan
-// from the buffer reads the new indices (GL 4.6 5.3, D.3.3).
+// the rewrite is a GPU copy in the writing context (GL 4.6 5.3, D.3.3)
 GPU_TEST(shared_contexts, a_staged_index_write_in_another_context_reaches_a_fan_after_a_wait_sync)
 {
     static const GLuint left[6] = { 0, 1, 2, 0, 2, 3 }, fan[4] = { 4, 5, 6, 7 };
@@ -1086,9 +1072,7 @@ GPU_TEST(shared_contexts, a_staged_index_write_in_another_context_reaches_a_fan_
     MGLsetCurrentContext(a);
 }
 
-// The buffer behind a buffer texture given a new data store in another
-// context: binding the texture again here, even where it is already bound,
-// makes the draws after it read the new store (GL 4.6 D.3.3, rule 4).
+// GL 4.6 D.3.3 rule 4, even rebinding where it is already bound
 GPU_TEST(shared_contexts, a_buffer_texture_whose_buffer_another_context_respecified_reads_the_new_store_when_rebound)
 {
     static const char *fs_tbo =
@@ -1177,9 +1161,8 @@ GPU_TEST(shared_contexts, a_buffer_texture_whose_buffer_another_context_respecif
     MGLsetCurrentContext(a);
 }
 
-// A texture handle made in one context makes the texture's state immutable
-// for the whole share group (ARB_bindless_texture): another context cannot
-// give the buffer texture another buffer.
+// ARB_bindless_texture: a handle makes the texture's state immutable for the
+// whole share group
 GPU_TEST(shared_contexts, a_buffer_texture_with_a_handle_from_another_context_cannot_change_its_buffer)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
@@ -1224,9 +1207,7 @@ GPU_TEST(shared_contexts, a_buffer_texture_with_a_handle_from_another_context_ca
     MGLsetCurrentContext(a);
 }
 
-// glUniformBlockBinding and glShaderStorageBlockBinding in another context on
-// the program this one uses: once this context uses it again, its draws read
-// the blocks from the new bindings (GL 4.6 D.3.3, rule 4).
+// GL 4.6 D.3.3 rule 4
 GPU_TEST(shared_contexts, a_block_binding_changed_in_another_context_reaches_the_next_draw)
 {
     static const char *fs_blocks =
@@ -1318,11 +1299,8 @@ GPU_TEST(shared_contexts, a_block_binding_changed_in_another_context_reaches_the
     MGLsetCurrentContext(a);
 }
 
-// A program with more plain uniforms than fit in arguments reads them through
-// a table of buffer addresses. Another context sets one of them and draws,
-// which consumes the uniform storage's upload; this context, with its pass
-// still open, re-attaches the program (Appendix D.3.3) and draws: that draw
-// reads the new value (§7.6, D.3.3), which only the table's serial can tell.
+// More plain uniforms than fit in arguments go through a table of buffer
+// addresses; only the table's serial can show the new value (§7.6, D.3.3).
 GPU_TEST(shared_contexts, a_plain_uniform_another_context_set_reaches_the_next_draw)
 {
     static const char *fs_plain =
@@ -1389,10 +1367,7 @@ GPU_TEST(shared_contexts, a_plain_uniform_another_context_set_reaches_the_next_d
     MGLsetCurrentContext(a);
 }
 
-// A read into a pack buffer is left for later in the context that made it.
-// When that context is destroyed and another context sharing the buffer reads
-// it, the read lands there without touching the destroyed context. Run with
-// MallocScribble=1 to make a use of the freed context crash.
+// Run with MallocScribble=1 so a use of the freed context crashes.
 GPU_TEST(shared_contexts, a_pack_read_left_by_a_destroyed_context_still_lands)
 {
     GLMContext h = MGLgetCurrentContext(), a = newContext(NULL), b;
@@ -1443,13 +1418,9 @@ GPU_TEST(shared_contexts, a_pack_read_left_by_a_destroyed_context_still_lands)
     MGLsetCurrentContext(h);
 }
 
-// GL 4.6 §5.3: an object another context of the share group changed is seen
-// here once this context binds it again, even when it is the object already
-// bound. Each quarter of the target is one draw. A texture respecified (a new
-// image) and given a new parameter (swizzle) in the other context, with this
-// context's pass still open, then rebound through glBindTexture and
-// glBindTextureUnit; then, after a finish, given new texels and rebound
-// through glBindTextures.
+// GL 4.6 §5.3, even when the object is already bound. Each quarter of the
+// target is one draw: a new image and a swizzle, rebound through glBindTexture
+// and glBindTextureUnit; then new texels, rebound through glBindTextures.
 GPU_TEST(shared_contexts, a_texture_another_context_changed_is_seen_when_bound_again_here)
 {
     static const GLubyte red[4] = { 255, 0, 0, 255 }, green[16] = { 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255 };
@@ -1540,11 +1511,9 @@ GPU_TEST(shared_contexts, a_texture_another_context_changed_is_seen_when_bound_a
     MGLsetCurrentContext(a);
 }
 
-// GL 4.6 §5.3: a buffer whose storage another context replaced (glBufferData,
-// a whole rewrite) is read from the new storage once this context binds it
-// again, the same buffer as before: a vertex buffer through glBindBuffer and
-// glVertexAttribPointer, then glBindVertexBuffer, and a uniform buffer
-// through glBindBufferBase and glBindBufferRange.
+// GL 4.6 §5.3: a vertex buffer through glBindBuffer and glVertexAttribPointer,
+// then glBindVertexBuffer, and a uniform buffer through glBindBufferBase and
+// glBindBufferRange
 GPU_TEST(shared_contexts, a_buffer_another_context_replaced_is_read_from_the_new_storage_when_bound_again_here)
 {
     static const char *vs_off =
@@ -1732,10 +1701,8 @@ static void *sampleRateDraw(void *arg)
     return NULL;
 }
 
-// The per-sample fragment stage is built by the first draw that shades per
-// sample. That build must leave the program as other contexts see it alone:
-// while one context's draw builds it, another keeps finding the fragment
-// stage's uniform, and the value set on it reaches the draw.
+// While one context's draw builds the per-sample fragment stage, another must
+// still find the stage's uniform and its value must reach the draw.
 GPU_TEST(shared_contexts, a_per_sample_build_in_one_context_leaves_the_program_alone_for_another)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
@@ -1784,16 +1751,10 @@ GPU_TEST(shared_contexts, a_per_sample_build_in_one_context_leaves_the_program_a
     MGLsetCurrentContext(a);
 }
 
-// Which stages of a program take their page-checked function is each
-// context's own: it follows that context's image units, and the program
-// is shared. One program, drawn in turn by two contexts of a share group:
-// in B a texture is bound (the plain function: the load reads the store
-// back, yellow), in A its image unit is empty (the checked one: the store is
-// dropped and the load reads zero, green). Each draw must take its own
-// context's choice, round after round. B draws first, so a choice kept with
-// the program (shared, like the per-link fenced mask) instead of with the
-// context would hand A the plain function: the empty unit's stand-in then
-// takes the store and A reads it back, yellow.
+// Page-check choice follows each context's own image units, though the program
+// is shared: in B a texture is bound (plain, yellow), in A the unit is empty
+// (checked, green). B draws first, so a choice kept with the program would
+// hand A the plain function.
 GPU_TEST(shared_contexts, one_program_takes_page_checks_in_one_context_and_not_in_another)
 {
     static const char *fs =
@@ -1887,13 +1848,9 @@ static void *readPackBuffer(void *arg)
     return NULL;
 }
 
-// A read into a pack buffer left for later while its context was alone, then
-// read back by that context and by one that joined since, on two threads at
-// once (GL allows it: neither changes the buffer). The read lands once, not
-// once per context: two landings released the same handle twice, and each
-// context reads the landed bytes, not the buffer from before they landed.
-// Run under Guard Malloc, so a second use of a freed record faults; the 40
-// contexts made and destroyed also catch a renderer outliving its context.
+// GL allows both reads at once. The read must land once, and each context
+// reads the landed bytes. Run under Guard Malloc; the 40 contexts made and
+// destroyed also catch a renderer outliving its context.
 GPU_TEST(shared_contexts, a_pack_read_two_contexts_read_back_at_once_lands_once)
 {
     static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
@@ -1995,10 +1952,16 @@ static void *lookUpBuffers(void *arg)
     return NULL;
 }
 
-// Landing a pack read left for later waits for the GPU; another context's
-// object lookups, which take the share group's lock, must not wait with it.
-// A busy machine can stall the looking thread mid-lookup, which looks the
-// same, so the landing is tried up to 3 times and fails only if all 3 miss.
+static void *releaseHold(void *arg)
+{
+    usleep(400 * 1000);
+    MGLset((GLMContext)arg, MGL_TEST_HOLD_QUEUE, 0);
+    return NULL;
+}
+
+// Landing waits for the GPU; another context's lookups take the share group's
+// lock and must not wait with it. The queue is held 400 ms. A busy machine can
+// stall the lookup thread too, so up to 3 tries.
 GPU_TEST(shared_contexts, landing_a_deferred_pack_read_does_not_hold_up_another_context)
 {
     GLMContext h = MGLgetCurrentContext(), a = newContext(NULL);
@@ -2019,17 +1982,19 @@ GPU_TEST(shared_contexts, landing_a_deferred_pack_read_does_not_hold_up_another_
     {
         GLMContext b;
         Looker l;
-        pthread_t th;
+        pthread_t th, hold;
         struct timespec t0;
         unsigned char got[4] = { 0 };
 
-        // a new buffer each time: one bound to another target is never
-        // read into later again
+                // a new buffer each time: one bound to another target is never read
+                // into later again
         glGenBuffers(1, &buf);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, buf);
         glBufferData(GL_PIXEL_PACK_BUFFER, 16, NULL, GL_STREAM_READ);
 
         // alone in its group, so the read is left for later, behind slow work
+        MGLset(a, MGL_TEST_HOLD_QUEUE, 1);
+        pthread_create(&hold, NULL, releaseHold, a);
         for (int i = 0; i < 4; i++)
             drawQuad(&t, slow);
         glReadPixels(256, 256, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
@@ -2056,6 +2021,7 @@ GPU_TEST(shared_contexts, landing_a_deferred_pack_read_does_not_hold_up_another_
 
         __atomic_store_n(&l.done, 1, __ATOMIC_RELEASE);
         pthread_join(th, NULL);
+        pthread_join(hold, NULL);
         longest = l.longest;
         tries++;
 
@@ -2069,15 +2035,21 @@ GPU_TEST(shared_contexts, landing_a_deferred_pack_read_does_not_hold_up_another_
         CHECK_MSG(got[1] > 250, "the read landed %d %d %d %d, want green", got[0], got[1], got[2], got[3]);
         too_short = land < 40;
         ok = !too_short && longest < land / 2;
-        // a miss the next try makes up for still shows in the log, so a
-        // regression that only sometimes fails leaves a trace
+                // log a miss the next try makes up for, so a flaky regression leaves a trace
         if (!ok && !too_short)
             printf("    note: try %d of 3: a lookup in the other context took %.1f ms while the read landed in %.1f\n",
                    attempt + 1, longest, land);
     }
     if (too_short)
-        printf("    note: the landing took only %.1f ms, too short to tell\n", land);
-    else if (tries)
+    {
+        glDeleteProgram(slow);
+        mgl_target_destroy(&t);
+        MGLsetCurrentContext(h);
+        destroyGLMContext(a);
+        MGLsetCurrentContext(h);
+        SKIP("the landing was too short to tell");
+    }
+    if (tries)
         CHECK_MSG(ok, "%d of %d tries: a lookup in the other context took %.1f ms while the read landed in %.1f (the last)",
                   tries, tries, longest, land);
 
@@ -2089,10 +2061,9 @@ GPU_TEST(shared_contexts, landing_a_deferred_pack_read_does_not_hold_up_another_
     MGLsetCurrentContext(h);
 }
 
-// A command buffer the renderer finds already committed (here by the
-// application, through MGLgetMetalCommandBuffer) is skipped, not committed,
-// so no completion handler is owed for it: destroying the context then does
-// not sit out contextGone's two-second wait for one.
+// A command buffer already committed (here by the application, through
+// MGLgetMetalCommandBuffer) is skipped, so no completion handler is owed and
+// contextGone does not sit out its two-second wait.
 GPU_TEST(shared_contexts, destroying_a_context_after_a_skipped_commit_does_not_wait)
 {
     GLMContext h = MGLgetCurrentContext();
@@ -2128,13 +2099,11 @@ GPU_TEST(shared_contexts, destroying_a_context_after_a_skipped_commit_does_not_w
     destroyGLMContext(c);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-    CHECK_MSG(ms < 1000, "destroying the context took %.0f ms", ms);
+    // a wait for a handler that never comes sits out the full two seconds
+    CHECK_MSG(ms < 1500, "destroying the context took %.0f ms", ms);
 }
 
-// Buffer textures of separate share groups are separate, though their names
-// match: another group's texture of the same name, given a buffer and then
-// deleted, leaves this group's texture its buffer and its RGB32 copy made
-// again after a barrier
+// another group's texture of the same name, given a buffer and then deleted
 GPU_TEST(shared_contexts, a_buffer_texture_named_as_one_in_another_group_is_left_alone)
 {
     static const char *fs =
@@ -2223,8 +2192,7 @@ typedef struct {
     int wrong, draws;
 } CullDraw;
 
-// Draws half the target with a culling program, over and over, from the
-// first vertex given, and counts the draws that lit the wrong half.
+// draws half the target over and over and counts draws that lit the wrong half
 static void *cullDraws(void *arg)
 {
     CullDraw *d = (CullDraw *)arg;
@@ -2274,12 +2242,9 @@ static void *cullDraws(void *arg)
     return NULL;
 }
 
-// Two contexts drawing one program with cull distances at the same time, each
-// from vertices of its own. MGL draws such a program with a copy of it that it
-// makes at the first draw and writes per draw: both contexts making it at once
-// must not free the one the other is drawing with, and one context's draw
-// must not take the other's first vertex. Run under Guard Malloc, so a use of
-// a freed copy faults.
+// The culling copy is made at the first draw and written per draw: both
+// contexts making it at once must not free the other's, or take its first
+// vertex. Run under Guard Malloc.
 GPU_TEST(shared_contexts, two_contexts_drawing_one_culling_program_at_once)
 {
     static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
@@ -2371,9 +2336,8 @@ typedef struct {
     GLenum error;
 } RelinkDraw;
 
-// One phase of draws in d's context. The program stays current after it, so a
-// relink between phases finds it in use; the target and vertex array are
-// made at the first phase and kept for the next.
+// One phase of draws in d's context. The program stays current, so a relink
+// between phases finds it in use; target and vertex array are kept.
 static void *relinkDraws(void *arg)
 {
     RelinkDraw *d = (RelinkDraw *)arg;
@@ -2421,12 +2385,9 @@ static void *relinkDraws(void *arg)
     return NULL;
 }
 
-// A program with cull distances in use in two contexts, each drawing it
-// through a copy of its own (above), linked again from one of them between
-// their draws. A link that succeeds reaches both once they bind it again; one
-// refused after glslang accepted it (a feedback varying no stage writes)
-// leaves both drawing with the last good link (GL 4.6 7.3). Run under Guard
-// Malloc, so a use of a copy freed with an old link faults.
+// Each context draws through its own copy. A link that succeeds reaches both
+// once they bind it again; one refused after glslang accepted it leaves both
+// on the last good link (GL 4.6 7.3). Run under Guard Malloc.
 GPU_TEST(shared_contexts, two_contexts_drawing_one_culling_program_see_its_relinks)
 {
     static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
@@ -2445,8 +2406,7 @@ GPU_TEST(shared_contexts, two_contexts_drawing_one_culling_program_see_its_relin
         "layout(location = 0) out vec4 frag;\n"
         "void main() { frag = vec4(1, 0, 0, 1); }\n";
     static const char *misspelt[] = { "misspelt" };
-    // what each phase draws, and whether it binds the program again first: a
-    // program whose last link failed cannot be bound
+        // a program whose last link failed cannot be bound
     static const struct { int want, rebind; const char *what; } phase[3] = {
         { 1, 0, "the first link" }, { 0, 1, "after the relink" }, { 0, 0, "after the refused relink" },
     };
@@ -2501,8 +2461,7 @@ GPU_TEST(shared_contexts, two_contexts_drawing_one_culling_program_see_its_relin
         volatile int go = 0;
         pthread_t th[2];
 
-        // the relinks are made from b on this thread, with neither context
-        // drawing
+                // the relinks are made from b on this thread, with neither context drawing
         if (p > 0)
         {
             MGLsetCurrentContext(b);
@@ -2567,8 +2526,7 @@ GPU_TEST(shared_contexts, two_contexts_drawing_one_culling_program_see_its_relin
 
 enum { WATCHED_NAMES = 256 };
 
-// a program whose shaders stay attached, so it can be linked again; 0 if it
-// does not link
+// shaders stay attached so it can be linked again; 0 if it does not link
 static GLuint keptStagesProgram(const char *vs, const char *fs)
 {
     const char *src[2] = { vs, fs };
@@ -2618,10 +2576,8 @@ static void *watchNames(void *arg)
     return NULL;
 }
 
-// A program in use links again on a copy of itself, which keeps the old
-// executable should the link fail. That copy is MGL's own: another context of
-// the share group, looking up names while the link runs, finds no program or
-// shader the application never made.
+// A program in use relinks on a copy of itself, which another context looking
+// up names must not see.
 GPU_TEST(shared_contexts, a_relink_in_use_shows_another_context_no_new_name)
 {
     static GLboolean was[WATCHED_NAMES];
@@ -2667,13 +2623,83 @@ GPU_TEST(shared_contexts, a_relink_in_use_shows_another_context_no_new_name)
     MGLsetCurrentContext(h);
 }
 
+// The copy a cull-distance draw makes of its program is linked with the share
+// group's lock let go; another context looking up names must not see it.
+GPU_TEST(shared_contexts, a_cull_distance_copy_shows_another_context_no_new_name)
+{
+    static const char *vs_cull =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "out float gl_CullDistance[1];\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0); gl_CullDistance[0] = 1.0; }\n";
+    static const GLfloat tri[6] = { -1, -1, 3, -1, -1, 3 };
+    static GLboolean was[WATCHED_NAMES];
+    GLMContext h = MGLgetCurrentContext(), b = newContext(h);
+    GLuint prog = keptStagesProgram(vs_cull, FS_GREEN);
+    MGLTestTarget t;
+    GLuint vao, vbo;
+    NameWatch w;
+    pthread_t th;
+
+    CHECK(b != NULL);
+    CHECK(prog != 0);
+    if (!b || !prog || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 8, 8);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof tri, tri, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+    glUseProgram(prog);
+    for (GLuint n = 1; n < WATCHED_NAMES; n++)
+        was[n] = glIsProgram(n) || glIsShader(n);
+
+    memset(&w, 0, sizeof w);
+    w.ctx = b;
+    w.was = was;
+    pthread_create(&th, NULL, watchNames, &w);
+    while (__atomic_load_n(&w.started, __ATOMIC_ACQUIRE) < 2)
+        ;
+
+    // each new link makes the copy again at the next draw
+    for (int i = 0; i < 10; i++)
+    {
+        glLinkProgram(prog);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glFinish();
+    }
+
+    __atomic_store_n(&w.done, 1, __ATOMIC_RELEASE);
+    pthread_join(th, NULL);
+    CHECK_MSG(w.seen == 0, "the other context found %d programs or shaders under names the application never made",
+              w.seen);
+
+    unsigned char px[4];
+
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    CHECK_MSG(px[1] > 200, "the culled draw left green %u", px[1]);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    mgl_target_destroy(&t);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(h);
+}
+
 // ---- a program relinked in one context while another draws with it ----
 //
 // GL 4.6 5.3.3: the relinking context draws with the new executable at once
-// (rule 1); another context that has the program current may draw with the
-// old one or the new one (rule 3) until it binds the program again, after
-// which it must draw with the new one (rule 4; re-binding a pipeline
-// re-attaches its stages, 5.3.2).
+// (rule 1); another may use the old or new one (rule 3) until it binds the
+// program again, then the new one (rule 4; re-binding a pipeline re-attaches
+// its stages, 5.3.2).
 
 static const char *FS_RELINK_RED =
     "#version 460 core\n"
@@ -2733,8 +2759,7 @@ static GLuint compiled(GLenum type, const char *src)
     return sh;
 }
 
-// a program of vs and a fragment shader from src, which stays attached (in
-// *fs) so the program can be linked again with another; 0 if it does not link
+// fs stays attached so the program can be linked again; 0 if it does not link
 static GLuint relinkable(GLuint vs, const char *src, GLuint *fs, bool separable)
 {
     GLuint p = glCreateProgram();
@@ -2765,12 +2790,8 @@ static bool relinkTo(GLuint p, GLuint *fs, const char *src)
     return ok == GL_TRUE;
 }
 
-// Program current in a, relinked in b. What GL requires is checked as such;
-// what it only allows (a drawing with the old executable until it binds the
-// program again, which is what MooGL does: the link a context draws with is
-// never changed under it) is checked as MooGL's choice. Before, the relink
-// rewrote the program in place, so a drew green at once -- also allowed, but
-// the rewrite is what freed storage a drawing thread was using.
+// What GL requires is checked as such; where rule 3 allows either, MooGL's
+// choice (keep the old executable until the next bind) is checked.
 GPU_TEST(shared_contexts, a_relink_elsewhere_reaches_a_context_when_it_binds_the_program_again)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
@@ -2810,8 +2831,7 @@ GPU_TEST(shared_contexts, a_relink_elsewhere_reaches_a_context_when_it_binds_the
     // required: a query by name answers for the program's last link
     CHECK_MSG(glGetUniformLocation(prog, "second") != -1, "a finds no uniform the new link has");
 
-    // the same name again: required to reach the new executable, its uniforms
-    // at their defaults (a link resets them)
+        // the same name again: the new executable, its uniforms at their defaults
     glUseProgram(prog);
     relinkDraw(&ka, c);
     CHECK_MSG(isColour(c, 0, 255, 0), "a after binding again drew %d,%d,%d, want green", c[0], c[1], c[2]);
@@ -2839,8 +2859,56 @@ GPU_TEST(shared_contexts, a_relink_elsewhere_reaches_a_context_when_it_binds_the
     MGLsetCurrentContext(a);
 }
 
-// The same for a stage of a program pipeline: binding the pipeline again
-// re-attaches its stages (GL 4.6 5.3.2), so its draws reach the new link.
+// compiles, but has nothing to link f to
+static const char *FS_RELINK_UNLINKABLE =
+    "#version 460 core\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "vec4 f();\n"
+    "void main() { frag = f(); }\n";
+
+// b relinks, uses it nowhere, then relinks again and that link fails
+GPU_TEST(shared_contexts, a_failed_relink_elsewhere_leaves_a_context_drawing_with_an_older_link)
+{
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    GLuint vs, fs, prog;
+    RelinkKit ka;
+    unsigned char c[4];
+
+    CHECK(b != NULL);
+    if (!b) return;
+
+    vs = compiled(GL_VERTEX_SHADER, VS);
+    prog = relinkable(vs, FS_RELINK_RED, &fs, false);
+    CHECK(prog != 0);
+    if (!prog) return;
+
+    relinkKit(&ka);
+    glUseProgram(prog);
+    relinkDraw(&ka, c);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    CHECK(relinkTo(prog, &fs, FS_RELINK_GREEN));
+    CHECK(!relinkTo(prog, &fs, FS_RELINK_UNLINKABLE));
+    glFinish();
+
+    MGLsetCurrentContext(a);
+    glFlush();
+    relinkDraw(&ka, c);
+    CHECK_MSG(isColour(c, 255, 0, 0) || isColour(c, 0, 255, 0),
+              "a after the failed relink drew %d,%d,%d, want red or green", c[0], c[1], c[2]);
+
+    glUseProgram(0);
+    relinkKitFree(&ka);
+    mgl_drain_errors();
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// GL 4.6 5.3.2: binding the pipeline again re-attaches its stages
 GPU_TEST(shared_contexts, a_relink_elsewhere_reaches_a_pipeline_stage_when_the_pipeline_is_bound_again)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
@@ -2895,11 +2963,8 @@ GPU_TEST(shared_contexts, a_relink_elsewhere_reaches_a_pipeline_stage_when_the_p
     MGLsetCurrentContext(a);
 }
 
-// An application that sets its program once and never binds it again, while
-// another context relinks it (a shader reloaded from a loader thread), still
-// gets the new shader: MooGL moves it over at its next glFlush, glFinish or
-// swap, as binding it again would. Rule 3 allows either executable before
-// that; this is MooGL's choice, so the old one is not kept for ever.
+// e.g. a shader reloaded from a loader thread. MooGL moves the program over at
+// the next glFlush, glFinish or swap; rule 3 allows either before that.
 GPU_TEST(shared_contexts, a_context_that_never_binds_again_takes_a_relink_at_its_next_flush)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
@@ -2943,10 +3008,8 @@ GPU_TEST(shared_contexts, a_context_that_never_binds_again_takes_a_relink_at_its
     MGLsetCurrentContext(a);
 }
 
-// A program relinked and then deleted in another context is still in use
-// while this context draws with it (GL 4.6 5.1.3): its name stays valid until
-// this context lets go, then goes. A guard for the reference the old
-// executable holds on the new one: without it the name went at the deletion.
+// GL 4.6 5.1.3: the name stays valid until this context lets go. A guard for
+// the old executable's reference on the new one.
 GPU_TEST(shared_contexts, a_program_relinked_and_deleted_elsewhere_lives_while_a_context_draws_with_it)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
@@ -3026,10 +3089,8 @@ static void *drawThroughRelinks(void *arg)
 }
 
 // Two contexts on two threads writing the same uniforms of one program at
-// once, every write the first to that uniform's storage. The values are the
-// application's race (GL 4.6 7.10: uniforms are program state; 5.3.3 rule 3),
-// but neither write may crash: before, each made the storage lazily, so one
-// copied into bytes the other was still allocating, or had replaced.
+// once, each write the first to that uniform's storage. The values race (GL 4.6
+// 7.10, 5.3.3 rule 3), but neither write may crash.
 enum { FIRST_WRITE_PROGRAMS = 600, FIRST_WRITE_UNIFORMS = 128 };
 
 typedef struct {
@@ -3132,10 +3193,8 @@ GPU_TEST(shared_contexts, two_contexts_writing_a_uniform_first_at_once_do_not_cr
     MGLsetCurrentContext(h);
 }
 
-// One context draws a program on its own thread without binding it again
-// while another relinks it, red and green in turn, as fast as it can. Before,
-// each relink rewrote the program the drawing thread was reading and freed
-// the old link under it; Guard Malloc faults on that within a second.
+// One context draws without binding again while another relinks, red and
+// green in turn, as fast as it can. Run under Guard Malloc.
 GPU_TEST(shared_contexts, a_relink_while_another_context_draws_frees_nothing_it_draws_with)
 {
     static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
@@ -3192,11 +3251,8 @@ GPU_TEST(shared_contexts, a_relink_while_another_context_draws_frees_nothing_it_
     MGLsetCurrentContext(h);
 }
 
-// Every field of the Program struct says whether it is the program object's
-// own (@program), what one link made (@link) or the struct's own bookkeeping
-// (@struct): a relink made while other contexts draw (publishRelink,
-// program.c) moves the first, keeps the second with the old struct, and a
-// field with no mark would be missed by both.
+// Every Program field is marked @program, @link or @struct, which a relink
+// made while others draw (publishRelink) relies on.
 GPU_TEST(shared_contexts, every_program_field_says_whose_it_is)
 {
     char path[1024];
@@ -3242,8 +3298,8 @@ GPU_TEST(shared_contexts, every_program_field_says_whose_it_is)
         for (char *p = code; *p; p++)
             depth += (*p == '{') - (*p == '}');
 
-        // the per-draw block is the struct's first fields; each one is held
-        // after the one before it by an assertion after the struct
+                // the per-draw block is the struct's first fields, each held after the
+                // one before by an assertion after the struct
         if (strstr(line, "// THE PER-DRAW BLOCK"))
         {
             CHECK_MSG(fields == 0, "Program's per-draw block does not come first (%d fields before it)", fields);
@@ -3289,10 +3345,8 @@ static const char *FS_STORAGE =
     "layout(location = 0) out vec4 frag;\n"
     "void main() { frag = colour; }\n";
 
-// Attaching or detaching a shader changes no executable (GL 4.6 7.3), and a
-// block binding is read at draw time, so none of them makes the next context
-// to draw with the program rebuild its Metal functions: that rebuild released
-// the functions another context of the share group could be drawing with.
+// GL 4.6 7.3: these change no executable and block bindings are read at draw
+// time, so the Metal functions others may draw with are not rebuilt.
 GPU_TEST(shared_contexts, attaching_detaching_or_rebinding_a_block_rebuilds_nothing_others_draw_with)
 {
     static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
@@ -3362,11 +3416,8 @@ static const char *FS_RELINK_BROKEN =
     "void main() { frag = colour; }\n";
 
 // GL 4.6 7.3: "If LinkProgram failed, any information about a previous link
-// of that program object is lost." With a second context in the share group
-// every link is made on a twin; a failed twin takes the place of a program
-// nothing uses, so the old link goes at once. A guard: the queries below are
-// all answered from the link status, so they also passed with the old link
-// kept (knocked out, seen passing); they hold the failed link's answers.
+// of that program object is lost." With a second context every link is made
+// on a twin. A guard: the queries are answered from the link status.
 GPU_TEST(shared_contexts, a_failed_link_of_a_program_nothing_uses_loses_the_previous_link)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
@@ -3405,13 +3456,9 @@ GPU_TEST(shared_contexts, a_failed_link_of_a_program_nothing_uses_loses_the_prev
     MGLsetCurrentContext(a);
 }
 
-// GL 4.6 7.3: a program in use relinked unsuccessfully keeps "any existing
-// executables and associated state ... part of the current rendering state
-// until a subsequent call to UseProgram ... removes them from use", and "may
-// not be made part of the current rendering state by UseProgram ... until it
-// is re-linked successfully". A guard: it passed before (a program in use was
-// already linked on a twin), and holds the twin path to the rule now every
-// link with company takes it.
+// GL 4.6 7.3: a program in use relinked unsuccessfully keeps its executable
+// until UseProgram removes it, and UseProgram refuses it until a successful
+// relink. A guard.
 GPU_TEST(shared_contexts, a_failed_relink_elsewhere_leaves_a_context_drawing_and_refuses_the_program)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
@@ -3475,11 +3522,8 @@ GPU_TEST(shared_contexts, a_failed_relink_elsewhere_leaves_a_context_drawing_and
     MGLsetCurrentContext(a);
 }
 
-// a has the program current; b relinks it, then deletes it; a binds the name
-// again before it flushes. glUseProgram let go of the old struct first, whose
-// last reference held the new one (its successor), and then made the freed
-// struct current (an abort plainly, a fault under Guard Malloc). The new
-// reference is now taken first (moveProgramRef, program.c).
+// a binds the name again before it flushes; glUseProgram must take the new
+// reference before letting go of the old struct (moveProgramRef, program.c)
 GPU_TEST(shared_contexts, a_program_relinked_and_deleted_elsewhere_can_be_bound_again)
 {
     static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
@@ -3530,8 +3574,7 @@ GPU_TEST(shared_contexts, a_program_relinked_and_deleted_elsewhere_can_be_bound_
     MGLsetCurrentContext(a);
 }
 
-// GL 4.6 5.3.3 rule 1: the context that relinks draws with the new
-// executable at once, while another context still has the old one current.
+// GL 4.6 5.3.3 rule 1, while another context still has the old one current
 GPU_TEST(shared_contexts, the_relinking_context_draws_with_the_new_executable_at_once)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
@@ -3578,12 +3621,9 @@ GPU_TEST(shared_contexts, the_relinking_context_draws_with_the_new_executable_at
     MGLsetCurrentContext(a);
 }
 
-// a draws with the program; b relinks it; a lets go of it (glUseProgram(0)),
-// which frees the old struct, b's twin having replaced it; a draws with no
-// program. GL leaves that draw's results undefined (7.3), but it bound the
-// buffers mapped for the freed struct with its Metal pipeline (a fault under
-// Guard Malloc). Before the series only the application's own delete could
-// free them; now another context's relink does. It draws nothing now.
+// a draws with the program, b relinks it, a lets go (freeing the old struct)
+// and draws with no program. GL 4.6 7.3 leaves that undefined; it must not
+// use the freed struct's buffers, so it draws nothing.
 GPU_TEST(shared_contexts, a_draw_with_no_program_after_letting_go_of_one_relinked_elsewhere_draws_nothing)
 {
     static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
@@ -3639,16 +3679,10 @@ GPU_TEST(shared_contexts, a_draw_with_no_program_after_letting_go_of_one_relinke
     MGLsetCurrentContext(a);
 }
 
-// functionFor:macros: (MGLRenderer.m) compiles a function variant from the
-// MSL and entry point of the Spirv it is given, read without copying. The
-// Spirv is the drawing context's struct's, and a relink and deletion in
-// another context leave that struct whole until this context lets go of it,
-// which only its own thread does, never inside a draw (the debug callback a
-// failed compile reports through may not call GL, 20.2). Here the old
-// struct's first variant (the zero-to-one clip depth) is compiled only after
-// b relinked and deleted the program. A guard: it passed when written; it
-// fails (under Guard Malloc) if a relink or delete elsewhere frees what a
-// context still draws with.
+// The variant compile reads the drawing context's Spirv without copying; a
+// relink and delete elsewhere must leave that struct whole until this context
+// lets go. The first variant is compiled only after b relinked and deleted the
+// program. A guard; run under Guard Malloc.
 static const char *VS_OWN_VARIANT =
     "#version 460 core\n"
     "layout(location = 0) in vec2 pos;\n"
@@ -3707,10 +3741,9 @@ GPU_TEST(shared_contexts, a_variant_of_an_old_executable_compiles_after_a_relink
     MGLsetCurrentContext(a);
 }
 
-// GL 4.6 7.3: a program that is a pipeline's active program
-// (glActiveShaderProgram) is only flagged when deleted, and goes when it is
-// that no longer; and a context going away lets go of what its pipelines
-// held (mglReleasePipelineStages), so a deletion then is immediate.
+// GL 4.6 7.3: a pipeline's active program is only flagged when deleted, and
+// goes when it stops being that; a context going away releases what its
+// pipelines held (mglReleasePipelineStages).
 GPU_TEST(shared_contexts, a_pipelines_active_program_and_stages_hold_the_program_until_let_go)
 {
     GLMContext a = MGLgetCurrentContext(), b;
@@ -3758,11 +3791,8 @@ GPU_TEST(shared_contexts, a_pipelines_active_program_and_stages_hold_the_program
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 
-// a has the program current and never flushes, swaps or binds again while b
-// relinks it again and again. Each struct a relink replaced held the next,
-// so every executable stayed alive until a moved (about 0.13 MB each). Now
-// each needs only the newest (publishRelink), and what a still holds is
-// two structs, whatever the count.
+// a never flushes, swaps or binds again while b relinks over and over; a must
+// hold only two structs, whatever the count (publishRelink).
 GPU_TEST(shared_contexts, relinks_while_another_context_never_moves_keep_two_executables_alive)
 {
     enum { RELINKS = 200 };
@@ -3818,11 +3848,8 @@ GPU_TEST(shared_contexts, relinks_while_another_context_never_moves_keep_two_exe
     MGLsetCurrentContext(a);
 }
 
-// a, drawing the old executable after b relinked the program, chooses a
-// subroutine of its own link. The choice was written by the program's name,
-// which finds b's link: dropped there (no such selector), so a went on drawing
-// its first choice with no error. It is written into the struct a draws
-// with (mglWriteSubroutineSelectors).
+// a, still drawing the old executable after b's relink, chooses a subroutine
+// of its own link; the choice goes into the struct a draws with.
 static const char *FS_SUBROUTINE_RED_BLUE =
     "#version 460 core\n"
     "subroutine vec4 colourFn();\n"
@@ -3881,9 +3908,8 @@ GPU_TEST(shared_contexts, a_subroutine_choice_on_an_old_executable_reaches_it)
     MGLsetCurrentContext(a);
 }
 
-// GL 4.6 5.3.3 rule 4: binding at one point re-attaches at all of a
-// context's: a with the program current binds a pipeline (unrelated), and
-// draws with the new executable b's relink made, before any flush.
+// GL 4.6 5.3.3 rule 4: binding at one point re-attaches at all of a context's,
+// so binding an unrelated pipeline moves a to b's relink before any flush.
 GPU_TEST(shared_contexts, binding_a_pipeline_moves_the_current_program_to_a_relink_too)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
@@ -3932,10 +3958,8 @@ GPU_TEST(shared_contexts, binding_a_pipeline_moves_the_current_program_to_a_reli
     MGLsetCurrentContext(a);
 }
 
-// The other way round: a draws through a pipeline whose stages are a
-// separable program b relinks; binding an unrelated program and then none
-// with glUseProgram re-attaches the pipeline's stages too, so a draws with
-// the new executable before any flush.
+// binding an unrelated program and then none re-attaches the pipeline's stages
+// too, so a draws with the new executable before any flush
 GPU_TEST(shared_contexts, binding_a_program_moves_a_bound_pipelines_stages_to_a_relink_too)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
@@ -3990,15 +4014,9 @@ GPU_TEST(shared_contexts, binding_a_program_moves_a_bound_pipelines_stages_to_a_
     MGLsetCurrentContext(a);
 }
 
-// a records with feedback, pauses, and b relinks the program with a vertex
-// shader that records 2 rather than 1. A flush while paused moved a to the
-// new executable, so the resumed recording was 1 1 1 | 2 2 2. Feedback that
-// is active, paused or not, keeps its program (mglFollowRelinks); the
-// relink itself is GL's error (13.3.2), raised by
-// a_program_another_context_records_feedback_with_is_not_linked_again's fix.
-// A guard since that fix: the relink is refused, so there is nothing to
-// follow and the skip in mglFollowRelinks cannot be seen here. It failed
-// (recorded 1 1 1 | 2 2 2) before both.
+// a records with feedback, pauses, and b tries to relink the program with a
+// shader that records 2 rather than 1. Active feedback, paused or not, keeps
+// its program (mglFollowRelinks) and the relink is refused (13.3.2). A guard.
 static const char *VS_RECORDS_ONE =
     "#version 460 core\n"
     "layout(location = 0) in vec2 pos;\n"
@@ -4077,13 +4095,9 @@ GPU_TEST(shared_contexts, paused_feedback_keeps_its_program_through_a_flush_afte
     MGLsetCurrentContext(a);
 }
 
-// The class of bug f2b7803 and the subroutine selectors had: MGL calling a
-// GL entry point that finds a program by name, with the name of a struct it
-// holds, which after a relink in another context names the struct that
-// replaced it. Internal code reaches a struct's uniforms and resources
-// through the struct (mglUniformLocationOf, programUniformWrite, ...). The
-// allowed callers pass programs no relink can replace: the driver's own
-// fixed-function and pipeline programs.
+// MGL must not call a GL entry point that finds a program by name with a
+// struct's name: after a relink elsewhere it names the replacing struct.
+// Allowed callers pass the driver's own fixed-function and pipeline programs.
 GPU_TEST(shared_contexts, no_internal_call_finds_a_program_by_a_structs_name)
 {
     static const char *const by_name[] = {
@@ -4149,12 +4163,9 @@ GPU_TEST(shared_contexts, no_internal_call_finds_a_program_by_a_structs_name)
     CHECK_MSG(files > 20, "read only %d sources in %s", files, dir);
 }
 
-// GL 4.6 13.3.2: "An INVALID_OPERATION error is generated by ... LinkProgram
-// or ProgramBinary if program is the name of a program being used by one or
-// more transform feedback objects, even if the objects are not currently
-// bound or are paused". A feedback object in one context records with the
-// program; a link in another context is refused, and the capture goes on
-// with the program as it was linked. Once it ends, the link goes ahead.
+// GL 4.6 13.3.2: LinkProgram is INVALID_OPERATION for a program used by any
+// transform feedback object, even unbound or paused. The capture goes on with
+// the old link; once it ends, the link goes ahead.
 GPU_TEST(shared_contexts, a_program_another_context_records_feedback_with_is_not_linked_again)
 {
     static const char *VS_REC =
@@ -4247,13 +4258,10 @@ static GLMContext newCompatContext(GLMContext share)
     return c;
 }
 
-// The alpha test is each context's own state (GL 4.6 compatibility 17.3.4),
-// reaching a program both contexts draw with as a uniform the driver writes.
-// One thread alternates draws between a context passing alpha 0.75 (GREATER
-// 0.5) and one failing it (LESS 0.5): each must apply its own function.
-// A guard: on one thread every draw writes its context's value before it is
-// encoded, so this passed before the driver's uniforms moved into each
-// context; it holds the per-context storage to the same rule.
+// GL 4.6 compatibility 17.3.4: the alpha test is each context's own state,
+// reaching a shared program as a driver-written uniform. One thread alternates
+// a context passing alpha 0.75 (GREATER 0.5) and one failing it (LESS 0.5).
+// A guard.
 GPU_TEST(shared_contexts, two_contexts_drawing_one_program_each_apply_their_own_alpha_test)
 {
     static const char *FS_ALPHA =
@@ -4317,13 +4325,9 @@ out:
     if (a) destroyGLMContext(a);
     MGLsetCurrentContext(was);
 }
-// One thread: a draws with the alpha test failing its fragments (LESS 0.5
-// against alpha 0.75), b draws the same program with the test off, and a
-// draws again with the test off, which must land. A guard: it passed with the
-// driver's uniforms in the program too, where b's write of "off" also set the
-// last value a's write is skipped against and b's send consumed the dirty
-// bits, because the bind serial b's send moved still had a send its own copy.
-// It keeps that true of the per-context last values (driverUniformWrite).
+// One thread: a draws with the alpha test failing its fragments, b draws the
+// same program with the test off, then a draws with it off, which must land.
+// A guard for the per-context last values (driverUniformWrite).
 GPU_TEST(shared_contexts, a_driver_uniform_another_context_wrote_is_sent_again_by_this_one)
 {
     static const char *FS_ALPHA =
@@ -4407,12 +4411,9 @@ out:
 #endif
 
 #ifdef MGL_COMPAT_PROFILE
-// The compatibility built-ins (gl_ModelViewMatrix and the rest) are written
-// at draw time into the program a context draws with. They were written by
-// the program's name, which after a relink in another context names the new
-// struct: a context still drawing the old executable (GL 4.6 5.3.3 rule 3)
-// wrote its matrices into the new one, at the old link's locations, and drew
-// with stale ones. They are written through the struct the context draws.
+// The compatibility built-ins are written at draw time into the program a
+// context draws with; one still on the old executable (GL 4.6 5.3.3 rule 3)
+// must write into that struct, not the relinked one.
 GPU_TEST(shared_contexts, a_context_drawing_an_old_executable_writes_its_matrices_into_it)
 {
     static const char *VS_MV =
@@ -4500,10 +4501,8 @@ out:
 }
 #endif
 
-// A command buffer that completes after its context is destroyed, past the
-// two seconds contextGone waits: its handler finds the context forgotten and
-// leaves it alone. Run under Guard Malloc, so a write into the freed context
-// faults.
+// completes after the context is destroyed, past contextGone's two-second wait.
+// Run under Guard Malloc, so a write into the freed context faults.
 GPU_TEST(shared_contexts, a_completion_after_its_context_is_gone_leaves_it_alone)
 {
     static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };

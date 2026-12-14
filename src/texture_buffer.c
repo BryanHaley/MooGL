@@ -91,8 +91,7 @@ typedef struct BufferTextureBinding_t {
 
 static BufferTextureBinding s_buf_tex_bindings[MAX_BUFFER_TEXTURE_BINDINGS];
 
-// texture names are per share group: two groups' textures of one name are
-// different textures
+// texture names are per share group
 static BufferTextureBinding *find_buf_tex_binding(GLMContext ctx, GLuint texture)
 {
     const void *group = ctx->state.share;
@@ -136,8 +135,8 @@ static bool isRGB32(GLenum f)
     return f == GL_RGB32F || f == GL_RGB32I || f == GL_RGB32UI;
 }
 
-// A binding that ends: an RGB32 one was a view its buffer's copies serve.
-// The buffer is the object it was made on, not whatever now has its name.
+// The buffer is the object the binding was made on, not whatever has its
+// name now.
 static void endBinding(GLMContext ctx, BufferTextureBinding *bt)
 {
     Buffer *b = bt ? bt->counted : NULL;
@@ -148,8 +147,8 @@ static void endBinding(GLMContext ctx, BufferTextureBinding *bt)
         mglUncountCopied(ctx, b);
 }
 
-// A buffer object is being freed: it stops counting, and no view's end
-// reaches it, or a later buffer given its memory or name
+// stops counting, and no view's end reaches it or a later buffer reusing its
+// memory or name
 void mglForgetBufferViews(GLMContext ctx, Buffer *ptr)
 {
     mglUncountCopied(ctx, ptr);
@@ -161,7 +160,6 @@ void mglForgetBufferViews(GLMContext ctx, Buffer *ptr)
     ptr->data.copy_views = 0;
 }
 
-// The share group is going: its texture names go with it
 void mglForgetGroupBufferTextures(const void *group)
 {
     for (int i = 0; i < MAX_BUFFER_TEXTURE_BINDINGS; i++)
@@ -169,9 +167,8 @@ void mglForgetGroupBufferTextures(const void *group)
             memset(&s_buf_tex_bindings[i], 0, sizeof(s_buf_tex_bindings[i]));
 }
 
-// Whether some context of the group has buf where a shader or feedback
-// writes it now: a storage, atomic counter or feedback binding, or an image
-// unit with write access through a buffer texture viewing it
+// whether any context of the group binds buf where a shader or feedback may
+// write it
 static bool bufferWritableNow(GLMContext ctx, Buffer *buf)
 {
     MGLShareGroup *g = ctx->state.share;
@@ -343,9 +340,8 @@ static void tex_buffer_impl(GLMContext ctx, Texture *tex, GLenum internalformat,
         ERROR_RETURN(GL_OUT_OF_MEMORY);
     }
 
-    // the view it had ends, and an RGB32 one starts: the buffer counts for
-    // texel-fetch barriers while it has such views and the GPU may write it,
-    // which for its first view is worked out from the bindings there are now
+    // an RGB32 view counts its buffer for texel-fetch barriers while the GPU may
+    // write it, worked out from the current bindings for the first view
     endBinding(ctx, bt);
     if (isRGB32(internalformat))
     {

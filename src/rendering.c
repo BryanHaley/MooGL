@@ -63,8 +63,8 @@ void mglClear(GLMContext ctx, GLbitfield mask)
     GLbitfield valid = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
 
 #ifdef MGL_COMPAT_CONTEXTS
-    // a compatibility context takes the accumulation buffer's bit; it has no
-    // accumulation buffer, so the bit clears nothing. ES never had the bit.
+    // compatibility contexts accept the accumulation bit but have no accumulation
+    // buffer, so it clears nothing
 #ifdef MGL_OGL_ES
     if (ctx->compat && ctx->es == NULL)
 #else
@@ -88,8 +88,7 @@ void mglClear(GLMContext ctx, GLbitfield mask)
     if (!mglDrawFramebufferComplete(ctx) || mglConditionalRenderSkips(ctx) || ctx->state.caps.rasterizer_discard)
         return;
 
-    // under GL_LEFT or GL_FRONT_AND_BACK the window's pass has both of its
-    // colour buffers, and clears them together
+    // under GL_LEFT or GL_FRONT_AND_BACK both window colour buffers are cleared
     clearMask(ctx, mask);
 }
 
@@ -138,10 +137,9 @@ static GLfloat clearBufferDepth(Framebuffer *fbo, GLfloat d)
 }
 
 // The window's framebuffer has no Framebuffer object behind it, so a
-// glClearBuffer* aimed at it goes the same way glClear does. The renderer
-// takes its values from the glClear* state and uses them before returning
-// (a glClearBuffer is never deferred), so they are lent to it and put back:
-// glClearBuffer* leaves that state alone (GL 4.6 17.4.3.1).
+// glClearBuffer* on it goes the glClear way. The renderer reads the glClear*
+// state before returning, so the values are lent to it and put back
+// (GL 4.6 17.4.3.1).
 static bool clearDefaultFramebuffer(GLMContext ctx, GLenum buffer, GLint drawbuffer, const GLfloat *value)
 {
     GLfloat colour[4];
@@ -170,8 +168,8 @@ static bool clearDefaultFramebuffer(GLMContext ctx, GLenum buffer, GLint drawbuf
             ERROR_RETURN_VALUE(GL_INVALID_ENUM, false);
     }
 
-    // a glClear still waiting on another framebuffer (a DSA call swapped this
-    // one in) is that framebuffer's, and goes there first
+    // a glClear still pending on another framebuffer (swapped in by DSA) goes
+    // there first
     if (ctx->state.clear_bitmask && ctx->state.clear_framebuffer != ctx->state.framebuffer)
         mglApplyClearsFor(ctx, ctx->state.clear_framebuffer);
 
@@ -340,9 +338,8 @@ static bool drawBufferKnown(GLenum b)
     return b >= GL_COLOR_ATTACHMENT0 && b <= GL_COLOR_ATTACHMENT0 + 31;
 }
 
-// Whether the window has the colour buffer b names (GL 4.6 17.4.1, table
-// 17.4): it is mono, so no right buffers, and a single-buffered one has no
-// back buffers. GL_NONE and the names covering a front buffer always exist.
+// GL 4.6 17.4.1: the window is mono, and a single-buffered one has no back
+// buffers. GL_NONE and names covering a front buffer always exist.
 static bool defaultHasBuffer(GLMContext ctx, GLenum b)
 {
     switch (b)
@@ -400,8 +397,8 @@ void mglDrawBuffers(GLMContext ctx, GLsizei n, const GLenum *bufs)
         }
         else
         {
-            // BACK stands for both back buffers, so it only works on its own;
-            // a single-buffered context takes it as the left buffer (17.4.1)
+            // BACK means both back buffers, so it must be alone; a single-buffered
+            // context takes it as the left buffer (17.4.1)
             ERROR_CHECK_RETURN(b != GL_BACK || n == 1, GL_INVALID_OPERATION);
             ERROR_CHECK_RETURN(b == GL_BACK || defaultHasBuffer(ctx, b), GL_INVALID_OPERATION);
         }
@@ -500,8 +497,6 @@ void mglReadBuffer(GLMContext ctx, GLenum buf)
     }
     else
     {
-        // the window has no attachments, no right eye, and no back buffer
-        // when single-buffered
         ERROR_CHECK_RETURN(defaultHasBuffer(ctx, buf), GL_INVALID_OPERATION);
     }
 
@@ -938,8 +933,7 @@ void mglReadPixels(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei heig
 
     Buffer *pack = STATE(buffers[_PIXEL_PACK_BUFFER]);
 
-    // into a pack buffer nothing else can see, the read is recorded now and
-    // its bytes brought in when the buffer is next read
+    // the read is recorded now and its bytes landed when the buffer is next read
     if (pack && mglBufferDefersReads(ctx, pack))
     {
         void *read = ctx->mtl_funcs.mtlReadPixelsBegin(ctx, format, x, y, width, height);
@@ -966,8 +960,8 @@ void mglReadPixels(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei heig
     ctx->mtl_funcs.mtlReadPixels(ctx, pixels, pitch, format, type, x, y, width, height);
     mglReadPixelsFixups(pixels, (GLuint)pitch, format, type, width, height, pixel_size, fixups);
 
-    // the read waited for all earlier work; caches keyed on the contents
-    // still have to see the new bytes
+    // the read waited for the GPU; caches keyed on contents still need to see the
+    // new bytes
     if (pack)
         mglBufferCPUWrote(ctx, pack);
 }

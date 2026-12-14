@@ -108,10 +108,9 @@ void mglCompatEmitVertex(GLMContext ctx, GLfloat x, GLfloat y, GLfloat z, GLfloa
 
 // The order GL makes triangles of a quad, quad strip, polygon or fan in, as
 // vertex numbers. Each triangle starts at GL's provoking vertex, since Metal
-// takes the first: quads keep the last-vertex rule (QUADS_FOLLOW_PROVOKING_-
-// VERTEX_CONVENTION is FALSE), a polygon's is its first, and a fan's follows
-// the convention, first (its second vertex) or last (Table 13.2). Returns how
-// many, or 0 when mode is not one of them.
+// takes the first. Quads keep the last-vertex rule, a polygon uses its first,
+// and a fan follows the convention (Table 13.2). Returns how many, or 0 for
+// other modes.
 static GLsizei triangleOrder(GLenum mode, GLsizei n, bool first, GLuint *out)
 {
     GLsizei k = 0;

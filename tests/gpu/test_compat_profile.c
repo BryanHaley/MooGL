@@ -24,7 +24,6 @@
 
 extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
 
-// A core context, which every build makes
 GPU_TEST(compat_profile, core_context_refuses_legacy_calls)
 {
     mgl_drain_errors();
@@ -62,9 +61,8 @@ GPU_TEST(compat_profile, core_clear_refuses_the_accumulation_buffer_bit)
     CHECK_EQ_UINT(glGetError(), GL_INVALID_VALUE);
 }
 
-// GL 4.6 core E.2.2 took the component counts 1 to 4 off the internal formats,
-// and 8.5 makes an internal format that is none of the valid ones
-// INVALID_VALUE. It was INVALID_OPERATION.
+// GL 4.6 core E.2.2 removed component counts 1 to 4 as internal formats; 8.5
+// makes such a format INVALID_VALUE
 GPU_TEST(compat_profile, core_context_refuses_component_count_internal_formats)
 {
     unsigned char px[16] = {0};
@@ -86,14 +84,9 @@ GPU_TEST(compat_profile, core_context_refuses_component_count_internal_formats)
 }
 
 /*
- * What a core context accepts though GL 4.6 core appendix E.2.2 removed it.
- * Each is deliberate: old programs that make a core context call these and
- * get on with it on other drivers, and the conformance baseline passes with
- * them accepted. docs/ai/core-profile-leniency.md lists them, with the
- * section and the reason, and what making a core context refuse them would
- * take. These tests are guards: they hold today's behaviour, so neither the
- * acceptance nor its removal happens by accident. Changing one is the
- * owner's decision; update that table with it.
+ * What a core context accepts though GL 4.6 core appendix E.2.2 removed it,
+ * for old programs that make a core context and call these anyway. These
+ * tests are guards; changing one is the owner's decision.
  */
 
 // The removed names, by value: the core headers no longer carry them
@@ -110,8 +103,7 @@ extern void glAlphaFunc(GLenum func, GLfloat ref);
 
 static GLMContext core_was;
 
-// A core context of its own: its share group is new, so names bound in it
-// grow no table the rest of the suite uses
+// a core context of its own, so names bound in it grow no shared table
 static GLMContext openCore(void)
 {
     GLMContext c;
@@ -134,9 +126,8 @@ static void closeCore(GLMContext c)
     destroyGLMContext(c);
 }
 
-// The alpha test (E.2.2 "Alpha test"): kept in every context for shipped
-// games, and the fixed-function texture enables ("Texture enables"), which
-// do nothing and read back off
+// The alpha test (E.2.2) is kept for shipped games; the fixed-function texture
+// enables do nothing and read back off.
 GPU_TEST(compat_profile, core_context_keeps_alpha_test_and_texture_enables)
 {
     GLMContext c = openCore();
@@ -181,8 +172,7 @@ GPU_TEST(compat_profile, core_context_keeps_alpha_test_and_texture_enables)
     closeCore(c);
 }
 
-// "Token names and queries" (E.2.2): the removed glGet names answer. The
-// *_BITS ones answer what the bound framebuffer has; they read 0.
+// E.2.2 "Token names and queries": the *_BITS ones read 0
 GPU_TEST(compat_profile, core_context_answers_removed_queries)
 {
     static const GLenum gone[] = {
@@ -227,9 +217,8 @@ GPU_TEST(compat_profile, core_context_answers_removed_queries)
     mgl_target_destroy(&t);
 }
 
-// E.2.1 (wide lines in a forward compatible context) and E.2.2 ("Clamp
-// wrap mode"): taken without an error. A core context draws the line one
-// pixel wide; only a compatibility context draws it wider.
+// E.2.1 and E.2.2 "Clamp wrap mode": taken without an error. A core context
+// still draws the line one pixel wide.
 GPU_TEST(compat_profile, core_context_takes_wide_lines_and_clamp)
 {
     GLMContext c = openCore();
@@ -261,9 +250,7 @@ GPU_TEST(compat_profile, core_context_takes_wide_lines_and_clamp)
     closeCore(c);
 }
 
-// "Legacy pixel formats" (E.2.2): the luminance, alpha and intensity
-// formats are taken as internal and as external formats, and sample as the
-// compatibility profile says
+// E.2.2 "Legacy pixel formats": sampled as the compatibility profile says
 GPU_TEST(compat_profile, core_context_takes_legacy_pixel_formats)
 {
     GLMContext c = openCore();
@@ -317,10 +304,9 @@ GPU_TEST(compat_profile, core_context_takes_legacy_pixel_formats)
     closeCore(c);
 }
 
-// "Application-generated object names" (E.2.2): textures, framebuffers,
-// renderbuffers and indexed buffer bindings take a name no Gen* returned.
-// glBindBuffer, samplers, vertex arrays, pipelines and transform feedback
-// objects refuse one, as core says.
+// E.2.2: textures, framebuffers, renderbuffers and indexed buffer bindings
+// take an ungenerated name; glBindBuffer, samplers, vertex arrays, pipelines
+// and transform feedback objects refuse one, as core says.
 GPU_TEST(compat_profile, core_context_binds_some_names_it_never_generated)
 {
     GLMContext c = openCore();
@@ -354,10 +340,8 @@ GPU_TEST(compat_profile, core_context_binds_some_names_it_never_generated)
     closeCore(c);
 }
 
-// "Shading language 1.10 and 1.20" (E.2.2): compiled as GLSL 3.30 core, so
-// what 1.10 and 1.20 share with it works (attributes, gl_FragColor,
-// gl_FragData). The fixed-function built-ins (gl_Vertex, ftransform,
-// gl_ModelViewMatrix) fail to compile, with a log saying so.
+// E.2.2: GLSL 1.10 and 1.20 compile as 3.30 core, so what they share works.
+// Fixed-function built-ins (gl_Vertex, ftransform, ...) fail with a log.
 GPU_TEST(compat_profile, core_context_compiles_old_glsl_it_can)
 {
     static const char *kept[] = {
@@ -397,8 +381,7 @@ GPU_TEST(compat_profile, core_context_compiles_old_glsl_it_can)
     closeCore(c);
 }
 
-// A compatibility context, which a core-only library (make MGL_NO_COMPAT=1)
-// does not make: it has none of the code these tests reach
+// a core-only library (make MGL_NO_COMPAT=1) makes no compatibility context
 #ifndef MGL_NO_COMPAT_PROFILE
 
 #define W 32
@@ -1178,9 +1161,8 @@ GPU_TEST(compat_profile, old_glsl_reads_the_fixed_function_state)
 
 static GLuint compiled(GLenum type, const char *src);
 
-// A program in use whose relink fails keeps running its old executable (GL
-// 4.6 7.3), and that executable still reads the fixed-function matrices: a
-// program first drawn after the failed relink is fed them
+// GL 4.6 7.3: a failed relink keeps the old executable, which still reads the
+// fixed-function matrices
 GPU_TEST(compat_profile, a_program_first_drawn_after_a_failed_relink_reads_the_matrices)
 {
     MGLTestTarget t;
@@ -1239,7 +1221,7 @@ GPU_TEST(compat_profile, a_program_first_drawn_after_a_failed_relink_reads_the_m
 }
 
 // a full-screen quad of position, texture coordinate and colour at locations
-// 0, 1 and 2, the way a game that set its own attributes up would feed it
+// 0, 1 and 2
 static GLuint attribQuad(void)
 {
     static const GLfloat v[] = {
@@ -1272,8 +1254,7 @@ GPU_TEST(compat_profile, compatibility_context_is_not_forward_compatible)
     if (!c)
         return;
 
-    // a forward-compatible context has none of the deprecated functions, so a
-    // loader that reads this bit (LWJGL does) drops glAlphaFunc and the rest
+        // LWJGL drops glAlphaFunc and the rest when this bit is set
     glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
     CHECK_MSG(!(flags & GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT), "flags 0x%x", flags);
 
@@ -1297,8 +1278,7 @@ GPU_TEST(compat_profile, clear_takes_the_accumulation_buffer_bit)
     if (!c)
         return;
 
-    // there is no accumulation buffer to clear, so its bit is a no-op, but
-    // the other buffers named with it are still cleared
+        // no accumulation buffer, so its bit does nothing, but the others still clear
     mgl_drain_errors();
     glClearColor(0, 0, 1, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT | GL_ACCUM_BUFFER_BIT);
@@ -1315,9 +1295,8 @@ GPU_TEST(compat_profile, glsl_330_may_use_the_old_texture_and_output_names)
     MGLTestTarget t;
     unsigned char bl[4], br[4], tl[4];
     GLMContext c = openCompat(&t);
-    // the shape of Project Zomboid's default shader: a 3.30 shader with no
-    // profile, which a compatibility context's drivers take with texture2D,
-    // its bias argument and gl_FragColor
+        // like Project Zomboid's default shader: 3.30 with no profile, using
+        // texture2D, its bias argument and gl_FragColor
     static const char *vs =
         "#version 330\n"
         "layout (location = 0) in vec2 vPos;\n"
@@ -1386,8 +1365,8 @@ GPU_TEST(compat_profile, glsl_150_core_may_use_texture2D)
 {
     MGLTestTarget t;
     GLMContext c = openCompat(&t);
-    // the shape of Project Zomboid's world shader; Mesa takes the old lookup
-    // functions below GLSL 4.20 whatever profile the shader names
+        // like Project Zomboid's world shader; Mesa takes the old lookups below
+        // GLSL 4.20 whatever the profile
     static const char *vs =
         "#version 150 core\n"
         "in vec4 in_Position;\n"
@@ -1424,8 +1403,7 @@ GPU_TEST(compat_profile, texture2D_reads_integer_samplers)
 {
     MGLTestTarget t;
     GLMContext c = openCompat(&t);
-    // the shape of Project Zomboid's imposter shader: texture2D on an
-    // unsigned sampler, which NVIDIA's compiler takes
+        // like Project Zomboid's imposter shader: texture2D on an unsigned sampler
     static const char *vs =
         "#version 330\n"
         "layout (location = 0) in vec2 pos;\n"
@@ -1477,9 +1455,9 @@ GPU_TEST(compat_profile, old_glsl_helper_units_link_into_a_330_stage_twice)
     MGLTestTarget t;
     unsigned char p[4];
     GLMContext c = openCompat(&t);
-    // the shape of Project Zomboid's shaders: a 3.30 main declares what its
-    // #include pasted in, and helper units in older GLSL hold the bodies; a
-    // second program links the same helpers again
+        // like Project Zomboid's shaders: a 3.30 main declares what its #include
+        // pasted in, and older-GLSL helper units hold the bodies; a second program
+        // links the same helpers again
     static const char *vs =
         "#version 330\n"
         "layout (location = 0) in vec2 vPos;\n"
@@ -1553,8 +1531,7 @@ GPU_TEST(compat_profile, old_glsl_helper_units_link_into_a_330_stage_twice)
     closeCompat(c, &t);
 }
 
-// a program of one vertex unit and several fragment units, drawn over the
-// whole target; 0 when it does not link
+// returns 0 when it does not link
 static GLuint linkUnits(const char *vs, const char **fs, int nfs)
 {
     GLuint prog = glCreateProgram(), units[8];
@@ -1594,8 +1571,7 @@ GPU_TEST(compat_profile, old_glsl_units_of_one_stage_may_each_use_texture2D)
     MGLTestTarget t;
     unsigned char p[4];
     GLMContext c = openCompat(&t);
-    // each unit gets the old lookups' replacements; two of one stage must not
-    // both define them for the link
+        // two units of one stage must not both define the old lookups' replacements
     const char *fs[2] = {
         "#version 120\n"
         "uniform sampler2D tex;\n"
@@ -1640,10 +1616,9 @@ GPU_TEST(compat_profile, old_glsl_may_redefine_a_built_in_function)
     MGLTestTarget t;
     unsigned char p[4];
     GLMContext c = openCompat(&t);
-    // the shape of Project Zomboid's util/math: GLSL 1.10 lets a shader
-    // define clamp, min and max of its own, and its calls then use those.
-    // Metal has functions of the same names, which must not collide; the
-    // early returns keep the helper from being inlined
+        // like Project Zomboid's util/math: GLSL 1.10 lets a shader define its own
+        // clamp, min and max, which must not collide with Metal's. The early
+        // returns keep the helper from being inlined.
     const char *fs[2] = {
         "#version 330\n"
         "uniform vec3 v;\n"
@@ -1700,8 +1675,7 @@ GPU_TEST(compat_profile, a_name_the_shader_defines_is_its_own)
     MGLTestTarget t;
     unsigned char p[4];
     GLMContext c = openCompat(&t);
-    // ported shaders often map the old lookup to the new one themselves; the
-    // rewrite of gl_FragColor must leave their macro working
+        // a shader's own macro mapping the old lookup to the new one must still work
     const char *fs[1] = {
         "#version 330\n"
         "#define texture2D texture\n"
@@ -1774,8 +1748,7 @@ static void checkerCorner(const char *fs, int r, int g, int b)
 
 GPU_TEST(compat_profile, a_lookup_the_shader_writes_itself_is_its_own)
 {
-    // GLSL lets a shader define a function a built-in has the name of; this
-    // one swaps red and blue, so it shows which of the two was called
+        // a shader's own function named like a built-in; this one swaps red and blue
     checkerCorner("#version 330\n"
                   "uniform sampler2D tex;\n"
                   "vec4 texture2D(sampler2D s, vec2 c) { return texture(s, c).bgra; }\n"
@@ -1785,8 +1758,8 @@ GPU_TEST(compat_profile, a_lookup_the_shader_writes_itself_is_its_own)
 
 GPU_TEST(compat_profile, a_330_shader_may_name_a_variable_sample)
 {
-    // sample, patch, subroutine and precise are names until GLSL 4.00, and
-    // the rewrite hands glslang a 4.10 shader
+        // sample, patch, subroutine and precise are names until GLSL 4.00, and
+        // the rewrite hands glslang a 4.10 shader
     checkerCorner("#version 330\n"
                   "uniform sampler2D tex;\n"
                   "vec4 tint(vec4 patch) { return patch; }\n"
@@ -1798,8 +1771,7 @@ GPU_TEST(compat_profile, a_uniform_named_sample_keeps_its_name)
 {
     MGLTestTarget t;
     GLMContext c = openCompat(&t);
-    // a name the application asks for cannot be changed under it; this
-    // shader does not compile, as before
+        // a name the application asks for is not changed, so this does not compile
     const char *fs =
         "#version 330\n"
         "uniform vec4 sample;\n"
@@ -1826,7 +1798,7 @@ GPU_TEST(compat_profile, glsl_430_without_a_profile_may_use_texture2D)
     MGLTestTarget t;
     unsigned char p[4];
     GLMContext c = openCompat(&t);
-    // the shape of Project Zomboid's blitSimple; its 4.30 features stay
+        // like Project Zomboid's blitSimple; its 4.30 features stay
     const char *fs[1] = {
         "#version 430\n"
         "layout (binding = 0) uniform sampler2D Tex;\n"
@@ -1890,12 +1862,9 @@ GPU_TEST(compat_profile, glsl_330_without_old_names_is_left_alone)
 }
 
 /*
- * GL 4.6 7.14: SHADER_SOURCE_LENGTH is the length of the concatenation of the
- * strings given to glShaderSource, null included, and glGetShaderSource gives
- * back that concatenation. The compatibility rewrite of old built-ins
- * (gl_Vertex here) used to replace the stored text, so both queries answered
- * with the rewritten shader, and glmark2, which checks the length, rejected
- * every shader. The shader still compiles from the rewritten text.
+ * GL 4.6 7.14: SHADER_SOURCE_LENGTH and glGetShaderSource give the strings as
+ * given to glShaderSource, not the compatibility rewrite (glmark2 checks the
+ * length). The shader still compiles from the rewritten text.
  */
 GPU_TEST(compat_profile, the_source_queries_give_back_the_strings_as_given)
 {
@@ -1951,11 +1920,9 @@ GPU_TEST(compat_profile, the_source_queries_give_back_the_strings_as_given)
 }
 
 /*
- * GL 4.6 7.1 and 7.14: the strings are concatenated as given, a part with a
- * length taking exactly that many bytes (embedded nulls too) and a part with
- * a negative length ending at its null; a second glShaderSource replaces the
- * text the queries give, whatever was compiled before it. Before the fix the
- * rewrite stopped at the embedded null and the queries gave its output.
+ * GL 4.6 7.1 and 7.14: a part with a length takes exactly that many bytes
+ * (embedded nulls too), a negative length ends at its null; a second
+ * glShaderSource replaces the text the queries give.
  */
 GPU_TEST(compat_profile, the_source_queries_give_back_several_strings_as_given)
 {
@@ -2025,9 +1992,6 @@ static void twoQuads(void)
     glEnd();
 }
 
-// Each glEnd swapped in its own program and vertex array and back again, and
-// every glColor marked all state dirty, so every draw rebuilt the Metal
-// pipeline descriptor to look its pipeline up.
 GPU_TEST(compat_profile, glbegin_draws_reuse_the_pipeline)
 {
     MGLTestTarget t;
@@ -2057,9 +2021,8 @@ GPU_TEST(compat_profile, glbegin_draws_reuse_the_pipeline)
     closeCompat(c, &t);
 }
 
-// Half-Life's masked textures: texels with alpha 0 are dropped by the alpha
-// test, depth and all, so what is behind shows through and a later
-// GL_EQUAL pass does not land there.
+// Half-Life's masked textures: alpha 0 texels are dropped, depth and all, so a
+// later GL_EQUAL pass does not land there.
 GPU_TEST(compat_profile, alpha_test_drops_clear_texels)
 {
     static const GLubyte px[8] = { 0, 255, 0, 0,  0, 255, 0, 255 };
@@ -2115,9 +2078,8 @@ GPU_TEST(compat_profile, alpha_test_drops_clear_texels)
 }
 
 // An untextured draw, then an alpha-tested textured one, through the same
-// immediate-mode vertex array: the second program's uniforms, which hold the
-// alpha test, have to be bound for it. Done twice, as the first time the
-// vertex layout is still settling.
+// immediate-mode vertex array. Done twice: the first time the vertex layout is
+// still settling.
 GPU_TEST(compat_profile, alpha_test_after_another_program)
 {
     static const GLubyte px[8] = { 0, 255, 0, 0,  0, 255, 0, 255 };
@@ -2166,10 +2128,8 @@ GPU_TEST(compat_profile, alpha_test_after_another_program)
     closeCompat(c, &t);
 }
 
-// Client vertices and client indices from one draw both go into the driver's
-// stream buffer. When the indices did not fit, the buffer took new storage and
-// the vertices copied just before were left in the old one. Each draw here
-// streams about 1.1 MB, so the fourth one runs out of room part way.
+// Client vertices and indices of one draw share the stream buffer. Each draw
+// streams about 1.1 MB, so the fourth runs out of room part way.
 GPU_TEST(compat_profile, a_full_stream_keeps_the_whole_draw)
 {
     enum { VERTS = 65536, INDICES = 150000 };
@@ -2221,8 +2181,7 @@ GPU_TEST(compat_profile, a_full_stream_keeps_the_whole_draw)
     closeCompat(c, &t);
 }
 
-// QuickTime's 4:2:2 frames: a red pair of pixels and a blue pair, in both
-// byte orders, come out as RGB.
+// QuickTime's 4:2:2 frames, in both byte orders
 GPU_TEST(compat_profile, ycbcr_422_textures_read_as_rgb)
 {
     // Y, Cb, Cr: red is (81, 90, 240), blue (41, 240, 110)
@@ -2264,8 +2223,8 @@ GPU_TEST(compat_profile, ycbcr_422_textures_read_as_rgb)
     closeCompat(c, &t);
 }
 
-// The client-storage switch and the texture range are kept and answered;
-// the extensions that name them are listed.
+// the client-storage switch and texture range are kept and answered, and their
+// extensions listed
 GPU_TEST(compat_profile, apple_texture_storage_hints)
 {
     static GLubyte memory[64];
@@ -2679,9 +2638,8 @@ GPU_TEST(compat_profile, wide_lines_draw_wide)
     closeCompat(c, &t);
 }
 
-// The copy of a program MGL draws wide lines with is its own (GL 4.6 section
-// 7.3): it takes no program or shader name, a stale name stays free, and
-// deleting the stale name is an error that leaves the next wide line alone.
+// GL 4.6 7.3: MGL's wide-line program copy takes no name, so a stale name stays
+// free and deleting it is an error
 GPU_TEST(compat_profile, wide_lines_take_no_name)
 {
     MGLTestTarget t;
@@ -2978,8 +2936,7 @@ GPU_TEST(compat_profile, wide_lines_draw_polygon_mode_edges)
     closeCompat(c, &t);
 }
 
-// GL draws a quad's or polygon's outline in line mode, not the diagonals
-// it is split into triangles along
+// line mode draws a quad's or polygon's outline, not its triangle diagonals
 GPU_TEST(compat_profile, edge_flags_hide_wireframe_edges)
 {
     // the flag before a vertex marks the edge that starts there; the third hides the left edge
@@ -3095,8 +3052,6 @@ GPU_TEST(compat_profile, polygon_mode_quads_leave_out_their_diagonals)
     closeCompat(c, &t);
 }
 
-// The alpha test's function and reference change between draws that use the
-// same fixed-function program, and each draw tests against its own.
 GPU_TEST(compat_profile, alpha_func_and_ref_change_between_draws_of_one_program)
 {
     // half alpha on the left, opaque on the right
@@ -3151,8 +3106,6 @@ GPU_TEST(compat_profile, alpha_func_and_ref_change_between_draws_of_one_program)
     closeCompat(c, &t);
 }
 
-// Two GLSL programs drawn in turn, each with a reference of its own: the
-// alpha test each draw sees is the one set for it, not the other program's.
 GPU_TEST(compat_profile, two_programs_alternate_alpha_refs)
 {
     static const char *vs = "#version 120\nvoid main() { gl_Position = gl_Vertex; }\n";
@@ -3217,8 +3170,7 @@ GPU_TEST(compat_profile, two_programs_alternate_alpha_refs)
     closeCompat(c, &t);
 }
 
-// A GLSL program reading the old built-in matrices: a draw that changes none
-// of them, then a matrix change, and the next draw has to see it.
+// a GLSL program reading the old built-in matrices
 GPU_TEST(compat_profile, builtin_matrices_follow_a_change_after_an_unchanged_draw)
 {
     static const char *vs =
@@ -3269,12 +3221,8 @@ GPU_TEST(compat_profile, builtin_matrices_follow_a_change_after_an_unchanged_dra
     closeCompat(c, &t);
 }
 
-// Two GLSL programs reading different built-ins, both drawn between two
-// moves of the modelview, one of them twice: every draw lands where the
-// matrices of its moment put it. A guard: it
-// passed before the built-ins moved into each context's storage, which the
-// two programs now share there, each remembered as written (or not) for the
-// matrices of its moment (mglCompatWriteBuiltins).
+// Two programs reading different built-ins, drawn between two modelview moves,
+// one twice. A guard.
 GPU_TEST(compat_profile, two_programs_reading_different_builtins_follow_the_matrices_in_turn)
 {
     static const char *vs_mvp =
@@ -3339,8 +3287,7 @@ GPU_TEST(compat_profile, two_programs_reading_different_builtins_follow_the_matr
     closeCompat(c, &t);
 }
 
-// gl_TextureMatrix is a built-in too: loading, multiplying and popping the
-// texture stack between draws of one program each reach the next draw.
+// gl_TextureMatrix: loads, multiplies and pops between draws of one program
 GPU_TEST(compat_profile, texture_matrix_changes_reach_a_glsl_program)
 {
     static const char *vs =
@@ -3397,9 +3344,8 @@ GPU_TEST(compat_profile, texture_matrix_changes_reach_a_glsl_program)
     closeCompat(c, &t);
 }
 
-// glDrawPixels and glBitmap borrow unit 0 for their own texture; afterwards
-// GL_TEXTURE_BINDING_2D still names what the active unit holds (§8.1), and
-// binding the same texture again keeps it so.
+// glDrawPixels and glBitmap borrow unit 0; GL_TEXTURE_BINDING_2D must still
+// name what the active unit holds (§8.1)
 GPU_TEST(compat_profile, raster_operations_leave_the_texture_binding_queries_alone)
 {
     static const GLubyte rgba[16] = { 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255 };
@@ -3472,9 +3418,7 @@ static GLuint compatProgram(const char *vs, const char *fs)
     return p;
 }
 
-// gl_FrontColor and gl_TexCoord[] reach the fragment stage when the program
-// draws through a geometry stage MGL adds: for lines wider than a pixel, and
-// for a vertex stage writing cull distances.
+// through a geometry stage MGL adds, for wide lines and for cull distances
 GPU_TEST(compat_profile, front_color_and_tex_coords_pass_through_an_added_geometry_stage)
 {
     static const char *fs = "#version 120\nvoid main() { gl_FragColor = gl_Color + gl_TexCoord[0]; }\n";
@@ -3525,8 +3469,6 @@ GPU_TEST(compat_profile, front_color_and_tex_coords_pass_through_an_added_geomet
     closeCompat(c, &t);
 }
 
-// A wide line drawn by a program whose vertex stage is two shader objects:
-// the copy MGL widens it with links both.
 GPU_TEST(compat_profile, wide_lines_from_a_vertex_stage_of_two_shader_objects)
 {
     static const char *vs_main =
@@ -3632,7 +3574,7 @@ static GLuint mdIndexBuffer(const void *indices[4])
     return b;
 }
 
-// The whole frame drawn by the multi-draw is the one its draws make one by one
+// the multi-draw's frame matches its draws made one by one
 static void mdSame(unsigned char *whole, unsigned char *single, const char *what)
 {
     int lit = 0, differ = 0;
@@ -3705,9 +3647,8 @@ static GLuint mdProgram(const char *vs, const char *fs)
     return p;
 }
 
-// A multi-draw of an ordinary program reaches the backend as one call, which
-// numbers its draws: split into single draws, every one saw gl_DrawID 0. The
-// counters cannot tell the two apart (nothing changes between the draws).
+// split into single draws, every one would see gl_DrawID 0; the counters cannot
+// tell the two apart
 GPU_TEST(compat_profile, a_multi_draw_of_a_program_reaches_the_backend_whole)
 {
     static const char *vs = "#version 460\n"
@@ -3775,10 +3716,9 @@ GPU_TEST(compat_profile, a_multi_draw_of_a_program_reaches_the_backend_whole)
     closeCompat(c, &t);
 }
 
-// The multi-draws the layer still splits, because it rewrites each draw, and
-// the fixed-function ones it does not need to: each draws what its draws make
-// one at a time. Fixed function and the alpha test go to the backend whole
-// (their state is the same for every draw of the call); those two are guards.
+// Multi-draws the layer splits because it rewrites each draw, and fixed
+// function ones it does not need to. Fixed function and the alpha test go to
+// the backend whole; those two are guards.
 
 GPU_TEST(compat_profile, a_multi_draw_from_client_arrays_draws_its_draws)
 {
@@ -3887,8 +3827,7 @@ GPU_TEST(compat_profile, a_multi_draw_through_fixed_function_and_the_alpha_test_
     closeCompat(c, &t);
 }
 
-// Metal takes a flat input from a primitive's first vertex, GL from its last:
-// the layer rotates each draw's indices
+// Metal takes a flat input from a primitive's first vertex, GL from its last
 GPU_TEST(compat_profile, a_multi_draw_with_a_flat_input_takes_each_triangles_last_vertex)
 {
     static const char *vs = "#version 460\n"
@@ -4045,8 +3984,7 @@ GPU_TEST(compat_profile, a_wireframe_multi_draw_leaves_out_the_edges_flagged_off
     closeCompat(c, &t);
 }
 
-// A guard: the layer drops the restart index from points itself, and so does
-// the backend, so the whole call draws the same.
+// A guard: both the layer and the backend drop the restart index from points.
 GPU_TEST(compat_profile, a_multi_draw_of_points_with_restart_draws_its_draws)
 {
     MGLTestTarget t;
@@ -4085,7 +4023,7 @@ GPU_TEST(compat_profile, a_multi_draw_of_points_with_restart_draws_its_draws)
     closeCompat(c, &t);
 }
 
-// Nothing drawn: no pixel of the frame differs from the clear (black)
+// returns the number of pixels that differ from the black clear
 static int mdLit(const MGLTestTarget *t)
 {
     unsigned char *px = mgl_read_rgba8(t);
@@ -4097,8 +4035,7 @@ static int mdLit(const MGLTestTarget *t)
     return lit;
 }
 
-// Between glBegin and glEnd a multi-draw is INVALID_OPERATION and draws
-// nothing (compatibility 10.7.5); the backend knows nothing of glBegin.
+// compatibility 10.7.5; the backend knows nothing of glBegin
 GPU_TEST(compat_profile, a_multi_draw_inside_begin_and_end_is_an_error_and_draws_nothing)
 {
     MGLTestTarget t;
@@ -4131,8 +4068,7 @@ GPU_TEST(compat_profile, a_multi_draw_inside_begin_and_end_is_an_error_and_draws
     closeCompat(c, &t);
 }
 
-// In selection mode a multi-draw records a hit for each draw's name and
-// draws no pixels (compatibility 21.2)
+// compatibility 21.2
 GPU_TEST(compat_profile, a_multi_draw_in_selection_mode_records_a_hit_and_draws_nothing)
 {
     MGLTestTarget t;
@@ -4171,9 +4107,8 @@ GPU_TEST(compat_profile, a_multi_draw_in_selection_mode_records_a_hit_and_draws_
     closeCompat(c, &t);
 }
 
-// In feedback mode a multi-draw draws no pixels (compatibility 21.3). What it
-// returns is not checked: feedback mode returns nothing for any draw (README,
-// "Known limits").
+// compatibility 21.3. What it returns is not checked: feedback mode returns
+// nothing for any draw (README, "Known limits").
 GPU_TEST(compat_profile, a_multi_draw_in_feedback_mode_draws_nothing)
 {
     MGLTestTarget t;
@@ -4206,10 +4141,9 @@ GPU_TEST(compat_profile, a_multi_draw_in_feedback_mode_draws_nothing)
     closeCompat(c, &t);
 }
 
-// GL 4.6 compatibility 8.14.1, equation 8.9: the level of detail is biased by
-// the texture's TEXTURE_LOD_BIAS plus the unit's (glTexEnv with
-// TEXTURE_FILTER_CONTROL), clamped together, for every lookup, a GLSL
-// program's as much as fixed function's.
+// GL 4.6 compatibility 8.14.1, eq. 8.9: the LOD is biased by the texture's
+// TEXTURE_LOD_BIAS plus the unit's (glTexEnv), clamped together, for every
+// lookup, GLSL or fixed function.
 
 // 8x8 red, 4x4 green, 2x2 blue, 1x1 white
 static GLuint biasLevels(void)
@@ -4312,8 +4246,6 @@ GPU_TEST(compat_profile, the_unit_lod_bias_applies_to_glsl_programs)
     closeCompat(c, &t);
 }
 
-// fixed function had the unit's bias in its shader; it must not be applied
-// twice now that the texture parameters carry it
 GPU_TEST(compat_profile, the_unit_lod_bias_applies_once_in_fixed_function)
 {
     MGLTestTarget t;
@@ -4343,10 +4275,9 @@ GPU_TEST(compat_profile, the_unit_lod_bias_applies_once_in_fixed_function)
     closeCompat(c, &t);
 }
 
-// a program drawing wide lines is drawn through a twin with a geometry stage;
-// the twin's fragment stage takes the wrapper when the texture needs it:
-// clamp to edge, clamp to a border Metal cannot hold, clamp to edge, in one
-// pass
+// A program drawing wide lines goes through a twin with a geometry stage,
+// whose fragment stage must take the wrapper when needed: clamp to edge, a
+// border Metal cannot hold, clamp to edge, in one pass.
 GPU_TEST(compat_profile, wide_lines_take_the_texture_wrapper_when_needed)
 {
     MGLTestTarget t;
@@ -4415,14 +4346,9 @@ GPU_TEST(compat_profile, wide_lines_take_the_texture_wrapper_when_needed)
     closeCompat(c, &t);
 }
 
-// A compatibility context takes names it never generated where its spec has
-// no error for one: glBindBuffer ("Buffer objects created by binding an
-// unused name to any of the valid targets are formally equivalent") and
-// glBeginQuery ("If id is an unused query object name, the name is marked as
-// used and associated with a new query object"), GL 4.6 compatibility 6.1
-// and 4.2.2. Both refused one. Samplers, pipelines and transform feedback
-// objects refuse one in that spec too. It still takes the component counts
-// as internal formats.
+// GL 4.6 compatibility 6.1 and 4.2.2: glBindBuffer and glBeginQuery take an
+// unused name. Samplers, pipelines and transform feedback objects still refuse
+// one. Component counts are still taken as internal formats.
 GPU_TEST(compat_profile, compat_context_binds_names_it_never_generated)
 {
     MGLTestTarget t;
@@ -4478,11 +4404,9 @@ GPU_TEST(compat_profile, compat_context_binds_names_it_never_generated)
 
 // --- fixed-function flat shading: the provoking vertex (compatibility 13.6) ---
 
-// One shape per mode, in pixels of the W x H target, and per primitive a
-// pixel inside it with the vertex Table 13.2 makes provoking under each
-// convention (vertices counted from 0). Quads follow the last-vertex rule
-// whatever the convention (QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION is FALSE),
-// and a polygon's is its first.
+// One shape per mode, and per primitive a pixel inside it with the vertex
+// Table 13.2 makes provoking under each convention (counted from 0). Quads
+// always follow the last-vertex rule, a polygon takes its first.
 typedef struct {
     int x, y, first, last;
 } FlatPrim;
@@ -4575,10 +4499,8 @@ static void flatDraw(const FlatShape *s, int how)
     glDeleteBuffers(1, &vbo);
 }
 
-// GL_FLAT gives every primitive the colour of its provoking vertex: by default
-// the last (GL_LAST_VERTEX_CONVENTION), with glProvokingVertex the first
-// (Table 13.2). Metal takes a primitive's first, so the last-vertex rule, and
-// a fan under the first-vertex rule, need the vertices put in another order.
+// GL_FLAT uses the provoking vertex: the last by default, the first after
+// glProvokingVertex (Table 13.2). Metal takes the first, so vertices get reordered.
 GPU_TEST(compat_profile, fixed_function_flat_shading_takes_each_primitives_provoking_vertex)
 {
     static const char *path[4] = { "glDrawArrays", "glDrawElements", "glMultiDrawArrays", "glBegin" };
@@ -4628,10 +4550,8 @@ GPU_TEST(compat_profile, fixed_function_flat_shading_takes_each_primitives_provo
     closeCompat(c, &t);
 }
 
-// A program's flat input takes the provoking vertex's value the same way. glEnd
-// hands quads, quad strips, polygons and fans over already as triangles in
-// provoking order, and they were put in that order a second time: in glBegin
-// quads the program read vertex 2 instead of 3.
+// glEnd already hands quads, strips, polygons and fans over in provoking order;
+// they must not be reordered again.
 GPU_TEST(compat_profile, a_programs_flat_input_takes_each_primitives_provoking_vertex)
 {
     static const char *vs =
@@ -4701,8 +4621,7 @@ GPU_TEST(compat_profile, a_programs_flat_input_takes_each_primitives_provoking_v
     closeCompat(c, &t);
 }
 
-// Quads keep the last-vertex rule under either convention, which the query
-// QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION answers with FALSE (13.6)
+// QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION is FALSE (13.6)
 GPU_TEST(compat_profile, quads_say_they_do_not_follow_the_provoking_vertex_convention)
 {
     MGLTestTarget t;

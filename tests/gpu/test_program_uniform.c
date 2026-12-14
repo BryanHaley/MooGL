@@ -1470,8 +1470,6 @@ GPU_TEST(program_uniform, more_plain_uniforms_than_buffer_slots)
     mgl_target_destroy(&t);
 }
 
-// Plain-table uniforms both stages read: the vertex stage copying a changed
-// one must not hide the change from the fragment stage's table.
 GPU_TEST(program_uniform, a_table_uniform_both_stages_read_updates_both)
 {
     enum { N = 17 };
@@ -1552,9 +1550,8 @@ GPU_TEST(program_uniform, a_table_uniform_both_stages_read_updates_both)
     mgl_target_destroy(&t);
 }
 
-// Plain-table uniforms changed one at a time between draws in one pass, then
-// after a flush, then after a vertex array switch: each draw sees the values
-// as they were when it was made.
+// Changed one at a time between draws in one pass, after a flush, and after
+// a vertex array switch.
 GPU_TEST(program_uniform, a_table_uniform_changed_between_draws_is_seen_by_each_draw)
 {
     enum { N = 40, AREAS = 6, AW = 8, AH = 8 };
@@ -1731,7 +1728,6 @@ static GLuint shaderOf(GLenum type, const char *src)
     return sh;
 }
 
-// Draws the full-screen quad with the current program and reads the centre.
 static void drawCentre(MGLTestTarget *t, GLuint vao, unsigned char out[4])
 {
     unsigned char *px;
@@ -1753,8 +1749,6 @@ static void drawCentre(MGLTestTarget *t, GLuint vao, unsigned char out[4])
 #define PX_NEAR(a, b) (abs((int)(a) - (int)(b)) <= 3)
 #define PX_IS(p, r, g, b, a) (PX_NEAR((p)[0], r) && PX_NEAR((p)[1], g) && PX_NEAR((p)[2], b) && PX_NEAR((p)[3], a))
 
-// A relink moves a program's uniforms. A write after it must land on the
-// uniform now at that location, not on whatever was there before the link.
 GPU_TEST(program_uniform, a_write_after_relink_lands_on_the_new_uniform)
 {
     static const char *FS_A =
@@ -1822,8 +1816,6 @@ GPU_TEST(program_uniform, a_write_after_relink_lands_on_the_new_uniform)
     mgl_target_destroy(&t);
 }
 
-// Elements of an array and members of a struct each have a location of their
-// own; a write to one, or a count running over several, changes only those.
 GPU_TEST(program_uniform, array_elements_and_struct_members_by_location)
 {
     static const char *FS =
@@ -1871,7 +1863,6 @@ GPU_TEST(program_uniform, array_elements_and_struct_members_by_location)
     drawCentre(&t, vao, p);
     CHECK_MSG(PX_IS(p, 0, 255, 0, 255), "sum %d %d %d %d", p[0], p[1], p[2], p[3]);
 
-    // the member after it, then the element in the middle, on their own
     glUniform1f(l_sb, 0.5f);
     glUniform4f(l_arr2, 0, 0, 0, 0);
     glGetUniformfv(prog, l_sb, got);
@@ -1889,7 +1880,6 @@ GPU_TEST(program_uniform, array_elements_and_struct_members_by_location)
     mgl_target_destroy(&t);
 }
 
-// glProgramUniform names its program: the current one keeps its own values.
 GPU_TEST(program_uniform, program_uniform_on_a_program_not_in_use)
 {
     static const char *FS =
@@ -1960,8 +1950,7 @@ GPU_TEST(program_uniform, program_uniform_on_a_program_not_in_use)
     mgl_target_destroy(&t);
 }
 
-// gl_DepthRange is written by the driver before each draw; a change between
-// two draws of one program reaches the second, and so does changing it back.
+// gl_DepthRange is set by the driver before each draw.
 GPU_TEST(program_uniform, depth_range_changes_between_draws_of_one_program)
 {
     static const char *FS =
@@ -2002,11 +1991,8 @@ GPU_TEST(program_uniform, depth_range_changes_between_draws_of_one_program)
 
 /* ---------- a relink starts the uniforms over; a failed one keeps them ---------- */
 
-// GL 4.6 §7.6: a successful link initialises every active default-block
-// uniform as GLSL says (its initialiser, else zero; a sampler to its
-// layout(binding), else 0), and block bindings start again from
-// layout(binding), else 0 (§7.6.3). A failed link leaves the executable and
-// its values alone (§7.3).
+// GL 4.6 §7.6, §7.6.3: a link resets uniforms and block bindings to their
+// initial values; a failed link keeps them (§7.3).
 static const char *FS_RESET =
     "#version 430 core\n"
     "uniform vec4 c;\n"
@@ -2021,7 +2007,6 @@ static const char *FS_RESET =
     "        0.0 * (texture(s2, vec2(0.5)) + b + b2);\n"
     "}\n";
 
-// a 1x1 texture of one colour on a unit
 static GLuint unitTexture(GLuint unit, GLubyte r, GLubyte g, GLubyte b)
 {
     GLubyte px[4] = { r, g, b, 255 };
@@ -2037,8 +2022,7 @@ static GLuint unitTexture(GLuint unit, GLubyte r, GLubyte g, GLubyte b)
     return tex;
 }
 
-// the locations setResetUniforms set through: a link that fails assigns none
-// (GL 4.6 7.3.1), so what is checked after one goes through these
+// a failed link assigns no locations (GL 4.6 7.3.1), so keep the old ones
 static GLint setLoc[4];
 
 static void setResetUniforms(GLuint prog)
@@ -2055,7 +2039,6 @@ static void setResetUniforms(GLuint prog)
     glUniformBlockBinding(prog, glGetUniformBlockIndex(prog, "Blk2"), 7);
 }
 
-// what setResetUniforms set, still there
 static void checkSetUniforms(GLuint prog, const char *when)
 {
     GLfloat f[4] = { 0 };
@@ -2070,9 +2053,7 @@ static void checkSetUniforms(GLuint prog, const char *when)
     glGetUniformiv(prog, setLoc[3], &i);
     CHECK_MSG(i == 5, "%s: s2 reads %d", when, i);
 
-    // a failed link leaves no active block to ask about (GL 4.6 7.3: "any
-    // information about a previous link ... is lost"), so the bindings the
-    // kept executable still has cannot be read back
+    // a failed link leaves no active block to query (GL 4.6 7.3)
     GLint linked = GL_FALSE;
 
     glGetProgramiv(prog, GL_LINK_STATUS, &linked);
@@ -2088,7 +2069,6 @@ static void checkSetUniforms(GLuint prog, const char *when)
     CHECK_MSG(i == 7, "%s: Blk2's binding reads %d", when, i);
 }
 
-// what a link starts them with
 static void checkLinkUniforms(GLuint prog, const char *when)
 {
     GLfloat f[4] = { -1, -1, -1, -1 };
@@ -2135,7 +2115,6 @@ GPU_TEST(program_uniform, a_relink_starts_every_uniform_over)
     drawCentre(&t, vao, p);
     CHECK_MSG(PX_IS(p, 255, 255, 0, 255), "before the relink %d %d %d %d", p[0], p[1], p[2], p[3]);
 
-    // relinked while in use, with nothing changed
     glLinkProgram(prog);
     glGetProgramiv(prog, GL_LINK_STATUS, &ok);
     CHECK_EQ_INT(ok, GL_TRUE);
@@ -2195,8 +2174,7 @@ GPU_TEST(program_uniform, a_failed_relink_keeps_the_program_and_its_values)
     CHECK_EQ_INT(glGetUniformLocation(prog, "c"), -1);
     CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
 
-    // and a value set after it, through the location from before, still
-    // reaches the old executable
+    // a value set through the old location still reaches the old executable
     glUniform4f(setLoc[0], 0, 0, 0, 1);
     drawCentre(&t, vao, p);
     CHECK_MSG(PX_IS(p, 0, 255, 0, 255), "set after the failed relink %d %d %d %d", p[0], p[1], p[2], p[3]);
@@ -2213,11 +2191,8 @@ GPU_TEST(program_uniform, a_failed_relink_keeps_the_program_and_its_values)
     mgl_target_destroy(&t);
 }
 
-// A relink that glslang accepts but the library refuses later on -- a
-// feedback varying no stage writes, a lone tessellation control stage, a
-// compute stage beside the others, two stages giving one uniform location,
-// two stages redeclaring gl_PerVertex differently -- still leaves the program in use drawing with
-// its old executable and its old values (§7.3).
+// Relinks glslang accepts but the library fails later still keep the old
+// executable and values (§7.3).
 enum { LATE_XFB_NAME, LATE_LONE_TCS, LATE_COMPUTE, LATE_LOCATION, LATE_INTERFACE, LATE_KINDS };
 static const char *const LATE_NAME[LATE_KINDS] = {
     "a feedback varying no stage writes", "a lone tessellation control stage",
@@ -2389,11 +2364,8 @@ GPU_TEST(program_uniform, a_relinked_separable_program_starts_over_in_its_pipeli
     mgl_target_destroy(&t);
 }
 
-// GL 4.6 7.3 after a failed relink: a program in use keeps its executable and
-// values -- in use as the current program, or as a stage of any program
-// pipeline object, bound or not -- but cannot be made current again
-// (UseProgram, UseProgramStages) until it links; BindProgramPipeline still
-// brings back a pipeline that holds it. Queries see no trace of the old link.
+// GL 4.6 7.3 after a failed relink: a program in use keeps drawing, but can't
+// be made current again until it links. Queries see no trace of the old link.
 static const char *FS_COL =
     "#version 430 core\nuniform vec4 col;\nout vec4 o;\nvoid main() { o = col; }\n";
 static const char *CS_EMPTY = "#version 430 core\nlayout(local_size_x = 1) in;\nvoid main() {}\n";
@@ -2434,7 +2406,6 @@ GPU_TEST(program_uniform, a_failed_relink_of_a_program_in_an_unbound_pipeline_ke
     CHECK_MSG(PX_IS(p, 0, 255, 0, 255), "the unbound pipeline lost its fragment program: %d %d %d %d",
               p[0], p[1], p[2], p[3]);
 
-    // and it cannot be put in a pipeline again until it links
     glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, fp);
     CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
     drawCentre(&t, vao, p);
@@ -2459,8 +2430,8 @@ GPU_TEST(program_uniform, a_program_whose_last_link_failed_cannot_be_made_curren
     static const char *misspelt[] = { "misspelt" };
     GLuint vs = shaderOf(GL_VERTEX_SHADER, VS_QUAD), fs = shaderOf(GL_FRAGMENT_SHADER, FS_COL);
 
-    // not in use: the late failure tears it down, and it cannot be used
-    // in use: it keeps drawing, but once put down cannot be taken up again
+    // not in use: the late failure tears it down
+    // in use: it keeps drawing, but once put down can't be taken up again
     for (int in_use = 0; in_use < 2; in_use++)
     {
         GLuint prog = glCreateProgram();
@@ -2530,9 +2501,7 @@ GPU_TEST(program_uniform, a_failed_relink_in_use_leaves_nothing_of_the_old_link_
     glGetActiveUniform(prog, 0, sizeof name, &len, &size, &type, name);
     CHECK_MSG(glGetError() == GL_INVALID_VALUE, "glGetActiveUniform(0) still named a uniform of the old link");
 
-    // no locations either (7.3.1): each location command refuses. A
-    // subroutine index is a resource index (7.10), which raises no error for
-    // a failed link: it is simply not found
+    // no locations either (7.3.1); a missing subroutine index raises no error (7.10)
     mgl_drain_errors();
     {
         GLint r[8];
@@ -2568,7 +2537,6 @@ GPU_TEST(program_uniform, a_failed_relink_in_use_leaves_nothing_of_the_old_link_
     CHECK_MSG(n == 0, "GL_PROGRAM_INPUT's active resources after the failed relink: %d", n);
     mgl_drain_errors();
 
-    // the executable in use still draws, with its value
     drawCentre(&t, vao, p);
     CHECK_MSG(PX_IS(p, 0, 0, 255, 255), "the program in use stopped drawing its value: %d %d %d %d",
               p[0], p[1], p[2], p[3]);
@@ -2583,9 +2551,7 @@ GPU_TEST(program_uniform, a_failed_relink_in_use_leaves_nothing_of_the_old_link_
     mgl_target_destroy(&t);
 }
 
-// A subroutine of a program whose last link failed is not found, by either
-// query, and neither raises an error (GL 4.6 7.10: GetSubroutineIndex is
-// GetProgramResourceIndex, which lists no error for it; 7.3.1)
+// GL 4.6 7.10, 7.3.1
 GPU_TEST(program_uniform, a_failed_link_finds_no_subroutine_and_raises_no_error)
 {
     static const char *vs =
@@ -2622,11 +2588,7 @@ GPU_TEST(program_uniform, a_failed_link_finds_no_subroutine_and_raises_no_error)
     glDeleteShader(c);
 }
 
-// GL 4.6 7.3: a link fails when an attached shader object is not compiled
-// successfully. A program linked once kept its stages' trees, and a shader
-// put in a stage's place with source but no compile linked the old stage
-// instead: the program was in use or not, the shader replaced the stage's
-// first one or was a second of the same stage.
+// GL 4.6 7.3: a link fails when an attached shader is not compiled.
 GPU_TEST(program_uniform, a_relink_with_a_shader_never_compiled_fails)
 {
     static const char *vs =
@@ -2667,9 +2629,7 @@ GPU_TEST(program_uniform, a_relink_with_a_shader_never_compiled_fails)
     }
 }
 
-// GL 4.6 7.3: a relink takes the shaders attached now. With a stage's shader
-// detached and nothing in its place, nothing of that stage is left: its
-// uniform and its output are gone.
+// GL 4.6 7.3: a relink takes the shaders attached now.
 GPU_TEST(program_uniform, a_relink_after_a_stage_is_detached_drops_the_stage)
 {
     static const char *vs =
@@ -2699,11 +2659,8 @@ GPU_TEST(program_uniform, a_relink_after_a_stage_is_detached_drops_the_stage)
     glDeleteShader(f);
 }
 
-// A failed relink of a program that is a stage of a pipeline leaves the
-// pipeline its executable "and associated state" (GL 4.6 7.3): a pipeline
-// first drawn after it, which MGL draws with one program merged from the
-// stages, still has the uniform-block and storage-block bindings and the
-// uniform values set before
+// A pipeline first drawn after a failed relink of one of its programs keeps
+// that program's block bindings and uniform values (GL 4.6 7.3).
 GPU_TEST(program_uniform, a_pipeline_first_drawn_after_a_failed_relink_keeps_the_stage_state)
 {
     static const char *vs =
@@ -2742,7 +2699,7 @@ GPU_TEST(program_uniform, a_pipeline_first_drawn_after_a_failed_relink_keeps_the
     glShaderStorageBlockBinding(fp, glGetProgramResourceIndex(fp, GL_SHADER_STORAGE_BLOCK, "S"), 2);
     glProgramUniform1f(fp, glGetUniformLocation(fp, "k"), 1.0f);
 
-    // what the declared bindings, 0, would read is wrong: red, and blue added
+    // the declared bindings, 0, would read red, and blue added
     glGenBuffers(4, buf);
     glBindBuffer(GL_UNIFORM_BUFFER, buf[0]);
     glBufferData(GL_UNIFORM_BUFFER, 16, red, GL_STATIC_DRAW);
@@ -2799,9 +2756,7 @@ GPU_TEST(program_uniform, a_pipeline_first_drawn_after_a_failed_relink_keeps_the
     mgl_target_destroy(&t);
 }
 
-// A program in use links once when it relinks: one that would fail is tried
-// on a copy, and the copy's link, when it succeeds, is the program's (GL 4.6
-// 7.3 keeps the old executable only for a link that fails)
+// A program in use that relinks builds its executable once.
 GPU_TEST(program_uniform, a_program_in_use_that_relinks_builds_its_executable_once)
 {
     static const char *vs =
@@ -2838,7 +2793,6 @@ GPU_TEST(program_uniform, a_program_in_use_that_relinks_builds_its_executable_on
     CHECK_EQ_INT(ok, GL_TRUE);
     CHECK_MSG(after - before == 1, "the relink built %u executables, want 1", after - before);
 
-    // and what it built is the program's: its uniform, drawn through the pipeline
     glProgramUniform4f(fp, glGetUniformLocation(fp, "col"), 0, 1, 0, 1);
     glBindProgramPipeline(pipe);
     mgl_target_bind(&t);

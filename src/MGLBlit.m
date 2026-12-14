@@ -292,9 +292,7 @@ static bool regionInMetalLevel(id<MTLTexture> t, GLint level, GLint x, GLint y, 
     return is3d ? (NSUInteger)(z + d) <= MAX(t.depth >> l, 1) : (NSUInteger)(z + d) <= layers;
 }
 
-// Where a row of one image of a CPU-only level starts, in whole blocks (a
-// texel is a block one wide and one high): the level's face of a cube map, a
-// layer of an array, or a slice of a 3D level. NULL where it is not there.
+// In whole blocks (a texel is a 1x1 block).
 typedef struct { GLuint bw, bh, unit; } CopyUnits;
 
 static CopyUnits copyUnits(const Texture *tex, const TextureLevel *lvl)
@@ -341,12 +339,9 @@ static bool isDepthOrStencil(MTLPixelFormat f)
     }
 }
 
-// glCopyImageSubData where one side, or both, is a level only the CPU copy
-// holds. Between two such levels it is a copy of memory; from one into a
-// texture the bytes are staged and blitted, after the work already queued;
-// from a texture into one they are blitted out and waited for. Depth and
-// stencil are held differently by the CPU copy and Metal, so only the copy
-// of memory takes them.
+// glCopyImageSubData with a CPU-only level on one or both sides. Depth and
+// stencil are laid out differently on the CPU and in Metal, so only a
+// CPU-to-CPU copy takes them.
 static void copyWithCPULevel(id renderer, Texture *srcTex, GLint srcLevel, GLint srcX, GLint srcY, GLint srcZ,
                              Texture *dstTex, GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ,
                              GLsizei width, GLsizei height, GLsizei depth, bool srcCPU, bool dstCPU)
@@ -456,8 +451,8 @@ void mtlCopyImageSubData(GLMContext glm_ctx,
         id<MTLTexture> srcMetal = (__bridge id<MTLTexture>)(srcTex->mtl_data);
         id<MTLTexture> dstMetal = (__bridge id<MTLTexture>)(dstTex->mtl_data);
 
-        // A level of a size its mip chain does not have, or past its end, is
-        // legal in a mutable texture and lives only in the CPU copy
+        // a wrong-size or past-the-end level of a mutable texture lives only in the
+        // CPU copy
         bool srcCPU = srcTex->faces[0].levels && mglLevelCPUOnly(srcTex, srcLevel);
         bool dstCPU = dstTex->faces[0].levels && mglLevelCPUOnly(dstTex, dstLevel);
 
@@ -468,8 +463,7 @@ void mtlCopyImageSubData(GLMContext glm_ctx,
             return;
         }
 
-        // Anything else is checked against what Metal holds as well as the GL
-        // level, so no copy runs past the end of a Metal level.
+        // also check against the Metal level, so no copy runs past its end
         if (!regionInMetalLevel(srcMetal, srcLevel, srcX, srcY, srcZ, width, height, depth) ||
             !regionInMetalLevel(dstMetal, dstLevel, dstX, dstY, dstZ, width, height, depth))
         {

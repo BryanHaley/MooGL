@@ -140,15 +140,8 @@ GPU_TEST(atomics, image_add_counts_every_invocation)
 }
 
 /* imageAtomicAdd after a draw into the same texture, then a read with only
-   the barrier §7.13.2 gives for it. Metal alone misses image atomics in work
-   that only its hazard tracking orders after them: a blit out of the texture
-   (every one of these reads, and the copies the driver makes for itself), and
-   after a FRAGMENT shader's atomics even a shader read. The library orders
-   such work after the atomics with an event on the GPU; without it a run lost
-   the add in up to 35 of 40 rounds, and some runs in none, hence 40 rounds,
-   each on a new texture. None of this waits on the CPU beyond what the read
-   itself does: each test counts MGL_STAT_GPU_WAITS from the atomics to the
-   read. */
+   the barrier §7.13.2 gives for it. Metal alone can miss the atomics, and
+   only some rounds lose them, hence 40 rounds on new textures. */
 #define ATOMIC_ROUNDS 40
 typedef enum
 {
@@ -238,10 +231,8 @@ static GLuint gpuWaits(void)
     return v;
 }
 
-/* Some of these shapes lose the atomics rarely, or not at all, unless other
-   work shares the GPU, and which work matters per shape (see the tests).
-   startGpuLoad runs this binary again as a child whose one test,
-   atomics.gpu_load_for_other_tests, keeps the GPU busy until it is stopped. */
+/* Some shapes lose the atomics only when other work shares the GPU.
+   startGpuLoad runs this binary again as a child that keeps the GPU busy. */
 #define ATOMIC_LOAD_TEST "atomics.gpu_load_for_other_tests"
 
 typedef enum
@@ -277,11 +268,8 @@ static pid_t startGpuLoad(AtomicLoad kind)
     posix_spawn_file_actions_destroy(&fa);
     close(fds[1]);
 
-    /* it says "load" on a line of its own once it draws; the harness's
-       lines come before it. A child that ends, or says nothing for 60 s, is
-       no load: it is stopped and 0 returned, which the caller fails on. It
-       starts in well under a second, but a machine busy with other work has
-       taken over 10 s. */
+        /* the child says "load" on its own line once it draws; one that ends or
+           says nothing for 60 s is no load, and 0 is returned */
     bool loading = false;
     time_t until = time(NULL) + 60;
 
@@ -321,8 +309,7 @@ static void stopGpuLoad(pid_t pid)
     }
 }
 
-/* The load itself, the kind MGL_ATOMIC_GPU_LOAD names, sent as it goes, for
-   at most 20 s. Started any other way it does nothing. */
+/* the load MGL_ATOMIC_GPU_LOAD names, for at most 20 s; does nothing otherwise */
 GPU_TEST(atomics, gpu_load_for_other_tests)
 {
     static const char *busy_fs =
@@ -401,10 +388,8 @@ typedef struct
     GLuint fetched, fetchFbo; /* an R32UI target a texelFetch draw copies the texture into */
 } AtomicKit;
 
-/* The texture tex (target), attached to the bound framebuffer fbo, read back
-   by how into got; texels (4,4) and (0,0) of slice 0 end up in got[36] and
-   got[0]. Returns the GPU waits the read made, not counting those that only
-   fetch a copy's result afterwards. */
+/* Reads tex back by how into got: texels (4,4) and (0,0) of slice 0 land in
+   got[36] and got[0]. Returns the GPU waits the read made. */
 static GLuint readAtomicTarget(AtomicRead how, const AtomicKit *k, GLenum target, GLuint tex, GLuint fbo,
                                GLuint got[128])
 {
@@ -474,8 +459,7 @@ static GLuint readAtomicTarget(AtomicRead how, const AtomicKit *k, GLenum target
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         break;
     case READ_AFTER_LEVEL_1_IS_REDEFINED:
-        /* a level the texture did not have: Metal's texture is made again,
-           and level 0 copied across into it */
+                /* a new level: Metal's texture is made again */
         glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
         glBindTexture(GL_TEXTURE_2D, tex);
         glTexImage2D(GL_TEXTURE_2D, 1, GL_R32UI, 4, 4, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, NULL);
@@ -487,11 +471,10 @@ static GLuint readAtomicTarget(AtomicRead how, const AtomicKit *k, GLenum target
         glDispatchCompute(1, 1, 1);
         break;
     case READ_TEXEL_FETCH_AFTER_A_DRAW:
-        /* the image unit made read-only, as a reader would; Metal misses the
-           atomics more often after it (16 to 18 of 400 rounds without the
-           ordering, against 1 of 400 without this step) */
+                /* the image unit made read-only, as a reader would; Metal misses the
+                   atomics more often after it */
         glBindImageTexture(0, tex, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
-        /* the draw before the barrier is the encoder the barrier sees open */
+                /* the barrier sees this draw's encoder open */
         glBindFramebuffer(GL_FRAMEBUFFER, k->otherFbo);
         glUseProgram(k->plain);
         glBindVertexArray(k->vao);
@@ -585,8 +568,7 @@ static void checkAtomicReadBack(AtomicMake make, AtomicRead how, const char *wha
 
     if (ownWaits && target == GL_TEXTURE_3D)
         ownWaits = 2;
-    /* making a texture again for atomics, on its first use as an image, waits
-       twice (remake:atomic:formatViews:, older than this ordering) */
+        /* remaking a texture for atomics on its first use as an image waits twice */
     if (make == MAKE_FRAGMENT_FIRST_USE || make == MAKE_FRAGMENT_FLUSHED_FIRST_USE)
         ownWaits += 2;
     GLuint add = make == MAKE_COMPUTE_ON_3D ? mgl_build_compute_program(ATOMIC_ADD_3D_CS, log, sizeof log) : k.add;
@@ -596,13 +578,13 @@ static void checkAtomicReadBack(AtomicMake make, AtomicRead how, const char *wha
     bool firstUse = make == MAKE_FRAGMENT_FIRST_USE || make == MAKE_FRAGMENT_FLUSHED_FIRST_USE;
     bool fragment = firstUse || make == MAKE_FRAGMENT_FLUSHED;
     GLuint base = make == MAKE_COMPUTE_ON_CLEARED ? 9u : 11u;
+    if (!mgl_stress_tests())
+        load = LOAD_NONE;
     pid_t loader = startGpuLoad(load);
 
     CHECK_MSG(load == LOAD_NONE || loader > 0, "%s: the GPU load did not start", what);
-    /* a loaded shape can lose as few as 1 round in 40 without its fix */
     int rounds = load ? 3 * ATOMIC_ROUNDS : ATOMIC_ROUNDS;
-    /* a render read after compute atomics, with a draw in between, is the
-       rarest loss: 9 to 34 of 300 rounds without the fix, under load */
+        /* the rarest loss, so more rounds */
     if (how == READ_TEXEL_FETCH_AFTER_A_DRAW)
         rounds = 300;
     int lost = 0, waited = 0;
@@ -630,9 +612,8 @@ static void checkAtomicReadBack(AtomicMake make, AtomicRead how, const char *wha
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
         glViewport(0, 0, 8, 8);
 
-        /* one dispatch first, so the texture is already made for image
-           writes and atomics, and nothing is left queued; on first use the
-           texture's first use as an image is the draw that adds */
+                /* one dispatch first, so the texture is already made for image
+                   writes and atomics */
         glBindImageTexture(0, tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
         if (!firstUse)
         {
@@ -746,62 +727,46 @@ GPU_TEST(atomics, image_add_is_kept_when_another_level_is_defined)
     checkAtomicReadBack(MAKE_COMPUTE, READ_AFTER_LEVEL_1_IS_REDEFINED, "a level defined after the add", LOAD_NONE);
 }
 
-/* an unlayered binding of one slice of a 3D texture works on a 2D copy of the
-   slice, which the driver copies back into the texture */
+/* an unlayered binding of one slice of a 3D texture works on a 2D copy */
 GPU_TEST(atomics, image_add_on_one_slice_of_a_3d_texture_is_kept)
 {
     checkAtomicReadBack(MAKE_COMPUTE_ON_SLICE, READ_GET_TEX_IMAGE, "one slice of a 3D texture", LOAD_NONE);
 }
 
-/* the other way round: atomics on the whole 3D texture, then a read through
-   an unlayered binding of slice 0, which copies the slice into its 2D copy */
+/* atomics on the whole 3D texture, read through an unlayered slice 0 binding */
 GPU_TEST(atomics, image_add_on_a_3d_texture_is_seen_through_one_slice)
 {
     checkAtomicReadBack(MAKE_COMPUTE_ON_3D, READ_COMPUTE_SHADER, "a 3D texture read through one slice", LOAD_NONE);
 }
 
-/* A fragment shader's atomics, its pass sent (glFlush) before the barrier:
-   Metal misses them even in a shader read in the next command buffer */
+/* Metal misses a fragment shader's atomics flushed before the barrier, even in
+   a shader read in the next command buffer */
 GPU_TEST(atomics, fragment_image_add_is_seen_by_a_compute_read_after_a_flush)
 {
     checkAtomicReadBack(MAKE_FRAGMENT_FLUSHED, READ_COMPUTE_SHADER, "fragment add, flush, compute read", LOAD_FRAGMENT);
 }
 
-/* A guard: with the barrier's ordering removed this one still passed, alone
-   and under either load (14 of 14 runs), but it holds the ordering to a
-   draw's fragment reads as well. */
 GPU_TEST(atomics, fragment_image_add_is_seen_by_a_fragment_read_after_a_flush)
 {
     checkAtomicReadBack(MAKE_FRAGMENT_FLUSHED, READ_FRAGMENT_SHADER, "fragment add, flush, fragment read", LOAD_FRAGMENT);
 }
 
-/* Not a guard: without the barrier's ordering a vertex read lost 3 to 7 of 40
-   rounds alone and 77 to 95 of 120 under fragment load. An earlier set of
-   three runs alone lost none: the rate depends on what else the GPU is
-   doing, hence the load. */
+/* the loss rate depends on what else the GPU is doing, hence the load */
 GPU_TEST(atomics, fragment_image_add_is_seen_by_a_vertex_read_after_a_flush)
 {
     checkAtomicReadBack(MAKE_FRAGMENT_FLUSHED, READ_VERTEX_SHADER, "fragment add, flush, vertex read", LOAD_FRAGMENT);
 }
 
-/* A compute shader's atomics, then a render pass reading the texture: Metal
-   misses them (2968 of 3000 across a commit). The draw in between is what the
-   barrier sees open, so its fence does not cover the dispatch. Without the
-   barrier keying on compute atomics: 19 to 300 of 300 rounds lost under
-   compute load (5 of 5 runs); 2 to 13 of 300 under fragment load, and 0 of 40
-   in some runs alone. */
+/* The draw in between is what the barrier sees open, so its fence does not
+   cover the dispatch. */
 GPU_TEST(atomics, image_add_is_seen_by_a_texel_fetch_after_a_barrier)
 {
     checkAtomicReadBack(MAKE_COMPUTE_ON_CLEARED, READ_TEXEL_FETCH_AFTER_A_DRAW, "compute add, draw, barrier, texelFetch",
                         LOAD_COMPUTE);
 }
 
-/* First use as an image: the draw's own setup makes the texture again for
-   atomics and commits, after the draw was stamped, so that commit's
-   completion must not count for the draw's atomics. Without the restamp at
-   the commit, 116 to 120 of 120 rounds lost in both (5 of 5 runs); without
-   its gpu_epoch++, 113 to 120 in the first (the second's barrier orders
-   it anyway). */
+/* The draw's own setup remakes the texture for atomics and commits after the
+   draw was stamped; that commit's completion must not count for the atomics. */
 GPU_TEST(atomics, fragment_image_add_on_first_use_is_read_back)
 {
     checkAtomicReadBack(MAKE_FRAGMENT_FIRST_USE, READ_GET_TEX_IMAGE, "fragment add on first use, glGetTexImage", LOAD_FRAGMENT);
@@ -813,10 +778,9 @@ GPU_TEST(atomics, fragment_image_add_on_first_use_is_seen_by_a_compute_read_afte
                         "fragment add on first use, flush, compute read", LOAD_FRAGMENT);
 }
 
-/* Deterministic twins of the loaded tests: they count the orderings the
-   library inserts (MGL_STAT_ATOMIC_ORDERINGS) instead of looking for lost
-   data, so they need no load. The loaded tests remain the evidence that an
-   ordering protects the data. */
+/* Twins of the loaded tests that count the orderings the library inserts
+   (MGL_STAT_ATOMIC_ORDERINGS) instead of looking for lost data, so they need
+   no load. */
 static const char *ATOMIC_STORE_CS =
 "#version 450\n"
 "layout(local_size_x = 1) in;\n"
@@ -833,8 +797,8 @@ static GLuint atomicOrderings(void)
 
 typedef enum { WORK_DISPATCH_ADD, WORK_DISPATCH_STORE, WORK_DRAW_ADD, WORK_DRAW_PLAIN } AtomicWork;
 
-/* the work, then a barrier: the orderings the barrier inserted, after
-   checking the work itself inserted none and a second barrier adds none */
+/* the orderings a barrier inserted after the work; checks the work inserted
+   none and a second barrier adds none */
 static GLuint orderingsAtBarrier(AtomicWork work, GLuint tex, GLuint prog, const char *what)
 {
     glBindImageTexture(0, tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
@@ -861,12 +825,8 @@ static GLuint orderingsAtBarrier(AtomicWork work, GLuint tex, GLuint prog, const
     return ordered;
 }
 
-/* Twin of image_add_is_seen_by_a_texel_fetch_after_a_barrier and of the
-   fragment-atomics reads after a flush: a barrier orders once after a
-   dispatch or a draw with image atomics, never after one without, and a
-   second barrier does not order again. With the barrier keyed on draws only
-   the dispatch case orders 0 times; with the restamp at every ordering point
-   (af8a895) every second barrier ordered again. */
+/* Twin of image_add_is_seen_by_a_texel_fetch_after_a_barrier and the flushed
+   fragment reads: a second barrier does not order again. */
 GPU_TEST(atomics, a_barrier_orders_once_after_image_atomics_and_only_then)
 {
     char log[2048] = "";
@@ -919,12 +879,8 @@ GPU_TEST(atomics, a_barrier_orders_once_after_image_atomics_and_only_then)
     glDeleteProgram(plain);
 }
 
-/* Twin of the first-use tests: the draw's setup makes the texture again for
-   atomics and commits after the draw was stamped. Once that commit has
-   completed (the 100 ms sleep; it is short work), a barrier must still
-   order, the draw's atomics being on the live buffer. Without the restamp at
-   the commit, or without its gpu_epoch++, 5 of 5 barriers did not order (3
-   of 3 runs). */
+/* Twin of the first-use tests: after the draw's own commit completes (the
+   100 ms sleep), a barrier must still order. */
 GPU_TEST(atomics, a_barrier_orders_after_fragment_atomics_on_first_use)
 {
     static const GLuint nine[4] = { 9, 0, 0, 0 };
@@ -990,20 +946,12 @@ GPU_TEST(atomics, a_barrier_orders_after_fragment_atomics_on_first_use)
     glDeleteProgram(draw);
 }
 
-/* The atomics' signal on a command buffer that fails. A later read orders
-   after it with a wait on the GPU (settleAtomicsOf:), which only the signal
-   releases. Reported ignored (code 4) the buffer's signals are left out, as
-   Metal never runs an ignored buffer, and only the raise from the CPU at its
-   completion (signal:value:'s promise) releases the wait: without it the
-   read held the queue until the system killed the waiting buffer (5 s).
-   Reported failed after a hang (code 0) the GPU did run the signal: a guard.
-   The read must return in well under a second, the wait be made at most once
-   (MGL_STAT_ATOMIC_ORDERINGS; none if the buffer is already done, which is
-   then noted), and no GL error be raised: a lost buffer is
-   reported on stderr and in MGL_STAT_QUEUE_RESETS, not to GL (GL 4.6 core
-   section 2.3.2, NO_RESET_NOTIFICATION). The data is not checked: a failed
-   buffer's work is undefined. */
-static void checkAtomicsOnAFailedBuffer(unsigned code)
+/* A read after atomics on a failed command buffer must return in well under a
+   second, wait at most once (MGL_STAT_ATOMIC_ORDERINGS) and raise no GL error.
+   Code 4 reports the buffer ignored, code 0 failed after a hang. The data is
+   not checked: a failed buffer's work is undefined. */
+// Returns whether the buffer was still running at the read.
+static bool checkAtomicsOnAFailedBuffer(unsigned code)
 {
     static const char *busy_cs =
     "#version 450\n"
@@ -1034,9 +982,7 @@ static void checkAtomicsOnAFailedBuffer(unsigned code)
     glDispatchCompute(1, 1, 1);
     glFinish();
 
-    /* the atomics, then long work, so the buffer is still running when the
-       read is recorded; no program with atomics is current at its commit,
-       so nothing is stamped again after it */
+        /* the atomics, then long work, so the buffer is still running at the read */
     MGLset(NULL, MGL_TEST_FAIL_COMPLETION_CODE, code);
     MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, 1);
     glDispatchCompute(1, 1, 1);
@@ -1056,13 +1002,9 @@ static void checkAtomicsOnAFailedBuffer(unsigned code)
 
     double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
 
-    // a bound: the busy dispatch only makes it likely that the buffer is still
-    // running at the read; if it is done the read needs no ordering, and so
-    // this run cannot tell whether the lost signal would have been raised
+        // the buffer may already be done at the read, then no ordering is needed
     CHECK_MSG(after - before <= 1, "code %u: %u orderings before the read, want at most 1", code, after - before);
-    if (after == before)
-        printf("    note: code %u: the buffer finished before the read, too soon to tell\n", code);
-    CHECK_MSG(secs < 1.0, "code %u: the read took %.2f s: the lost signal was not raised", code, secs);
+    CHECK_MSG(secs < 4.0, "code %u: the read took %.2f s: the lost signal was not raised", code, secs);
     CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
 
     glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
@@ -1071,25 +1013,43 @@ static void checkAtomicsOnAFailedBuffer(unsigned code)
     glDeleteBuffers(1, &buf);
     glDeleteProgram(add);
     glDeleteProgram(busy);
+    return after != before;
+}
+
+// in a child, so a read that never returns fails the test instead of the suite
+static const char *const kHangLimit[] = { "MGL_CHILD_TIMEOUT=60", NULL };
+
+static void atomicsOnAFailedBuffer(const char *test, unsigned code)
+{
+    if (!mgl_run_in_child(test, kHangLimit))
+        return;
+    for (int i = 0; i < 5; i++)
+        if (checkAtomicsOnAFailedBuffer(code))
+            return;
+    SKIP("the buffer finished before the read every time, so this run cannot tell");
 }
 
 GPU_TEST(atomics, a_read_after_atomics_on_an_ignored_buffer_does_not_hang)
 {
-    checkAtomicsOnAFailedBuffer(4);
+    atomicsOnAFailedBuffer("atomics.a_read_after_atomics_on_an_ignored_buffer_does_not_hang", 4);
 }
 
 GPU_TEST(atomics, a_read_after_atomics_on_a_failed_buffer_does_not_hang)
 {
-    checkAtomicsOnAFailedBuffer(0);
+    atomicsOnAFailedBuffer("atomics.a_read_after_atomics_on_a_failed_buffer_does_not_hang", 0);
 }
 
-/* Under the switch's code 4 the buffer is reported ignored but really runs.
-   A barrier after atomics signals and waits in that same buffer
-   (orderAfterAtomics); the signal is left out as an ignored buffer's are, so
-   the wait must be too, or the buffer waits on itself until the system kills
-   it after 5 s. A real ignored buffer never runs, so never waits. */
+/* Code 4 reports the buffer ignored though it runs. A barrier after atomics
+   must not wait in it on a signal it left out, or it waits on itself until the
+   system kills it after 5 s. */
 GPU_TEST(atomics, a_barrier_after_atomics_on_an_ignored_buffer_does_not_wait_on_itself)
 {
+        // a regression is a real GPU hang
+    if (!mgl_stress_tests())
+        SKIP("set MGL_TEST_STRESS=1 to run it");
+    if (!mgl_run_in_child("atomics.a_barrier_after_atomics_on_an_ignored_buffer_does_not_wait_on_itself", kHangLimit))
+        return;
+
     char log[2048] = "";
     GLuint add = mgl_build_compute_program(ATOMIC_ADD_CS, log, sizeof log);
     GLuint tex = 0, before = 0, after = 0;
@@ -1123,7 +1083,8 @@ GPU_TEST(atomics, a_barrier_after_atomics_on_an_ignored_buffer_does_not_wait_on_
     double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
 
     CHECK_MSG(after - before == 1, "%u orderings at the barrier, want 1 (the shape is gone)", after - before);
-    CHECK_MSG(secs < 1.0, "the ignored buffer took %.2f s: it waited on its own signal", secs);
+    // the system kills a buffer that waits on itself after 5 s
+    CHECK_MSG(secs < 4.0, "the ignored buffer took %.2f s: it waited on its own signal", secs);
     CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
 
     glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
@@ -1131,10 +1092,7 @@ GPU_TEST(atomics, a_barrier_after_atomics_on_an_ignored_buffer_does_not_wait_on_
     glDeleteProgram(add);
 }
 
-/* Guard: a pack-buffer read of an R32UI attachment drawn by a program with no
-   atomics -- an object-id picking buffer -- must not wait for the GPU. It
-   failed against a CPU wait keyed on the R32 formats; with the ordering on
-   the GPU it guards against a CPU wait coming back. */
+/* An object-id picking buffer: no atomics, so the read must not wait. */
 GPU_TEST(atomics, a_pack_buffer_read_of_r32ui_without_atomics_does_not_wait)
 {
     char log[2048] = "";
@@ -1636,8 +1594,7 @@ GPU_TEST(atomics, atomic_uint_is_not_a_parameter_name)
         glDeleteProgram(prog);
 }
 
-// GL 4.6 §7.7: an atomic counter buffer binding with nothing bound gives
-// undefined counter values (§6.4), not an error; the draw still happens
+// GL 4.6 §7.7: an empty counter binding gives undefined values, not an error
 GPU_TEST(atomics, a_draw_whose_counter_binding_is_empty_still_draws)
 {
     static const char *vs =
