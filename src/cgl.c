@@ -34,6 +34,7 @@
 
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/CGLIOSurface.h>
+#include <IOSurface/IOSurface.h>
 
 #include "mgl_log.h"
 
@@ -73,6 +74,9 @@ void glDisable(GLenum cap);
 // top row first, and the second brings them up to date before a draw reads them.
 #define CGLCP_DRAWABLE_TEXTURE 997
 #define CGLCP_UPDATE_TEXTURE 300
+// Another of them: an IOSurface by id into the bound texture, { id, target, internal
+// format, width, height, format, type, plane }, for its IOSurface-backed images.
+#define CGLCP_IOSURFACE_TEXTURE 910
 
 void mglCGLWatchViews(void);
 bool mglCGLAttachWindow(GLMContext glm, int window_number, void **view);
@@ -585,6 +589,16 @@ CGLError CGLSetParameter(CGLContextObj ctx, CGLContextParameter pname, const GLi
         case CGLCP_UPDATE_TEXTURE:
             updateDrawableTexture(ctx);
             return kCGLNoError;
+        case CGLCP_IOSURFACE_TEXTURE:
+        {
+            IOSurfaceRef s = IOSurfaceLookup((IOSurfaceID)params[0]);
+            bool ok = s && mglCGLTexImageIOSurface(ctx->glm, (GLenum)params[1], (GLenum)params[2], params[3], params[4],
+                                                   (GLenum)params[5], (GLenum)params[6], s, (GLuint)params[7]);
+
+            if (s)
+                CFRelease(s);
+            return ok ? kCGLNoError : kCGLBadValue;
+        }
         // hints MooGL has nothing to do with
         case kCGLCPSurfaceSurfaceVolatile:
         case kCGLCPReclaimResources:

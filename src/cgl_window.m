@@ -182,6 +182,17 @@ bool mglCGLTexImageIOSurface(GLMContext ctx, GLenum target, GLenum internal_form
     @autoreleasepool {
         id renderer = (__bridge id)ctx->mtl_funcs.mtlObj;
         MTLPixelFormat pf = surfaceFormat(surface, plane);
+
+        // 8-bit pixels read the way format says, as Apple's does (Core Animation
+        // reads 'RGBA' surfaces as BGRA and swaps them back in its shader)
+        if (IOSurfaceGetBytesPerElementOfPlane(surface, plane) == 4 &&
+            (type == GL_UNSIGNED_BYTE || type == GL_UNSIGNED_INT_8_8_8_8_REV))
+        {
+            if (format == GL_BGRA)
+                pf = MTLPixelFormatBGRA8Unorm;
+            else if (format == GL_RGBA)
+                pf = MTLPixelFormatRGBA8Unorm;
+        }
         MTLTextureDescriptor *desc;
         id<MTLTexture> t;
 

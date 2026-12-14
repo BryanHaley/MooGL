@@ -30,6 +30,8 @@
 #include <limits.h>
 #include <pthread.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <stdbool.h>
 #include <CoreFoundation/CoreFoundation.h>
 
 #define CL_CGL_DEVICE_FOR_CURRENT_VIRTUAL_SCREEN_APPLE 0x10000002
@@ -187,20 +189,59 @@ cl_int clSetKernelArgsListAPPLE(cl_kernel kernel, cl_uint num_args, ...)
     return err;
 }
 
-/* what MooCL has no way to do: fail the way the caller can check */
-
-#define FAIL_MEM(name, ...)                                                          \
-    cl_mem name(__VA_ARGS__, cl_int *errcode_ret)                                    \
-    {                                                                                \
-        if (errcode_ret)                                                             \
-            *errcode_ret = CL_INVALID_OPERATION;                                     \
-        return NULL;                                                                 \
+/* an image over a surface plane's own memory: MooCL's CPU device works in it
+   directly (CoreUI's controls are drawn into IOSurfaces this way) */
+static cl_mem image_on_surface(cl_context c, cl_mem_flags f, const cl_image_format *fmt, size_t w, size_t h,
+                               void *s, size_t plane, cl_int *errcode_ret)
+{
+    size_t (*planes)(void *) = dlsym(RTLD_DEFAULT, "IOSurfaceGetPlaneCount");
+    void *(*base)(void *, size_t) = dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddressOfPlane");
+    size_t (*row)(void *, size_t) = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRowOfPlane");
+    size_t (*width)(void *, size_t) = dlsym(RTLD_DEFAULT, "IOSurfaceGetWidthOfPlane");
+    size_t (*height)(void *, size_t) = dlsym(RTLD_DEFAULT, "IOSurfaceGetHeightOfPlane");
+    void *(*base0)(void *) = dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
+    size_t (*row0)(void *) = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+    size_t (*width0)(void *) = dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
+    size_t (*height0)(void *) = dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
+    if (!s || !planes || !base || !row || !width || !height || !base0 || !row0 || !width0 || !height0) {
+        if (errcode_ret)
+            *errcode_ret = CL_INVALID_VALUE;
+        return NULL;
     }
+    /* 8-bit channels only: Core Image's software renderer crashed MooCL's CPU device
+       on half-float ones, and falls back when this fails */
+    if (fmt->image_channel_data_type != CL_UNORM_INT8) {
+        if (errcode_ret)
+            *errcode_ret = CL_INVALID_OPERATION;
+        return NULL;
+    }
+    bool planar = planes(s) > 0; /* a surface without planes is plane 0 */
+    cl_image_desc d = { CL_MEM_OBJECT_IMAGE2D };
+    d.image_width = w ? w : planar ? width(s, plane) : width0(s);
+    d.image_height = h ? h : planar ? height(s, plane) : height0(s);
+    d.image_row_pitch = planar ? row(s, plane) : row0(s);
+    return clCreateImage(c, f | CL_MEM_USE_HOST_PTR, fmt, &d, planar ? base(s, plane) : base0(s), errcode_ret);
+}
 
-FAIL_MEM(clCreateImageFromIOSurface2DAPPLE, cl_context c, cl_mem_flags f, const cl_image_format *fmt,
-         size_t w, size_t h, void *iosurface)
-FAIL_MEM(clCreateImageFromIOSurfaceWithPropertiesAPPLE, cl_context c, cl_mem_flags f,
-         const cl_image_format *fmt, const cl_image_desc *desc, void *props)
+cl_mem clCreateImageFromIOSurface2DAPPLE(cl_context c, cl_mem_flags f, const cl_image_format *fmt, size_t w, size_t h,
+                                         void *iosurface, cl_int *errcode_ret)
+{
+    return image_on_surface(c, f, fmt, w, h, iosurface, 0, errcode_ret);
+}
+
+cl_mem clCreateImageFromIOSurfaceWithPropertiesAPPLE(cl_context c, cl_mem_flags f, const cl_image_format *fmt,
+                                                     const cl_image_desc *desc, intptr_t *props, cl_int *errcode_ret)
+{
+    void *s = NULL;
+    size_t plane = 0;
+    for (; props && props[0]; props += 2)
+        if (props[0] == 0x10000019) /* CL_IOSURFACE_REF_APPLE */
+            s = (void *)props[1];
+        else if (props[0] == 0x1000001a) /* CL_IOSURFACE_PLANE_APPLE */
+            plane = (size_t)props[1];
+    return image_on_surface(c, f, fmt, desc ? desc->image_width : 0, desc ? desc->image_height : 0, s, plane,
+                            errcode_ret);
+}
 
 cl_event clCreateEventFromGLsyncKHR(cl_context context, cl_GLsync sync, cl_int *errcode_ret)
 {
