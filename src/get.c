@@ -50,6 +50,40 @@ enum {
     kBool, kInt, kFloat, kDouble, kInt64
 };
 
+void mglGetFramebufferAttachmentParameteriv(GLMContext ctx, GLenum target, GLenum attachment, GLenum pname, GLint *params);
+
+// GL 4.6 core E.2.2 removed the *_BITS queries; core contexts answer them anyway,
+// from the bound draw framebuffer's attachments.
+GLint mglFramebufferBits(GLMContext ctx, GLenum pname)
+{
+    GLint v = 0;
+    GLenum attachment, what;
+    GLenum err = STATE(error);
+
+    switch (pname)
+    {
+        case 0x0D52: /* GL_RED_BITS */ what = GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE; break;
+        case 0x0D53: /* GL_GREEN_BITS */ what = GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE; break;
+        case 0x0D54: /* GL_BLUE_BITS */ what = GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE; break;
+        case 0x0D55: /* GL_ALPHA_BITS */ what = GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE; break;
+        case 0x0D56: /* GL_DEPTH_BITS */ what = GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE; break;
+        default: what = GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE; break;
+    }
+
+    if (STATE(framebuffer))
+        attachment = pname == 0x0D56 /* GL_DEPTH_BITS */ ? GL_DEPTH_ATTACHMENT :
+                     pname == 0x0D57 /* GL_STENCIL_BITS */ ? GL_STENCIL_ATTACHMENT : GL_COLOR_ATTACHMENT0;
+    else
+        attachment = pname == 0x0D56 /* GL_DEPTH_BITS */ ? GL_DEPTH : pname == 0x0D57 /* GL_STENCIL_BITS */ ? GL_STENCIL : GL_BACK_LEFT;
+
+    ctx->error_suppress++;
+    mglGetFramebufferAttachmentParameteriv(ctx, GL_DRAW_FRAMEBUFFER, attachment, what, &v);
+    ctx->error_suppress--;
+    STATE(error) = err;
+
+    return v;
+}
+
 // set value based on type from ctx->state.var
 #define RET_TYPE_VAR(__TYPE__, __VALUE__) \
 switch(type) {  \
@@ -360,6 +394,13 @@ void mglWriteTypedValues(void *data, GLuint type, const GLdouble *v, int count)
      GL_SUBGROUP_FEATURE_SHUFFLE_BIT_KHR | GL_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT_KHR | \
      GL_SUBGROUP_FEATURE_CLUSTERED_BIT_KHR | GL_SUBGROUP_FEATURE_QUAD_BIT_KHR)
 
+// Metal lines are one pixel; compatibility contexts draw wider ones as quads
+#ifdef MGL_COMPAT_CONTEXTS
+#define MAX_LINE_WIDTH (ctx->compat ? 16.0 : 1.0)
+#else
+#define MAX_LINE_WIDTH 1.0
+#endif
+
 static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
 {
     // GL 4.6 2.2.2: colours and depths read as integers span the whole integer range
@@ -393,7 +434,7 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         case 0x0B13: RET_TYPE_VAR(type, point_size_granularity); break; // GL_POINT_SIZE_GRANULARITY
         case 0x0B21: RET_TYPE_VAR(type, line_width); break; // GL_LINE_WIDTH
         // Metal lines are one pixel; compatibility contexts draw wider ones as quads
-        case 0x0B22: RET_PAIR(1.0, ctx->compat ? 16.0 : 1.0); break; // GL_LINE_WIDTH_RANGE
+        case 0x0B22: RET_PAIR(1.0, MAX_LINE_WIDTH); break; // GL_LINE_WIDTH_RANGE
         case 0x0B23: RET_TYPE_VAR(type, line_width_granularity); break; // GL_LINE_WIDTH_GRANULARITY
         case 0x0B40: RET_TYPE_VAR(type, polygon_mode); break; // GL_POLYGON_MODE
         case 0x0B45: RET_TYPE_VAR(type, cull_face_mode); break; // GL_CULL_FACE_MODE
@@ -424,7 +465,19 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         case 0x0BE1: RET_TYPE_VAR(type, blend_src_rgb[0]); break; // GL_BLEND_SRC
 
         case 0x0BF0: RET_TYPE_VAR(type, logic_op_mode); break; // GL_LOGIC_OP_MODE
-        case 0x0C01: RET_TYPE(type, draw_buffer); break; // GL_DRAW_BUFFER
+        // GL_DRAW_BUFFER: the first draw buffer of the bound draw framebuffer,
+        // whichever framebuffer a DSA call changed last
+        case 0x0C01: {
+            Framebuffer *fbo = ctx->state.framebuffer;
+            GLenum b = fbo ? (fbo->n_draw_buffers ? fbo->draw_buffers[0] : GL_NONE) : ctx->state.default_draw_buffer;
+
+            RET_TYPE_CONST(type, b);
+            break;
+        }
+
+        // window properties of the bound draw framebuffer; an FBO has neither
+        case 0x0C32: RET_TYPE_CONST(type, (GLboolean)(!ctx->state.framebuffer && !ctx->present_on_flush)); break; // GL_DOUBLEBUFFER
+        case 0x0C33: RET_TYPE_CONST(type, (GLboolean)GL_FALSE); break; // GL_STEREO
         case 0x0C02: RET_TYPE(type, read_buffer); break; // GL_READ_BUFFER
 
         case 0x0C10: { GLdouble v[4]; int n = mglIndexedStateValues(ctx, GL_SCISSOR_BOX, 0, v); mglWriteTypedValues(data, type, v, n); } break; // GL_SCISSOR_BOX
@@ -513,12 +566,12 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         case 0x0D38: RET_TYPE_VAR(type, max_projection_stack_depth); break; // GL_MAX_PROJECTION_STACK_DEPTH
         case 0x0D39: RET_TYPE_VAR(type, max_texture_stack_depth); break; // GL_MAX_TEXTURE_STACK_DEPTH
         case 0x0D51: RET_TYPE_VAR(type, index_bits); break; // GL_INDEX_BITS
-        case 0x0D52: RET_TYPE_VAR(type, red_bits); break; // GL_RED_BITS
-        case 0x0D53: RET_TYPE_VAR(type, green_bits); break; // GL_GREEN_BITS
-        case 0x0D54: RET_TYPE_VAR(type, blue_bits); break; // GL_BLUE_BITS
-        case 0x0D55: RET_TYPE_VAR(type, alpha_bits); break; // GL_ALPHA_BITS
-        case 0x0D56: RET_TYPE_VAR(type, depth_bits); break; // GL_DEPTH_BITS
-        case 0x0D57: RET_TYPE_VAR(type, stencil_bits); break; // GL_STENCIL_BITS
+        case 0x0D52: RET_TYPE_CONST(type, mglFramebufferBits(ctx, pname)); break; // GL_RED_BITS
+        case 0x0D53: RET_TYPE_CONST(type, mglFramebufferBits(ctx, pname)); break; // GL_GREEN_BITS
+        case 0x0D54: RET_TYPE_CONST(type, mglFramebufferBits(ctx, pname)); break; // GL_BLUE_BITS
+        case 0x0D55: RET_TYPE_CONST(type, mglFramebufferBits(ctx, pname)); break; // GL_ALPHA_BITS
+        case 0x0D56: RET_TYPE_CONST(type, mglFramebufferBits(ctx, pname)); break; // GL_DEPTH_BITS
+        case 0x0D57: RET_TYPE_CONST(type, mglFramebufferBits(ctx, pname)); break; // GL_STENCIL_BITS
         case 0x0D58: RET_TYPE_VAR(type, accum_red_bits); break; // GL_ACCUM_RED_BITS
         case 0x0D59: RET_TYPE_VAR(type, accum_green_bits); break; // GL_ACCUM_GREEN_BITS
         case 0x0D5A: RET_TYPE_VAR(type, accum_blue_bits); break; // GL_ACCUM_BLUE_BITS
@@ -555,7 +608,7 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         case 0x8073: RET_TYPE_VAR(type, max_3d_texture_size); break; // GL_MAX_3D_TEXTURE_SIZE
         case 0x80E8: RET_TYPE_VAR(type, max_elements_vertices); break; // GL_MAX_ELEMENTS_VERTICES
         case 0x80E9: RET_TYPE_VAR(type, max_elements_indices); break; // GL_MAX_ELEMENTS_INDICES
-        case 0x846E: RET_PAIR(1.0, ctx->compat ? 16.0 : 1.0); break; // GL_ALIASED_LINE_WIDTH_RANGE
+        case 0x846E: RET_PAIR(1.0, MAX_LINE_WIDTH); break; // GL_ALIASED_LINE_WIDTH_RANGE
         case 0x846D: RET_PAIR(1.0, 511.0); break; // GL_ALIASED_POINT_SIZE_RANGE
         // Metal restarts strips, never patches
         case 0x8221:  // GL_PRIMITIVE_RESTART_FOR_PATCHES_SUPPORTED
@@ -684,6 +737,10 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         case 0x821C: RET_TYPE_VAR(type, minor_version); break; // GL_MINOR_VERSION
         case 0x821D: RET_TYPE_VAR(type, num_extensions); break; // GL_NUM_EXTENSIONS
         case 0x821E: RET_TYPE_VAR(type, context_flags); break; // GL_CONTEXT_FLAGS
+        // no robust contexts, so never a reset (GL 4.6 2.3.2, KHR_robustness)
+        case 0x8256: RET_TYPE_CONST(type, GL_NO_RESET_NOTIFICATION); break; // GL_RESET_NOTIFICATION_STRATEGY
+        // KHR_robustness issue 7: the same as the CONTEXT_FLAGS robust-access bit
+        case 0x90F3: RET_TYPE_CONST(type, (ctx->state.var.context_flags & GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT) ? GL_TRUE : GL_FALSE); break; // GL_CONTEXT_ROBUST_ACCESS
         case 0x88FF: RET_TYPE_VAR(type, max_array_texture_layers); break; // GL_MAX_ARRAY_TEXTURE_LAYERS
         case 0x8904: RET_TYPE_CONST(type, (GLint)ctx->state.var.min_program_texel_offset); break; // GL_MIN_PROGRAM_TEXEL_OFFSET
         case 0x8905: RET_TYPE_VAR(type, max_program_texel_offset); break; // GL_MAX_PROGRAM_TEXEL_OFFSET

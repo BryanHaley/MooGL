@@ -41,6 +41,16 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
 void invalidateTexture(GLMContext ctx, Texture *tex);
 static void freeLevelData(TextureLevel *lvl);
 
+// enough for a 32768 texel base level
+#define MGL_TEX_LEVEL_SLOTS 16
+
+// A mutable texture may be given levels past the end of its current chain;
+// they are kept outside the chain until it reaches them.
+static GLuint levelSlots(const Texture *tex)
+{
+    return tex->immutable_storage ? tex->mipmap_levels : MAX(tex->mipmap_levels, tex->level_slots);
+}
+
 // true once TexImage or TexStorage has actually defined this level
 static bool texLevelDefined(Texture *tex, GLuint face, GLint level)
 {
@@ -50,7 +60,7 @@ static bool texLevelDefined(Texture *tex, GLuint face, GLint level)
     if (tex->faces[face].levels == NULL)
         return false;
 
-    if ((GLuint)level >= tex->mipmap_levels)
+    if ((GLuint)level >= levelSlots(tex))
         return false;
 
     return tex->faces[face].levels[level].complete;
@@ -358,6 +368,12 @@ static void syncTextureBindings(GLMContext ctx)
     }
 }
 
+// for code that sets the units directly and puts them back
+void mglSyncTextureBindings(GLMContext ctx)
+{
+    syncTextureBindings(ctx);
+}
+
 #pragma mark basic tex calls bind / delete / gen...
 void mglGenTextures(GLMContext ctx, GLsizei n, GLuint *textures)
 {
@@ -390,6 +406,12 @@ void mglCreateTextures(GLMContext ctx, GLenum target, GLsizei n, GLuint *texture
     }
 }
 
+// another context of the share group may change what this one has bound
+static inline bool sharedWithAnother(GLMContext ctx)
+{
+    return ctx->state.share && SHARED(context_count) > 1;
+}
+
 void mglBindTexture(GLMContext ctx, GLenum target, GLuint texture)
 {
     GLuint active_texture;
@@ -406,6 +428,9 @@ void mglBindTexture(GLMContext ctx, GLenum target, GLuint texture)
         ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
         // a texture keeps the target it was first bound to
         ERROR_CHECK_RETURN(ptr->target == 0 || ptr->target == normalizeTextureTarget(target), GL_INVALID_OPERATION);
+
+        // may make another context's changes visible (5.3.3 rule 4)
+        mglNoteBind(ctx, &ptr->bound_at);
     }
     else
     {
@@ -414,8 +439,16 @@ void mglBindTexture(GLMContext ctx, GLenum target, GLuint texture)
 
     active_texture = STATE(active_texture);
 
+    // Unlikely: binds nearly always change. Not for a buffer texture, nor while
+    // another context shares the group: a bind must make its changes visible
+    // (GL 4.6 5.3, D.3.3 rule 4).
+    if (__builtin_expect(ptr && STATE(texture_units[active_texture].textures[index]) == ptr &&
+                         STATE(active_textures[active_texture]) == ptr, 0) &&
+        ptr->target != GL_TEXTURE_BUFFER && !sharedWithAnother(ctx))
+        return;
+
     GLuint mask_index = active_texture / 32;
-    GLuint mask = (0x1 << active_texture);
+    GLuint mask = 0x1u << (active_texture % 32);
 
     if (ptr)
     {
@@ -466,6 +499,8 @@ bool mglIsImageUnitFormat(GLenum f)
     return false;
 }
 
+void mglNoteBufferTextureWritable(GLMContext ctx, const Texture *tex);
+
 void mglBindImageTexture(GLMContext ctx, GLuint unit, GLuint texture, GLint level, GLboolean layered, GLint layer, GLenum access, GLenum internalformat)
 {
     Texture *ptr;
@@ -494,6 +529,9 @@ void mglBindImageTexture(GLMContext ctx, GLuint unit, GLuint texture, GLint leve
         MGL_ERR("MGL Error: mglBindImageTexture: texture %d not found\n", texture);
         ERROR_RETURN(GL_INVALID_VALUE);
     }
+
+    // may make another context's changes visible (5.3.3 rule 4)
+    mglNoteBind(ctx, &ptr->bound_at);
 
     // ERROR_CHECK_RETURN(level >= 0, GL_INVALID_VALUE);
     if (level < 0) {
@@ -554,6 +592,10 @@ void mglBindImageTexture(GLMContext ctx, GLuint unit, GLuint texture, GLint leve
     ctx->state.image_units[unit] = unit_params;
     (ptr->view_of ? ptr->view_of : ptr)->image_write = GL_TRUE;
 
+    // a shader may write the buffer a buffer texture views through the unit
+    if (ptr->target == GL_TEXTURE_BUFFER && access != GL_READ_ONLY)
+        mglNoteBufferTextureWritable(ctx, ptr);
+
     // another format of the same size reads the texels as that format, which
     // Metal only allows on a texture made to be viewed that way; the renderer
     // remakes it before the next draw that needs it
@@ -589,6 +631,35 @@ static bool framebufferHolds(GLMContext ctx, const Texture *tex)
     }
 
     return false;
+}
+
+static void markFramebuffersHolding(GLMContext ctx, const Texture *tex)
+{
+    for (size_t k = 0; k < STATE(framebuffer_table).size; k++)
+    {
+        Framebuffer *fb = (Framebuffer *)STATE(framebuffer_table).keys[k].data;
+        bool holds = false;
+
+        if (fb == NULL)
+            continue;
+
+        for (int i = 0; i < MAX_COLOR_ATTACHMENTS && !holds; i++)
+            holds = attachmentHolds(&fb->color_attachments[i], tex);
+
+        if (holds || attachmentHolds(&fb->depth, tex) || attachmentHolds(&fb->stencil, tex))
+        {
+            fb->dirty_bits |= DIRTY_FBO_BINDING;
+            STATE(dirty_bits) |= DIRTY_FBO;
+        }
+    }
+}
+
+// A pass open on a framebuffer holding the old storage still draws into it, so
+// the next clear or draw starts a new pass, as invalidateTexture does.
+static void noteStorageRemade(GLMContext ctx, Texture *tex)
+{
+    if (tex->mtl_data)
+        markFramebuffersHolding(ctx, tex);
 }
 
 // GL detaches a deleted texture from the framebuffers bound now, as though
@@ -754,7 +825,7 @@ void mglDeleteTextures(GLMContext ctx, GLsizei n, const GLuint *textures)
 
             deleteHashElement(&SHARED(texture_table), name);
             mglForgetObjectLabel(ctx, GL_TEXTURE, name, NULL);
-            mglForgetBufferTexture(name);
+            mglForgetBufferTexture(ctx, name);
 
             if (held)
                 ;
@@ -783,13 +854,22 @@ bool mglTextureSamplingComplete(Texture *tex, const TextureParameter *sampler)
         tex->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY || tex->view_of || tex->view_count)
         return true;
 
+    // GL 4.6 8.14.3: immutable textures clamp level_base to [0, levels - 1] and
+    // level_max to [level_base, levels - 1]
+    if (tex->immutable_storage && tex->mipmap_levels && base >= tex->mipmap_levels)
+        base = tex->mipmap_levels - 1;
+
     if (base >= tex->mipmap_levels || tex->faces[0].levels == NULL)
         return false;
 
-    // a level given the wrong size anywhere in the chain sampling reads
-    if (tex->mismatched_levels && minf != GL_NEAREST && minf != GL_LINEAR &&
-        (tex->mismatched_levels >> (base + 1)) != 0)
-        return false;
+    if (tex->mismatched_levels && minf != GL_NEAREST && minf != GL_LINEAR && base < 31)
+    {
+        GLuint last = MIN(MIN((GLuint)tex->params.max_level, tex->mipmap_levels - 1), 31u);
+        GLuint span = last > base ? (GLuint)(((1ull << (last + 1)) - 1) & ~((1ull << (base + 1)) - 1)) : 0;
+
+        if (tex->mismatched_levels & span)
+            return false;
+    }
 
     const TextureLevel *b = &tex->faces[0].levels[base];
 
@@ -820,11 +900,11 @@ bool mglTextureSamplingComplete(Texture *tex, const TextureParameter *sampler)
     if (minf == GL_NEAREST || minf == GL_LINEAR)
         return true;
 
-    if (base > tex->params.max_level)
-        return false;
-
     if (tex->immutable_storage)
         return true;
+
+    if (base > tex->params.max_level)
+        return false;
 
     // the chain from the base level down to 1x1, or to the max level
     bool layers_in_h = tex->target == GL_TEXTURE_1D_ARRAY;
@@ -862,14 +942,17 @@ bool mglTextureSamplingComplete(Texture *tex, const TextureParameter *sampler)
     return true;
 }
 
-// GL 4.6 section 8.26: an image unit whose texture has no usable base level,
-// or which names some other level of a texture whose mipmaps are incomplete,
-// loads zero and drops stores.
-bool mglImageUnitValid(Texture *tex, GLuint level)
+// GL 4.6 8.26: an access through iu loads zero and drops stores if the texture
+// is incomplete, the level is outside [base, max] or missing, or the one bound
+// layer doesn't exist. glBindImageTexture accepts these, so they're checked here.
+bool mglImageUnitValid(const struct ImageUnit_t *iu)
 {
+    Texture *tex = iu->tex;
     TextureParameter p = tex->params;
+    GLuint level = iu->level;
+    GLenum target = tex->target;
 
-    if (tex->target == GL_TEXTURE_BUFFER)
+    if (target == GL_TEXTURE_BUFFER)
         return true;
 
     p.min_filter = GL_NEAREST;
@@ -878,12 +961,46 @@ bool mglImageUnitValid(Texture *tex, GLuint level)
     if (!mglTextureSamplingComplete(tex, &p))
         return false;
 
-    if (level == tex->params.base_level)
-        return true;
+    bool ms = target == GL_TEXTURE_2D_MULTISAMPLE || target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
+    GLuint levels = ms ? 1 : tex->mipmap_levels;
+    GLuint base = tex->params.base_level, top = tex->params.max_level;
 
-    p.min_filter = GL_NEAREST_MIPMAP_NEAREST;
+    if (levels == 0 || level >= levels)
+        return false;
+    if (tex->immutable_storage || tex->view_of)
+    {
+        base = MIN(base, levels - 1);
+        top = MIN(MAX(base, top), levels - 1);
+    }
+    if (!ms && (level < base || level > top))
+        return false;
 
-    return mglTextureSamplingComplete(tex, &p);
+    if (level != base)
+    {
+        p.min_filter = GL_NEAREST_MIPMAP_NEAREST;
+        if (!mglTextureSamplingComplete(tex, &p))
+            return false;
+    }
+
+    // no layers: the whole level is bound, whatever the layer
+    if (!iu->layered && mglImageLayers(tex, level) && (GLuint)iu->layer >= mglImageLayers(tex, level))
+        return false;
+
+    return true;
+}
+
+// 0 for a target without layers
+GLuint mglImageLayers(const Texture *tex, GLuint level)
+{
+    switch (tex->target)
+    {
+        case GL_TEXTURE_1D_ARRAY: return tex->height;
+        case GL_TEXTURE_2D_ARRAY: case GL_TEXTURE_CUBE_MAP_ARRAY: case GL_TEXTURE_2D_MULTISAMPLE_ARRAY:
+            return tex->depth;
+        case GL_TEXTURE_3D: return MAX(1u, level < 32 ? tex->depth >> level : 0);
+        case GL_TEXTURE_CUBE_MAP: return 6;
+        default: return 0;
+    }
 }
 
 GLboolean mglIsTexture(GLMContext ctx, GLuint texture)
@@ -976,7 +1093,6 @@ void mglActiveTexture(GLMContext ctx, GLenum texture)
     }
 
     STATE(active_texture) = texture;
-    ctx->state.dirty_bits |= DIRTY_TEX_BINDING;
 
     // the binding queries follow the active unit
     syncTextureBindings(ctx);
@@ -1010,6 +1126,17 @@ void mglBindTextureUnit(GLMContext ctx, GLuint unit, GLuint texture)
 
     if (texture == 0)
     {
+        if (STATE(active_textures[unit]) == NULL)
+        {
+            bool any = false;
+
+            for (int i = 0; i < _MAX_TEXTURE_TYPES; i++)
+                any |= STATE(texture_units[unit].textures[i]) != NULL;
+
+            if (!any)
+                return;
+        }
+
         for (int i = 0; i < _MAX_TEXTURE_TYPES; i++)
             STATE(texture_units[unit].textures[i]) = NULL;
 
@@ -1033,6 +1160,15 @@ void mglBindTextureUnit(GLMContext ctx, GLuint unit, GLuint texture)
     index = textureIndexFromTarget(ctx, ptr->target);
 
     ERROR_CHECK_RETURN(index != _MAX_TEXTURE_TYPES, GL_INVALID_OPERATION);
+
+    // may make another context's changes visible (5.3.3 rule 4)
+    mglNoteBind(ctx, &ptr->bound_at);
+
+    // another context may have changed the texture or a buffer texture's store
+    // (GL 4.6 5.3, D.3.3 rule 4)
+    if (STATE(texture_units[unit].textures[index]) == ptr && STATE(active_textures[unit]) == ptr &&
+        ptr->target != GL_TEXTURE_BUFFER && !sharedWithAnother(ctx))
+        return;
 
     STATE(texture_units[unit].textures[index]) = ptr;
     STATE(active_textures[unit]) = ptr;
@@ -1210,8 +1346,15 @@ static void freeLevelData(TextureLevel *lvl)
     lvl->data_size = 0;
 }
 
+static void markFramebuffersHolding(GLMContext ctx, const Texture *tex);
+
 void invalidateTexture(GLMContext ctx, Texture *tex)
 {
+    // a pass open on a framebuffer that holds it still draws into the old
+    // storage: the next clear or draw starts one on the new
+    if (tex->mtl_data)
+        markFramebuffersHolding(ctx, tex);
+
     if (tex->mtl_data)
     {
         ctx->mtl_funcs.mtlDeleteMTLObj(ctx, tex->mtl_data);
@@ -1240,7 +1383,7 @@ void invalidateTexture(GLMContext ctx, Texture *tex)
         if (tex->faces[face].levels == NULL)
             continue;
 
-        for(GLuint i=0; i<tex->mipmap_levels; i++)
+        for(GLuint i=0; i<levelSlots(tex); i++)
             freeLevelData(&tex->faces[face].levels[i]);
     }
 
@@ -1297,10 +1440,11 @@ void initBaseTexLevel(GLMContext ctx, Texture *tex, GLint internalformat, GLsize
     tex->mipmapped = 0;
     tex->mismatched_levels = 0;
     tex->mipmap_levels = ilog2(MAX(MAX(width, height), tex->target == GL_TEXTURE_3D ? depth : 1)) + 1;
+    tex->level_slots = MAX(tex->mipmap_levels, MGL_TEX_LEVEL_SLOTS);
 
     for(int face=0; face<_CUBE_MAP_MAX_FACE; face++)
     {
-        tex->faces[face].levels = (TextureLevel *)calloc(tex->mipmap_levels, sizeof(TextureLevel));
+        tex->faces[face].levels = (TextureLevel *)calloc(tex->level_slots, sizeof(TextureLevel));
         if (!tex->faces[face].levels) {
             MGL_ERR("MGL SECURITY ERROR: calloc failed for face %d with %d levels\n", face, tex->mipmap_levels);
             // CRITICAL FIX: Handle gracefully instead of crashing
@@ -1408,6 +1552,11 @@ bool verifyInternalFormatAndFormatType(GLMContext ctx, GLint internalformat, GLe
 {
     switch(internalformat)
     {
+        // GL 4.6 8.5 and core E.2.2: 1 to 4 are INVALID_VALUE. Compatibility contexts
+        // already turned them into base formats (legacyComponents).
+        case 1: case 2: case 3: case 4:
+            ERROR_RETURN_VALUE(GL_INVALID_VALUE, false);
+
         // unsized formats
         case GL_DEPTH_COMPONENT:
         case GL_DEPTH_STENCIL:
@@ -2065,6 +2214,7 @@ static bool allocCompressedLevel(GLMContext ctx, Texture *tex, GLuint face, GLin
 
     tex->dirty_bits |= DIRTY_TEXTURE_LEVEL | DIRTY_TEXTURE_DATA;
     STATE(dirty_bits) |= DIRTY_TEX;
+    noteStorageRemade(ctx, tex);
 
     return true;
 }
@@ -2121,6 +2271,9 @@ static bool resolveUnpackSource(GLMContext ctx, const void **pixels, size_t byte
         ERROR_RETURN_VALUE(GL_INVALID_OPERATION, false);
     }
 
+    // the upload copies the bytes now: GPU writes into them must land first
+    mglBufferCPUReadRange(ctx, ptr, offset, offset + bytes);
+
     *pixels = base + offset;
 
     return true;
@@ -2134,12 +2287,45 @@ static void chainLevelSize(Texture *tex, GLint level, GLsizei *w, GLsizei *h, GL
     *d = tex->target == GL_TEXTURE_3D ? (GLsizei)MAX(1u, tex->depth >> level) : (GLsizei)tex->depth;
 }
 
+// GL 4.6 8.17: a level of a size the chain doesn't have is legal and makes the
+// texture mipmap-incomplete. One past the end of the chain isn't part of it.
+static void noteLevelShape(Texture *tex, GLint level)
+{
+    bool layers_d = tex->target == GL_TEXTURE_2D_ARRAY || tex->target == GL_TEXTURE_CUBE_MAP_ARRAY;
+    GLsizei ew, eh, ed;
+    bool odd = false;
+
+    if (level <= 0 || level >= 32)
+        return;
+
+    if ((GLuint)level < tex->mipmap_levels)
+    {
+        chainLevelSize(tex, level, &ew, &eh, &ed);
+
+        for (int f = 0; f < _CUBE_MAP_MAX_FACE && !odd; f++)
+        {
+            const TextureLevel *l = tex->faces[f].levels ? &tex->faces[f].levels[level] : NULL;
+
+            if (l && l->complete && l->width &&
+                ((GLsizei)l->width != ew || (tex->target != GL_TEXTURE_1D && (GLsizei)l->height != eh) ||
+                 ((tex->target == GL_TEXTURE_3D || layers_d) && (GLsizei)l->depth != ed)))
+                odd = true;
+        }
+    }
+
+    if (odd)
+        tex->mismatched_levels |= 1u << level;
+    else
+        tex->mismatched_levels &= ~(1u << level);
+}
+
 // The chain rebuilt for a new base image. GL keeps the other levels as they
-// were given, so each stored level that still fits the new chain stays.
+// were given (8.5): a level that now fits is uploaded from the CPU copy, one
+// that still doesn't stays CPU-only.
 static void rechainTexture(GLMContext ctx, Texture *tex, GLint internalformat, GLsizei width, GLsizei height,
                            GLsizei depth)
 {
-    GLuint old_levels = tex->mipmap_levels;
+    GLuint old_levels = levelSlots(tex);
     GLint old_format = (GLint)tex->internalformat;
     TextureLevel *kept = calloc((size_t)_CUBE_MAP_MAX_FACE * (old_levels ? old_levels : 1), sizeof(TextureLevel));
 
@@ -2163,16 +2349,11 @@ static void rechainTexture(GLMContext ctx, Texture *tex, GLint internalformat, G
         for (GLuint l = 0; l < old_levels; l++)
         {
             TextureLevel *k = &kept[f * old_levels + l];
-            GLsizei w, h, d;
 
             if (k->data == 0)
                 continue;
 
-            chainLevelSize(tex, (GLint)l, &w, &h, &d);
-
-            if (old_format == internalformat && l < tex->mipmap_levels && tex->faces[f].levels &&
-                (GLsizei)k->width == w && (GLsizei)k->height == h &&
-                (tex->target != GL_TEXTURE_3D || (GLsizei)k->depth == d))
+            if (old_format == internalformat && l < levelSlots(tex) && tex->faces[f].levels)
             {
                 tex->faces[f].levels[l] = *k;
                 tex->faces[f].levels[l].cpu_newer = true;
@@ -2182,12 +2363,21 @@ static void rechainTexture(GLMContext ctx, Texture *tex, GLint internalformat, G
                 freeLevelData(k);
         }
 
+    for (GLuint l = 1; l < old_levels && l < 32; l++)
+        noteLevelShape(tex, (GLint)l);
+
     free(kept);
     tex->dirty_bits |= DIRTY_TEXTURE_LEVEL | DIRTY_TEXTURE_DATA;
 }
 
 bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLboolean is_array, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, void *pixels, GLboolean proxy)
 {
+    // a level that is to be kept apart from the chain, in the CPU copy
+    bool odd_level = false;
+
+    // ARB_bindless_texture: a texture with a handle can't change size or format
+    ERROR_CHECK_RETURN_VALUE(proxy || !tex->has_handle, GL_INVALID_OPERATION, false);
+
     // all the levels are created on a tex storage call.. if we get here we should just assert
     if (tex->immutable_storage)
     {
@@ -2290,19 +2480,21 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
             if (internalformat)
                 internalformat = mglFormatSizedForBase(internalformat);
 
-            // A level of the wrong size is legal and makes the texture
-            // incomplete. The storage keeps the chain's shape, so the level is
-            // only noted, not stored.
-            if ((GLuint)level < tex->mipmap_levels && level < 32 && !proxy &&
+            // A wrong-size level is legal but incomplete; the Metal texture keeps the
+            // chain's shape, so the level stays in the CPU copy only.
+            bool beyond = (GLuint)level >= tex->mipmap_levels;
+
+            if ((GLuint)level < levelSlots(tex) && level < 32 && !proxy &&
                 (internalformat == 0 || internalformat == (GLint)tex->internalformat))
             {
                 bool layers_h = tex->target == GL_TEXTURE_1D_ARRAY;
                 bool layers_d = tex->target == GL_TEXTURE_2D_ARRAY || tex->target == GL_TEXTURE_CUBE_MAP_ARRAY;
-                GLsizei ew, eh, ed;
+                GLsizei ew = 0, eh = 0, ed = 0;
 
-                chainLevelSize(tex, level, &ew, &eh, &ed);
+                if (!beyond)
+                    chainLevelSize(tex, level, &ew, &eh, &ed);
 
-                if (width != ew || (tex->target != GL_TEXTURE_1D && height != eh) ||
+                if (beyond || width != ew || (tex->target != GL_TEXTURE_1D && height != eh) ||
                     ((tex->target == GL_TEXTURE_3D || layers_d) && depth != ed))
                 {
                     // with no base image yet the chain was only a guess, so
@@ -2321,18 +2513,15 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
                         }
 
                         rechainTexture(ctx, tex, (GLint)tex->internalformat, bw, bh, bd);
+                        odd_level = false;
                     }
                     else
-                    {
-                        tex->mismatched_levels |= 1u << level;
-                        return true;
-                    }
+                        odd_level = true;
                 }
-
-                tex->mismatched_levels &= ~(1u << level);
             }
 
-            if (checkTexLevelParams(ctx, tex, level, internalformat, width, height, depth, format, type) == false)
+            if (!odd_level &&
+                checkTexLevelParams(ctx, tex, level, internalformat, width, height, depth, format, type) == false)
                 ERROR_RETURN_VALUE(GL_INVALID_OPERATION, false);
         }
     }
@@ -2491,8 +2680,13 @@ bool createTextureLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, 
     tex->faces[face].levels[level].cpu_newer = true;
     tex->faces[face].levels[level].given_format = 0;
 
+    // only where the level, or one before it on another face, was odd
+    if (odd_level || (level > 0 && level < 32 && (tex->mismatched_levels >> level & 1)))
+        noteLevelShape(tex, level);
+
     tex->dirty_bits |= DIRTY_TEXTURE_LEVEL;
     STATE(dirty_bits) |= DIRTY_TEX;
+    noteStorageRemade(ctx, tex);
     keepGPUContents(ctx, tex);
 
     return true;
@@ -3098,6 +3292,10 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
     if (unpackTexture(ctx, tex, face, level, format, type, pixels, texture_data, src_pitch, xoffset, yoffset, zoffset, width, height, depth) == false)
         return false;
 
+    // a level the chain has no room for lives in the CPU copy only
+    if (mglLevelCPUOnly(tex, level))
+        return true;
+
     // straight into the Metal texture where it already exists, otherwise
     // the next draw makes it from the CPU copy
     if (ctx->mtl_funcs.mtlUpdateTexRegion &&
@@ -3107,7 +3305,9 @@ bool texSubImage(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint x
 
     tex->faces[face].levels[level].cpu_newer = true;
     tex->dirty_bits |= DIRTY_TEXTURE_DATA;
-    
+    // the next draw, in this pass too, uploads it before it samples
+    STATE(dirty_bits) |= DIRTY_TEX;
+
     return true;
 }
 
@@ -3342,6 +3542,22 @@ void texStorage(GLMContext ctx, Texture *tex, GLuint faces, GLsizei levels, GLbo
     // the DSA entry points take a name, and a name nothing was created under
     // arrives here as NULL
     ERROR_CHECK_RETURN(tex, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(proxy || !tex->has_handle, GL_INVALID_OPERATION);
+
+    // GL 4.6 8.19: array layers and a 1D texture's height don't count
+    {
+        bool one_d = tex->target == GL_TEXTURE_1D || tex->target == GL_PROXY_TEXTURE_1D ||
+                     tex->target == GL_TEXTURE_1D_ARRAY || tex->target == GL_PROXY_TEXTURE_1D_ARRAY;
+        bool three_d = tex->target == GL_TEXTURE_3D || tex->target == GL_PROXY_TEXTURE_3D;
+        GLsizei most = width;
+
+        if (!one_d)
+            most = MAX(most, height);
+        if (three_d)
+            most = MAX(most, depth);
+
+        ERROR_CHECK_RETURN(levels <= 0 || most <= 0 || (GLuint)levels <= ilog2((GLuint)most) + 1, GL_INVALID_OPERATION);
+    }
 
     if (!proxy)
     {
@@ -3823,8 +4039,11 @@ static bool clearTexRegion(GLMContext ctx, Texture *tex, GLuint face, GLint leve
           ctx->mtl_funcs.mtlClearTexRegion(ctx, tex, face, (GLuint)level, (size_t)x, (size_t)y, (size_t)z,
                                            (size_t)w, (size_t)h, (size_t)d, texel)))
     {
+        // remade from the CPU copy at next bind, which an otherwise unchanged draw
+        // only does with DIRTY_TEX
         lv->cpu_newer = true;
         tex->dirty_bits |= DIRTY_TEXTURE_DATA;
+        ctx->state.dirty_bits |= DIRTY_TEX;
     }
 
     return true;
@@ -4049,6 +4268,8 @@ static const void *compressedSrcData(GLMContext ctx, const void *data, GLsizei i
         return NULL;
     }
 
+    mglBufferCPUReadRange(ctx, ptr, offset, offset + (size_t)imageSize);
+
     return &buffer_data[offset];
 }
 
@@ -4063,8 +4284,7 @@ static bool compressedTexLevel(GLMContext ctx, Texture *tex, GLuint face, GLint 
 
     ERROR_CHECK_RETURN_VALUE(tex, GL_INVALID_OPERATION, false);
 
-    // glCompressedTexImage cannot redefine immutable storage
-    ERROR_CHECK_RETURN_VALUE(tex->immutable_storage == false, GL_INVALID_OPERATION, false);
+    ERROR_CHECK_RETURN_VALUE(tex->immutable_storage == false && !tex->has_handle, GL_INVALID_OPERATION, false);
 
     ERROR_CHECK_RETURN_VALUE((size_t)imageSize == mglFormatImageSize(internalformat, width, height, depth),
                              GL_INVALID_VALUE, false);
@@ -4075,17 +4295,22 @@ static bool compressedTexLevel(GLMContext ctx, Texture *tex, GLuint face, GLint 
         {
             initBaseTexLevel(ctx, tex, internalformat, width, height, depth);
         }
-        else if (width != (GLsizei)tex->width || height != (GLsizei)tex->height ||
-                 internalformat != tex->internalformat)
+        else if (internalformat != tex->internalformat)
         {
             invalidateTexture(ctx, tex);
             initBaseTexLevel(ctx, tex, internalformat, width, height, depth);
+        }
+        // a new size keeps the other levels, as glTexImage does
+        else if (width != (GLsizei)tex->width || height != (GLsizei)tex->height ||
+                 (GLuint)depth != tex->depth)
+        {
+            rechainTexture(ctx, tex, (GLint)internalformat, width, height, depth);
         }
     }
     else
     {
         ERROR_CHECK_RETURN_VALUE(tex->mipmap_levels, GL_INVALID_OPERATION, false);
-        ERROR_CHECK_RETURN_VALUE((GLuint)level < tex->mipmap_levels, GL_INVALID_VALUE, false);
+        ERROR_CHECK_RETURN_VALUE((GLuint)level < levelSlots(tex), GL_INVALID_VALUE, false);
         ERROR_CHECK_RETURN_VALUE(internalformat == tex->internalformat, GL_INVALID_OPERATION, false);
     }
 
@@ -4158,43 +4383,53 @@ static bool compressedTexLevel(GLMContext ctx, Texture *tex, GLuint face, GLint 
     tex->faces[face].levels[level].cpu_newer = true;
     tex->faces[face].levels[level].given_format = 0;
 
+    // legal but incomplete (GL 4.6 8.17); kept in the CPU copy only, since the
+    // Metal texture has the chain's shape
+    noteLevelShape(tex, level);
+
     tex->dirty_bits |= DIRTY_TEXTURE_LEVEL | DIRTY_TEXTURE_DATA;
     STATE(dirty_bits) |= DIRTY_TEX;
+    noteStorageRemade(ctx, tex);
     keepGPUContents(ctx, tex);
 
     return true;
 }
 
-// Patches block rows into a level that already exists.
-// Where a level's pixels start. A view has none of its own: they are in
-// its original, at the view's first layer.
-static vm_address_t levelData(const Texture *tex, GLuint face, GLint level)
+// A view's image n is its original's layer view_min_layer + n (a face for a
+// cube map original). A layer is one row per row of blocks.
+static vm_address_t imageData(const Texture *tex, GLint level, GLuint image)
 {
-    const Texture *orig = tex->view_of;
+    const Texture *orig = tex->view_of ? tex->view_of : tex;
+    GLuint layer = (tex->view_of ? tex->view_min_layer : 0) + image;
+    GLuint olevel = (GLuint)level + (tex->view_of ? tex->view_min_level : 0);
+    const MGLFormatDesc *desc = mglFormatDesc(orig->internalformat);
     const TextureLevel *l;
-    GLuint layer, olevel;
-
-    if (orig == NULL)
-        return tex->faces[face].levels[level].data;
-
-    layer = tex->view_min_layer + (tex->target == GL_TEXTURE_CUBE_MAP ? face : 0);
-    olevel = (GLuint)level + tex->view_min_level;
+    size_t stride;
 
     if (orig->target == GL_TEXTURE_CUBE_MAP)
-        return orig->faces[layer].levels[olevel].data;
+        return layer < 6 && orig->faces[layer].levels ? orig->faces[layer].levels[olevel].data : 0;
 
     l = &orig->faces[0].levels[olevel];
 
-    if (l->data == 0)
+    if (l->data == 0 || desc == NULL || desc->block_h == 0)
         return 0;
 
     if (orig->target == GL_TEXTURE_1D_ARRAY)
-        return l->data + layer * l->pitch;
+        stride = l->pitch;
+    else if (orig->target == GL_TEXTURE_2D_ARRAY || orig->target == GL_TEXTURE_CUBE_MAP_ARRAY)
+        stride = l->pitch * (((l->height ? l->height : 1) + desc->block_h - 1) / desc->block_h);
+    else
+        return layer == 0 ? l->data : 0;
 
-    if (orig->target == GL_TEXTURE_2D_ARRAY || orig->target == GL_TEXTURE_CUBE_MAP_ARRAY)
-        return l->data + layer * l->pitch * (l->height ? l->height : 1);
+    if ((layer + 1) * stride > l->data_size)
+        return 0;
 
-    return l->data;
+    return l->data + layer * stride;
+}
+
+static vm_address_t levelData(const Texture *tex, GLuint face, GLint level)
+{
+    return imageData(tex, level, tex->target == GL_TEXTURE_CUBE_MAP ? face : 0);
 }
 
 static bool compressedTexSubLevel(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLsizei imageSize, const void *data)
@@ -4209,34 +4444,6 @@ static bool compressedTexSubLevel(GLMContext ctx, Texture *tex, GLuint face, GLi
 
     // the incoming format has to be the one the level was built with
     ERROR_CHECK_RETURN_VALUE(format == tex->internalformat, GL_INVALID_OPERATION, false);
-
-    // a view writes each of its layers into the original's
-    if (tex->view_of)
-    {
-        Texture *orig = tex->view_of, shim = *orig;
-        bool arrayed = tex->target == GL_TEXTURE_2D_ARRAY || tex->target == GL_TEXTURE_CUBE_MAP_ARRAY;
-        GLsizei n = arrayed ? (depth > 0 ? depth : 1) : 1;
-        size_t slice_bytes = (size_t)imageSize / (size_t)n;
-
-        shim.internalformat = tex->internalformat;
-
-        for (GLsizei z = 0; z < n; z++)
-        {
-            GLuint layer = tex->view_min_layer +
-                           (arrayed ? (GLuint)(zoffset + z) : tex->target == GL_TEXTURE_CUBE_MAP ? face : 0);
-            GLuint oface = orig->target == GL_TEXTURE_CUBE_MAP ? layer : 0;
-            GLint oz = orig->target == GL_TEXTURE_2D_ARRAY || orig->target == GL_TEXTURE_CUBE_MAP_ARRAY
-                     ? (GLint)layer : zoffset;
-
-            if (!compressedTexSubLevel(ctx, &shim, oface, level + (GLint)tex->view_min_level, xoffset, yoffset,
-                                       oz, width, height, arrayed ? 1 : depth, format, (GLsizei)slice_bytes,
-                                       (const GLubyte *)data + (size_t)z * slice_bytes))
-                return false;
-        }
-
-        orig->dirty_bits |= DIRTY_TEXTURE_DATA;
-        return true;
-    }
 
     ERROR_CHECK_RETURN_VALUE(width >= 0 && height >= 0 && depth >= 0, GL_INVALID_VALUE, false);
     ERROR_CHECK_RETURN_VALUE(xoffset >= 0 && yoffset >= 0 && zoffset >= 0, GL_INVALID_VALUE, false);
@@ -4261,6 +4468,36 @@ static bool compressedTexSubLevel(GLMContext ctx, Texture *tex, GLuint face, GLi
     ERROR_CHECK_RETURN_VALUE(xoffset + width <= (GLint)lvl->width, GL_INVALID_VALUE, false);
     ERROR_CHECK_RETURN_VALUE(yoffset + height <= (GLint)(lvl->height ? lvl->height : 1), GL_INVALID_VALUE, false);
     ERROR_CHECK_RETURN_VALUE(zoffset + depth <= (GLint)(lvl->depth ? lvl->depth : 1), GL_INVALID_VALUE, false);
+
+    // a view writes into its original's layers
+    if (tex->view_of)
+    {
+        Texture *orig = tex->view_of, shim = *orig;
+        bool arrayed = tex->target == GL_TEXTURE_2D_ARRAY || tex->target == GL_TEXTURE_CUBE_MAP_ARRAY;
+        GLsizei n = arrayed ? (depth > 0 ? depth : 1) : 1;
+        size_t slice_bytes = (size_t)imageSize / (size_t)n;
+
+        shim.internalformat = tex->internalformat;
+
+        for (GLsizei z = 0; z < n; z++)
+        {
+            GLuint layer = tex->view_min_layer +
+                           (arrayed ? (GLuint)(zoffset + z) : tex->target == GL_TEXTURE_CUBE_MAP ? face : 0);
+            GLuint oface = orig->target == GL_TEXTURE_CUBE_MAP ? layer : 0;
+            // the face of a cube map original is already chosen by oface
+            GLint oz = orig->target == GL_TEXTURE_2D_ARRAY || orig->target == GL_TEXTURE_CUBE_MAP_ARRAY
+                     ? (GLint)layer : orig->target == GL_TEXTURE_CUBE_MAP ? 0 : zoffset;
+
+            if (!compressedTexSubLevel(ctx, &shim, oface, level + (GLint)tex->view_min_level, xoffset, yoffset,
+                                       oz, width, height, arrayed ? 1 : depth, format, (GLsizei)slice_bytes,
+                                       (const GLubyte *)data + (size_t)z * slice_bytes))
+                return false;
+        }
+
+        // only a layer that could not go straight into the texture remakes it
+        orig->dirty_bits |= shim.dirty_bits & DIRTY_TEXTURE_DATA;
+        return true;
+    }
 
     void *packed = NULL;
 
@@ -4288,6 +4525,17 @@ static bool compressedTexSubLevel(GLMContext ctx, Texture *tex, GLuint face, GLi
     }
 
     free(packed);
+
+    // a level the chain has no room for lives in the CPU copy only
+    if (mglLevelCPUOnly(tex, level))
+        return true;
+
+    // remaking it from the CPU copy would lose what the GPU copied into the rest
+    // of the level
+    if (ctx->mtl_funcs.mtlUpdateTexRegion &&
+        ctx->mtl_funcs.mtlUpdateTexRegion(ctx, tex, face, (GLuint)level, (size_t)xoffset, (size_t)yoffset,
+                                          (size_t)zoffset, (size_t)width, (size_t)height, (size_t)depth))
+        return true;
 
     lvl->cpu_newer = true;
     tex->dirty_bits |= DIRTY_TEXTURE_DATA;
@@ -4503,6 +4751,24 @@ void mglCompressedTexSubImage1D(GLMContext ctx, GLenum target, GLint level, GLin
 GLenum mglCheckFramebufferStatus(GLMContext ctx, GLenum target);
 GLsizei mglFramebufferSamples(Framebuffer *fbo);
 
+// GL 4.6 8.6 read literally rejects read buffer NONE for every format. Like
+// Mesa's _mesa_source_buffer_exists and desktop drivers, depth and stencil
+// copies ignore the read buffer, as ReadPixels does (18.2).
+static bool copySourceExists(GLMContext ctx, MGLFormatKind kind)
+{
+    Framebuffer *rfb = ctx->state.readbuffer;
+    bool need_d = kind == MGL_FMT_DEPTH || kind == MGL_FMT_DEPTH_STENCIL;
+    bool need_s = kind == MGL_FMT_STENCIL || kind == MGL_FMT_DEPTH_STENCIL;
+
+    if (!need_d && !need_s)
+        return (rfb ? rfb->read_buffer : STATE(default_read_buffer)) != GL_NONE;
+
+    if (rfb)
+        return (!need_d || rfb->depth.texture) && (!need_s || rfb->stencil.texture);
+
+    return (!need_d || ctx->depth_format.mtl_pixel_format) && (!need_s || ctx->stencil_format.mtl_pixel_format);
+}
+
 // zoffset is the layer of an array, the slice of a 3D texture, or for a cube
 // map the face its target named
 static bool copyTexSubImage(GLMContext ctx, Texture *tex, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLint x, GLint y, GLsizei width, GLsizei height)
@@ -4519,6 +4785,7 @@ static bool copyTexSubImage(GLMContext ctx, Texture *tex, GLint level, GLint xof
     ERROR_CHECK_RETURN_VALUE(mglCheckFramebufferStatus(ctx, GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
                              GL_INVALID_FRAMEBUFFER_OPERATION, false);
     ERROR_CHECK_RETURN_VALUE(mglFramebufferSamples(ctx->state.readbuffer) <= 1, GL_INVALID_OPERATION, false);
+    ERROR_CHECK_RETURN_VALUE(copySourceExists(ctx, mglFormatDesc(tex->internalformat)->kind), GL_INVALID_OPERATION, false);
 
     ERROR_CHECK_RETURN_VALUE(face < 6 && texLevelDefined(tex, face, level), GL_INVALID_OPERATION, false);
 
@@ -4550,18 +4817,7 @@ static bool copyTexImageLevel(GLMContext ctx, Texture *tex, GLuint face, GLint l
     ERROR_CHECK_RETURN_VALUE(desc->gl_format, GL_INVALID_ENUM, false);
     ERROR_CHECK_RETURN_VALUE(desc->kind != MGL_FMT_COMPRESSED, GL_INVALID_OPERATION, false);
 
-    // a depth or stencil copy needs that image in the framebuffer it reads,
-    // and a depth-stencil one both
-    Framebuffer *rfb = ctx->state.readbuffer;
-
-    if (rfb)
-    {
-        bool need_d = desc->kind == MGL_FMT_DEPTH || desc->kind == MGL_FMT_DEPTH_STENCIL;
-        bool need_s = desc->kind == MGL_FMT_STENCIL || desc->kind == MGL_FMT_DEPTH_STENCIL;
-
-        ERROR_CHECK_RETURN_VALUE(!need_d || rfb->depth.texture, GL_INVALID_OPERATION, false);
-        ERROR_CHECK_RETURN_VALUE(!need_s || rfb->stencil.texture, GL_INVALID_OPERATION, false);
-    }
+    ERROR_CHECK_RETURN_VALUE(copySourceExists(ctx, desc->kind), GL_INVALID_OPERATION, false);
     ERROR_CHECK_RETURN_VALUE(checkInternalFormatForMetal(ctx, internalformat), GL_INVALID_OPERATION, false);
 
     // an empty level, sized and formatted, for the blit to land in
@@ -4870,7 +5126,9 @@ static bool getTexImageLevel(GLMContext ctx, Texture *tex, GLint level, GLint fa
         mglBufferFinishReads(ctx, pbo);
         uintptr_t offset = (uintptr_t)pixels;
 
-        ERROR_CHECK_RETURN_VALUE(pbo->mapped == GL_FALSE, GL_INVALID_OPERATION, false);
+        // a persistent map may stay while the buffer is used (GL 4.6 section 6.3.2)
+        ERROR_CHECK_RETURN_VALUE(pbo->mapped == GL_FALSE || (pbo->access_flags & GL_MAP_PERSISTENT_BIT),
+                                 GL_INVALID_OPERATION, false);
         ERROR_CHECK_RETURN_VALUE(pbo->data.buffer_data, GL_INVALID_OPERATION, false);
         ERROR_CHECK_RETURN_VALUE(offset <= (uintptr_t)pbo->size, GL_INVALID_OPERATION, false);
 
@@ -4949,12 +5207,16 @@ static bool getTexImageLevel(GLMContext ctx, Texture *tex, GLint level, GLint fa
         ERROR_CHECK_RETURN_VALUE(bytes_per_row * height * depth <= (size_t)bufSize, GL_INVALID_OPERATION, false);
     }
 
+    Buffer *pack = STATE(buffers[_PIXEL_PACK_BUFFER]);
+    uintptr_t pack_used = 0;
+
     // and it still has to fit in what is left of the pack buffer
     if (STATE(buffers[_PIXEL_PACK_BUFFER]))
     {
         Buffer *pbo = STATE(buffers[_PIXEL_PACK_BUFFER]);
         mglBufferFinishReads(ctx, pbo);
         uintptr_t used = (uintptr_t)pixels - (uintptr_t)pbo->data.buffer_data;
+        pack_used = used;
 
         ERROR_CHECK_RETURN_VALUE(used + bytes_per_row * height * depth <= (size_t)pbo->size,
                                  GL_INVALID_OPERATION, false);
@@ -4991,6 +5253,14 @@ static bool getTexImageLevel(GLMContext ctx, Texture *tex, GLint level, GLint fa
 
         ERROR_CHECK_RETURN_VALUE(plain, GL_OUT_OF_MEMORY, false);
 
+        // the decode writes straight into the pack buffer
+        if (pack)
+        {
+            mglBufferPrepareCPUWrite(ctx, pack, (size_t)pack_used,
+                                     (size_t)pack_used + bytes_per_row * (size_t)height);
+            pixels = (GLubyte *)(uintptr_t)pack->data.buffer_data + pack_used;
+        }
+
         ok = mglDecompressRGTC((const void *)levelData(tex, 0, level), tex->internalformat,
                                width, height, plain, plain_pitch) == GL_TRUE;
 
@@ -5004,6 +5274,9 @@ static bool getTexImageLevel(GLMContext ctx, Texture *tex, GLint level, GLint fa
 
         if (ctx->state.pack.swap_bytes)
             mglSwapPixelBytes(pixels, (GLuint)bytes_per_row, format, type, width, height);
+
+        if (pack)
+            mglBufferCPUWrote(ctx, pack);
 
         return true;
     }
@@ -5020,6 +5293,11 @@ static bool getTexImageLevel(GLMContext ctx, Texture *tex, GLint level, GLint fa
             mglSwapPixelBytes((GLubyte *)pixels + (size_t)slice * image_bytes,
                               bytes_per_row, format, type, width, height);
     }
+
+    // mtlGetTexImage waited for the GPU; caches keyed on contents still need to
+    // see the new bytes
+    if (pack)
+        mglBufferCPUWrote(ctx, pack);
 
     return true;
 }
@@ -5155,7 +5433,8 @@ void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xo
 
     // a buffer texture has no levels or parameters for this to reach
     ERROR_CHECK_RETURN(tex->target != GL_TEXTURE_BUFFER, GL_INVALID_OPERATION);
-    ERROR_CHECK_RETURN(pixels, GL_INVALID_VALUE);
+    // NULL is offset zero into a pack buffer
+    ERROR_CHECK_RETURN(pixels || STATE(buffers[_PIXEL_PACK_BUFFER]), GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(level >= 0, GL_INVALID_VALUE);
     // nor can a multisample image be read back a texel at a time
     ERROR_CHECK_RETURN(tex->target != GL_TEXTURE_2D_MULTISAMPLE &&
@@ -5187,7 +5466,8 @@ void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xo
         mglBufferFinishReads(ctx, pbo);
         uintptr_t offset = (uintptr_t)pixels;
 
-        ERROR_CHECK_RETURN(pbo->mapped == GL_FALSE, GL_INVALID_OPERATION);
+        // a persistent map may stay while the buffer is used (GL 4.6 section 6.3.2)
+        ERROR_CHECK_RETURN(pbo->mapped == GL_FALSE || (pbo->access_flags & GL_MAP_PERSISTENT_BIT), GL_INVALID_OPERATION);
         ERROR_CHECK_RETURN(pbo->data.buffer_data, GL_INVALID_OPERATION);
         ERROR_CHECK_RETURN(offset + image_bytes * (size_t)images <= (uintptr_t)pbo->size, GL_INVALID_OPERATION);
 
@@ -5209,6 +5489,9 @@ void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xo
                                       format, type, xoffset, rows_are_layers ? 0 : yoffset, width, rows,
                                       level, (GLuint)slice);
     }
+
+    if (STATE(buffers[_PIXEL_PACK_BUFFER]))
+        mglBufferCPUWrote(ctx, STATE(buffers[_PIXEL_PACK_BUFFER]));
 }
 
 // Hands back the stored blocks of a compressed level.
@@ -5217,7 +5500,9 @@ void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xo
 // than raised as GL_INVALID_OPERATION: texture_query.compressed_texture_stubs
 // pins that behaviour, and this is the one spot where the suite and the spec
 // disagree.
-static void getCompressedTexImage(GLMContext ctx, Texture *tex, GLint level, GLsizei bufSize, GLboolean check_size, void *pixels)
+//
+// face picks one face of a cube map; -1 asks for all six, as the DSA call does.
+static void getCompressedTexImage(GLMContext ctx, Texture *tex, GLint face, GLint level, GLsizei bufSize, GLboolean check_size, void *pixels)
 {
     TextureLevel *lvl;
     size_t image_size;
@@ -5232,7 +5517,8 @@ static void getCompressedTexImage(GLMContext ctx, Texture *tex, GLint level, GLs
     {
         pbo_offset = (uintptr_t)pixels;
 
-        ERROR_CHECK_RETURN(pbo->mapped == GL_FALSE, GL_INVALID_OPERATION);
+        // a persistent map may stay while the buffer is used (GL 4.6 section 6.3.2)
+        ERROR_CHECK_RETURN(pbo->mapped == GL_FALSE || (pbo->access_flags & GL_MAP_PERSISTENT_BIT), GL_INVALID_OPERATION);
         ERROR_CHECK_RETURN(pbo->data.buffer_data, GL_INVALID_OPERATION);
         ERROR_CHECK_RETURN(pbo_offset <= (uintptr_t)pbo->size, GL_INVALID_OPERATION);
 
@@ -5242,7 +5528,7 @@ static void getCompressedTexImage(GLMContext ctx, Texture *tex, GLint level, GLs
     // a level no texture can have is a bad value; one this texture lacks is not
     ERROR_CHECK_RETURN(level >= 0 && level <= (GLint)ilog2(STATE_VAR(max_texture_size)), GL_INVALID_VALUE);
 
-    if (tex == NULL || pixels == NULL || texLevelDefined(tex, 0, level) == false)
+    if (tex == NULL || pixels == NULL || texLevelDefined(tex, face > 0 ? (GLuint)face : 0, level) == false)
     {
         ERROR_RETURN(GL_INVALID_OPERATION);
     }
@@ -5254,12 +5540,14 @@ static void getCompressedTexImage(GLMContext ctx, Texture *tex, GLint level, GLs
         ERROR_RETURN(GL_INVALID_OPERATION);
     }
 
-    lvl = &tex->faces[0].levels[level];
+    lvl = &tex->faces[face > 0 ? face : 0].levels[level];
+
+    bool cube = tex->target == GL_TEXTURE_CUBE_MAP;
 
     image_size = mglFormatImageSize(tex->internalformat,
                                     lvl->width ? lvl->width : 1,
                                     lvl->height ? lvl->height : 1,
-                                    lvl->depth ? lvl->depth : 1);
+                                    lvl->depth ? lvl->depth : 1) * (cube && face < 0 ? 6 : 1);
 
     if (check_size)
         ERROR_CHECK_RETURN(image_size <= (size_t)bufSize, GL_INVALID_OPERATION);
@@ -5268,9 +5556,47 @@ static void getCompressedTexImage(GLMContext ctx, Texture *tex, GLint level, GLs
     if (pbo)
         ERROR_CHECK_RETURN(pbo_offset + image_size <= (uintptr_t)pbo->size, GL_INVALID_OPERATION);
 
-    ERROR_CHECK_RETURN(levelData(tex, 0, level), GL_INVALID_OPERATION);
+    // a view's or array's layers may not be contiguous: a cube map original keeps
+    // each face apart
+    bool layered = tex->target == GL_TEXTURE_1D_ARRAY || tex->target == GL_TEXTURE_2D_ARRAY ||
+                   tex->target == GL_TEXTURE_CUBE_MAP_ARRAY || (cube && face < 0);
+    GLuint images = !layered ? 1 : cube ? 6 : tex->target == GL_TEXTURE_1D_ARRAY ? lvl->height : lvl->depth;
+    size_t one = image_size / (images ? images : 1);
+    GLubyte *staged = NULL, *out = pixels;
 
-    memcpy(pixels, (const void *)levelData(tex, 0, level), image_size);
+    if (images == 0)
+        images = 1;
+
+    for (GLuint i = 0; i < images; i++)
+        ERROR_CHECK_RETURN(imageData(tex, level, layered ? i : cube ? (GLuint)face : 0), GL_INVALID_OPERATION);
+
+    if (pbo)
+    {
+        staged = (GLubyte *)malloc(image_size ? image_size : 1);
+        ERROR_CHECK_RETURN(staged, GL_OUT_OF_MEMORY);
+        out = staged;
+    }
+
+    if (layered)
+        for (GLuint i = 0; i < images; i++)
+            memcpy(out + i * one, (const void *)imageData(tex, level, i), one);
+    else
+        memcpy(out, (const void *)imageData(tex, level, cube ? (GLuint)face : 0), image_size);
+
+    // into a pack buffer it is ordered after the GPU work recorded so far
+    if (pbo)
+    {
+        mglBufferWriteBytes(ctx, pbo, (size_t)pbo_offset, image_size, staged);
+        free(staged);
+    }
+}
+
+// a cube map face target names its face; any other target the first image
+static GLint cubeFaceOf(GLenum target)
+{
+    if (target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z)
+        return (GLint)(target - GL_TEXTURE_CUBE_MAP_POSITIVE_X);
+    return 0;
 }
 
 void mglGetCompressedTexImage(GLMContext ctx, GLenum target, GLint level, void *img)
@@ -5282,7 +5608,7 @@ void mglGetCompressedTexImage(GLMContext ctx, GLenum target, GLint level, void *
     if (textureIndexFromTarget(ctx, target) == _MAX_TEXTURE_TYPES)
         return;
 
-    getCompressedTexImage(ctx, tex, level, 0, GL_FALSE, img);
+    getCompressedTexImage(ctx, tex, cubeFaceOf(target), level, 0, GL_FALSE, img);
 }
 
 void mglGetnCompressedTexImage(GLMContext ctx, GLenum target, GLint lod, GLsizei bufSize, void *pixels)
@@ -5296,7 +5622,7 @@ void mglGetnCompressedTexImage(GLMContext ctx, GLenum target, GLint lod, GLsizei
 
     ERROR_CHECK_RETURN(bufSize >= 0, GL_INVALID_VALUE);
 
-    getCompressedTexImage(ctx, tex, lod, bufSize, GL_TRUE, pixels);
+    getCompressedTexImage(ctx, tex, cubeFaceOf(target), lod, bufSize, GL_TRUE, pixels);
 }
 
 void mglGetCompressedTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLsizei bufSize, void *pixels)
@@ -5305,9 +5631,12 @@ void mglGetCompressedTextureSubImage(GLMContext ctx, GLuint texture, GLint level
     const MGLFormatDesc *desc;
     TextureLevel *lvl;
 
+    Buffer *pbo = STATE(buffers[_PIXEL_PACK_BUFFER]);
+
     tex = findTexture(ctx, texture);
 
-    if (tex == NULL || pixels == NULL || texLevelDefined(tex, 0, level) == false ||
+    // NULL is offset zero into a pack buffer
+    if (tex == NULL || (pixels == NULL && pbo == NULL) || texLevelDefined(tex, 0, level) == false ||
         mglFormatIsCompressed(tex->internalformat) == false)
     {
         ERROR_RETURN(GL_INVALID_OPERATION);
@@ -5325,27 +5654,51 @@ void mglGetCompressedTextureSubImage(GLMContext ctx, GLuint texture, GLint level
     if ((xoffset % desc->block_w) || (yoffset % desc->block_h))
         ERROR_RETURN(GL_INVALID_OPERATION);
 
-    ERROR_CHECK_RETURN(mglFormatImageSize(tex->internalformat, width, height ? height : 1, depth ? depth : 1)
-                       <= (size_t)bufSize, GL_INVALID_OPERATION);
+    size_t image_size = mglFormatImageSize(tex->internalformat, width, height ? height : 1, depth ? depth : 1);
+    uintptr_t pbo_offset = (uintptr_t)pixels;
 
-    bool cube = tex->target == GL_TEXTURE_CUBE_MAP;
+    if (pbo)
+    {
+        mglBufferFinishReads(ctx, pbo);
+
+        // a persistent map may stay while the buffer is used (GL 4.6 section 6.3.2)
+        ERROR_CHECK_RETURN(pbo->mapped == GL_FALSE || (pbo->access_flags & GL_MAP_PERSISTENT_BIT), GL_INVALID_OPERATION);
+        ERROR_CHECK_RETURN(pbo->data.buffer_data, GL_INVALID_OPERATION);
+        ERROR_CHECK_RETURN(pbo_offset <= (uintptr_t)pbo->size &&
+                           image_size <= (uintptr_t)pbo->size - pbo_offset, GL_INVALID_OPERATION);
+    }
+    else
+    {
+        ERROR_CHECK_RETURN(image_size <= (size_t)bufSize, GL_INVALID_OPERATION);
+    }
+
+    bool by_image = tex->target != GL_TEXTURE_3D;
 
     if (width == 0 || height == 0 || depth == 0)
         return;
 
     for (GLsizei z = 0; z < depth; z++)
-        ERROR_CHECK_RETURN(levelData(tex, cube ? zoffset + z : 0, level), GL_INVALID_OPERATION);
+        ERROR_CHECK_RETURN(imageData(tex, level, by_image ? (GLuint)(zoffset + z) : 0), GL_INVALID_OPERATION);
 
     size_t src_pitch = lvl->pitch;
     size_t dst_pitch = mglFormatBytesPerRow(tex->internalformat, width);
     size_t block_rows = ((size_t)(height > 0 ? height : 1) + desc->block_h - 1) / desc->block_h;
     size_t slice_pitch = src_pitch * (((lvl->height ? lvl->height : 1) + desc->block_h - 1) / desc->block_h);
+    size_t slices = (size_t)(depth > 0 ? depth : 1);
+    GLubyte *staged = NULL;
 
-    for (size_t z = 0; z < (size_t)(depth > 0 ? depth : 1); z++)
+    // gathered first, then written in one ordered write after recorded GPU work
+    if (pbo)
     {
-        // a cube keeps each face apart; the rest stack their slices
-        const GLubyte *src = (const GLubyte *)levelData(tex, cube ? zoffset + (GLint)z : 0, level)
-                           + (cube ? 0 : ((size_t)zoffset + z) * slice_pitch)
+        staged = (GLubyte *)malloc(dst_pitch * block_rows * slices);
+        ERROR_CHECK_RETURN(staged, GL_OUT_OF_MEMORY);
+        pixels = staged;
+    }
+
+    for (size_t z = 0; z < slices; z++)
+    {
+        const GLubyte *src = (const GLubyte *)imageData(tex, level, by_image ? (GLuint)zoffset + (GLuint)z : 0)
+                           + (by_image ? 0 : ((size_t)zoffset + z) * slice_pitch)
                            + ((size_t)yoffset / desc->block_h) * src_pitch
                            + ((size_t)xoffset / desc->block_w) * desc->bytes_per_block;
 
@@ -5353,6 +5706,12 @@ void mglGetCompressedTextureSubImage(GLMContext ctx, GLuint texture, GLint level
 
         for (size_t row = 0; row < block_rows; row++)
             memcpy(dst + row * dst_pitch, src + row * src_pitch, dst_pitch);
+    }
+
+    if (pbo)
+    {
+        mglBufferWriteBytes(ctx, pbo, (size_t)pbo_offset, dst_pitch * block_rows * slices, staged);
+        free(staged);
     }
 }
 
@@ -5658,6 +6017,24 @@ void mglCompressedTextureSubImage3D(GLMContext ctx, GLuint texture, GLint level,
 
     ERROR_CHECK_RETURN(checkCompressedFormat(ctx, format), 0);
 
+    // GL 4.6 section 8.7: a cube map takes its faces as zoffset and depth
+    if (tex->target == GL_TEXTURE_CUBE_MAP)
+    {
+        size_t face_bytes = mglFormatImageSize(format, width, height, 1);
+
+        ERROR_CHECK_RETURN(level >= 0 && width >= 0 && height >= 0 && depth >= 0 && zoffset >= 0,
+                           GL_INVALID_VALUE);
+        ERROR_CHECK_RETURN(zoffset + depth <= 6, GL_INVALID_VALUE);
+        ERROR_CHECK_RETURN((size_t)imageSize == face_bytes * (size_t)depth, GL_INVALID_VALUE);
+
+        for (GLsizei f = 0; f < depth; f++)
+            if (!compressedTexSubLevel(ctx, tex, (GLuint)(zoffset + f), level, xoffset, yoffset, 0, width, height,
+                                       1, format, (GLsizei)face_bytes,
+                                       (const GLubyte *)data + (size_t)f * face_bytes))
+                return;
+        return;
+    }
+
     compressedTexSubLevel(ctx, tex, 0, level, xoffset, yoffset, zoffset, width, height, depth, format, imageSize, data);
 }
 
@@ -5671,7 +6048,7 @@ void mglGetCompressedTextureImage(GLMContext ctx, GLuint texture, GLint level, G
 
     ERROR_CHECK_RETURN(bufSize >= 0, GL_INVALID_VALUE);
 
-    getCompressedTexImage(ctx, tex, level, bufSize, GL_TRUE, pixels);
+    getCompressedTexImage(ctx, tex, -1, level, bufSize, GL_TRUE, pixels);
 }
 
 // Level queries read the level, not a guess from the base size. A level the

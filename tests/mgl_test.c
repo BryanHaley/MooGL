@@ -6,8 +6,13 @@
  *   mgl_tests [--list] [--filter PAT] [--no-gpu] [--verbose] [--json FILE]
  */
 
+#include <mach-o/dyld.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdarg.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "mgl_test.h"
 #include "harness.h"
@@ -82,6 +87,189 @@ static int matches(const char *pat, const MGLTestCase *tc)
         if (!comma) break;
         p = comma + 1;
     }
+
+    return 0;
+}
+
+extern char **environ;
+
+static double now_ms(void);
+
+// Returns the wait status, or -1 if exe did not start. Kills the child after
+// MGL_CHILD_TIMEOUT seconds (default 300).
+static int spawnAndWait(char *exe, char **argv, char **envp, int fd)
+{
+    int secs = 300;
+
+    for (char **e = envp; *e; e++)
+        if (!strncmp(*e, "MGL_CHILD_TIMEOUT=", 18) && atoi(*e + 18) > 0)
+        {
+            secs = atoi(*e + 18);
+            break;
+        }
+
+    double deadline = now_ms() + 1000.0 * secs;
+    posix_spawn_file_actions_t fa;
+    int status = -1;
+    pid_t pid;
+
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fd, 1);
+    posix_spawn_file_actions_adddup2(&fa, fd, 2);
+    if (posix_spawn(&pid, exe, &fa, NULL, argv, envp) != 0)
+        pid = 0;
+    posix_spawn_file_actions_destroy(&fa);
+    if (pid == 0)
+        return -1;
+
+    for (;;)
+    {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+
+        if (r == pid)
+            return status;
+        if (r < 0)
+            return -1;
+        if (now_ms() > deadline)
+        {
+            dprintf(fd, "FAIL: the child was still running after the time limit and was killed\n");
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            return status;
+        }
+        usleep(20000);
+    }
+}
+
+int mgl_open_work_child(const char *test)
+{
+    const char *kind = getenv("MGL_OPEN_WORK");
+    const char *tmp = getenv("TMPDIR");
+    char exe[4096], out[1024], line[512], first[512], var[32];
+    uint32_t len = sizeof exe;
+
+    if (kind)
+        return atoi(kind);
+
+    if (_NSGetExecutablePath(exe, &len) != 0)
+    {
+        CHECK_MSG(0, "no path to this test binary");
+        return -1;
+    }
+
+    for (int k = 0; k < MGL_OPEN_WORK_KINDS; k++)
+    {
+        char *argv[] = { exe, "--filter", (char *)test, NULL };
+        char *envp[512];
+        int n = 0, fd, status = 0, passed = 0;
+        FILE *f;
+
+        snprintf(out, sizeof out, "%s/mgl_open_work_XXXXXX", tmp && *tmp ? tmp : "/tmp");
+        fd = mkstemp(out);
+        CHECK(fd >= 0);
+        if (fd < 0)
+            return -1;
+
+        for (char **e = environ; *e && n < 510; e++)
+            if (strncmp(*e, "MGL_OPEN_WORK=", 14))
+                envp[n++] = *e;
+        snprintf(var, sizeof var, "MGL_OPEN_WORK=%d", k);
+        envp[n++] = var;
+        envp[n] = NULL;
+
+        status = spawnAndWait(exe, argv, envp, fd);
+        close(fd);
+
+        first[0] = 0;
+        f = fopen(out, "r");
+        while (f && fgets(line, sizeof line, f))
+        {
+            passed |= strstr(line, "1 passed, 0 failed") != NULL;
+            if (!first[0] && (strstr(line, "ssertion") || strstr(line, "FAIL") || strstr(line, ".c:")))
+                snprintf(first, sizeof first, "%s", line);
+        }
+        if (f)
+            fclose(f);
+        unlink(out);
+
+        CHECK_MSG(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && passed,
+                  "%s after %s: the child %s %d: %s", test, mgl_open_work_names[k],
+                  status != -1 && WIFSIGNALED(status) ? "died of signal" : "exited",
+                  status == -1 ? -1 : WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status),
+                  first[0] ? first : "(no message)\n");
+    }
+
+    return -1;
+}
+
+const char *const mgl_metal_validation_env[] = {
+    "MTL_DEBUG_LAYER=1", "MTL_DEBUG_LAYER_ERROR_MODE=assert", NULL
+};
+
+int mgl_run_in_child(const char *test, const char *const *env)
+{
+    const char *tmp = getenv("TMPDIR");
+    char exe[4096], out[1024], line[512], first[512];
+    char *argv[] = { exe, "--filter", (char *)test, NULL };
+    char *envp[512];
+    uint32_t len = sizeof exe;
+    int n = 0, fd, status = 0, passed = 0;
+    FILE *f;
+
+    if (getenv("MGL_IN_CHILD"))
+        return 1;
+
+    if (_NSGetExecutablePath(exe, &len) != 0)
+    {
+        CHECK_MSG(0, "no path to this test binary");
+        return 0;
+    }
+
+    snprintf(out, sizeof out, "%s/mgl_child_XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    fd = mkstemp(out);
+    CHECK(fd >= 0);
+    if (fd < 0)
+        return 0;
+
+    // getenv returns the first match, so the test's own variables go first
+    envp[n++] = "MGL_IN_CHILD=1";
+    for (int i = 0; env && env[i] && n < 500; i++)
+        envp[n++] = (char *)env[i];
+    for (char **e = environ; *e && n < 510; e++)
+    {
+        size_t name = strcspn(*e, "=");
+        int set = !strncmp(*e, "MGL_IN_CHILD=", 13);
+
+        for (int i = 0; env && env[i] && !set; i++)
+            set = !strncmp(env[i], *e, name) && env[i][name] == '=';
+        if (!set)
+            envp[n++] = *e;
+    }
+    envp[n] = NULL;
+
+    status = spawnAndWait(exe, argv, envp, fd);
+    close(fd);
+
+    // the first line that says what went wrong: a check, or Metal's message
+    first[0] = 0;
+    f = fopen(out, "r");
+    while (f && fgets(line, sizeof line, f))
+    {
+        passed |= strstr(line, "1 passed, 0 failed") != NULL;
+        if (!first[0] && (strstr(line, "FAIL") || strstr(line, "ssertion") ||
+                          strstr(line, "Function(") || strstr(line, "failed assertion") ||
+                          strstr(line, "-[MTL")))
+            snprintf(first, sizeof first, "%s", line);
+    }
+    if (f)
+        fclose(f);
+    unlink(out);
+
+    CHECK_MSG(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && passed,
+              "%s in a child: it %s %d: %s", test,
+              status != -1 && WIFSIGNALED(status) ? "died of signal" : "exited",
+              status == -1 ? -1 : WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status),
+              first[0] ? first : "(no message)\n");
 
     return 0;
 }

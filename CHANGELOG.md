@@ -105,6 +105,23 @@
 - Any texture border colour is exact. Metal's samplers hold only three, so the shader adds any other
   by how much of the filter fell outside the texture; before, linear filtering blended the edge with
   the nearest of the three.
+- `MGL_RENDER_SCALE=<f>` (0.5 to just under 1) draws a window's frames at that fraction of its
+  size and upscales them with MetalFX, for games limited by fill rate.
+  `MGL_RENDER_SCALE_FILTER=linear` upscales with plain bilinear filtering instead. Only windowing
+  layers that report the smaller framebuffer size to the app turn it on (MooGL's GLFW does).
+- `MGL_SWAP_UNDEFINED=1` lets a swap leave the back buffer's contents undefined, which saves a
+  copy each frame. A CGL pixel format that asks for a backing store keeps it anyway.
+- `MGL_SWAP_WAIT_SHOWN=1` starts the next frame's work only once the last one is on its way to
+  the screen. It can help a GPU-bound game keep its vsync, and costs the overlap between frames.
+- Tools for finding where a frame's time goes:
+  - `MGL_DEBUG_FRAMES=<n>` prints what one frame did (clears, draws, blits) every n seconds.
+  - `MGL_DEBUG_PASSES=1` prints a line per render pass as it ends, and one per swap; any other
+    value is a file to append them to.
+  - `MGL_LABEL_ENCODERS=1` names every Metal encoder, for Instruments and GPU captures.
+  - `MGL_GPU_TIME_REPORT=<file>` appends the process's GPU time and frame counts to a file
+    when it exits. `MGL_GPU_TIME_REPORT_AFTER=<seconds>` leaves out the start-up.
+  - `MGL_CAPTURE_FRAME=<n>` writes a GPU capture of the frame after swap n, for Xcode, without
+    Xcode attached (with `MTL_CAPTURE_ENABLED=1`). `MGL_CAPTURE_FILE` names the file.
 
 ### Faster
 - Project Zomboid with the Viewpoint mod: its render thread spent about half its time

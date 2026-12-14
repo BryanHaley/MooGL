@@ -11,6 +11,7 @@
 #include "mgl_test.h"
 #include "harness.h"
 #include "MGLContext.h"
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -538,6 +539,188 @@ GPU_TEST(geometry_shader, instances_each_reach_the_geometry_stage)
     glDeleteProgram(prog);
 }
 
+// gl_InstanceID still counts from zero; a divisor attribute starts at the
+// base instance's element.
+GPU_TEST(geometry_shader, the_base_instance_reaches_the_vertex_stage)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(location = 1) in float per;\n"
+        "void main() { gl_Position = vec4(float(gl_BaseInstance) * 100.0 + per, float(gl_InstanceID), p.x, 1.0); }\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(points) in;\n"
+        "layout(points, max_vertices = 1) out;\n"
+        "out vec2 got;\n"
+        "void main() { got = gl_in[0].gl_Position.xy; EmitVertex(); }\n";
+    static const char *fs =
+        "#version 460 core\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n";
+    static const GLfloat pt[2] = { 0, 0 };
+    static const GLfloat per[6] = { 0, 1, 2, 3, 4, 5 };
+    static const GLuint idx[1] = { 0 };
+    const char *names[] = { "got" };
+    char log[2048] = "";
+    GLint ok = 0;
+    GLuint prog = glCreateProgram();
+    GLuint v = compileOne(GL_VERTEX_SHADER, vs, log, sizeof log);
+    GLuint g = compileOne(GL_GEOMETRY_SHADER, gs, log, sizeof log);
+    GLuint f = compileOne(GL_FRAGMENT_SHADER, fs, log, sizeof log);
+
+    CHECK_MSG(v && g && f, "did not compile: %s", log);
+    if (!v || !g || !f)
+        return;
+
+    glAttachShader(prog, v);
+    glAttachShader(prog, g);
+    glAttachShader(prog, f);
+    glTransformFeedbackVaryings(prog, 1, names, GL_INTERLEAVED_ATTRIBS);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK(ok);
+    if (!ok)
+        return;
+
+    GLuint vbo, ibuf, ebo, xfb;
+    GLuint vao = pointsVAO(pt, sizeof pt, &vbo);
+
+    glGenBuffers(1, &ibuf);
+    glBindBuffer(GL_ARRAY_BUFFER, ibuf);
+    glBufferData(GL_ARRAY_BUFFER, sizeof per, per, GL_STATIC_DRAW);
+    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribDivisor(1, 1);
+    glGenBuffers(1, &ebo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, idx, GL_STATIC_DRAW);
+    glGenBuffers(1, &xfb);
+    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, xfb);
+    glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 4 * sizeof(GLfloat), NULL, GL_STATIC_READ);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, xfb);
+    glUseProgram(prog);
+    glEnable(GL_RASTERIZER_DISCARD);
+
+    for (int call = 0; call < 2; call++)
+    {
+        GLfloat got[4] = { 0 };
+
+        glBeginTransformFeedback(GL_POINTS);
+        if (call == 0)
+            glDrawArraysInstancedBaseInstance(GL_POINTS, 0, 1, 2, 3);
+        else
+            glDrawElementsInstancedBaseVertexBaseInstance(GL_POINTS, 1, GL_UNSIGNED_INT, 0, 2, 0, 3);
+        glEndTransformFeedback();
+        glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof got, got);
+
+        for (int i = 0; i < 2; i++)
+        {
+            CHECK_MSG(got[i * 2] == 300.0f + per[3 + i], "%s instance %d: base instance and attribute gave %g, want %g",
+                      call ? "elements" : "arrays", i, got[i * 2], 300.0f + per[3 + i]);
+            CHECK_MSG(got[i * 2 + 1] == (GLfloat)i, "%s instance %d: gl_InstanceID %g", call ? "elements" : "arrays",
+                      i, got[i * 2 + 1]);
+        }
+    }
+
+    glDisable(GL_RASTERIZER_DISCARD);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteBuffers(1, &xfb);
+    glDeleteBuffers(1, &ebo);
+    glDeleteBuffers(1, &ibuf);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(prog);
+}
+
+// Including indices far from zero.
+GPU_TEST(geometry_shader, the_vertex_stage_runs_once_for_each_vertex_the_indices_name)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(std430, binding = 0) buffer Runs { uint total; uint runs[16]; };\n"
+        "uniform uint far;\n"
+        "void main() {\n"
+        "    uint v = uint(gl_VertexID) - far;\n"
+        "    atomicAdd(total, 1u);\n"
+        "    if (v < 16u) atomicAdd(runs[v], 1u);\n"
+        "    gl_Position = vec4(v == 1u ? 3.0 : -1.0, v == 2u ? 3.0 : -1.0, 0.0, 1.0);\n"
+        "}\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "void main() { for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); } }\n";
+    static const char *fs =
+        "#version 460 core\nout vec4 o;\nvoid main() { o = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    char log[2048] = "";
+    GLuint prog = linkVGF(vs, gs, fs, log, sizeof log);
+    MGLTestTarget t;
+    GLuint vao, ssbo, ebo;
+
+    CHECK_MSG(prog != 0, "did not link: %s", log);
+    if (!prog || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 8, 8);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &ssbo);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 17 * sizeof(GLuint), NULL, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+    glGenBuffers(1, &ebo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    glUseProgram(prog);
+    glClearColor(0, 0, 0, 1);
+
+    // the first list names 0, 1, 2 and 9, 9 three times; the second names a
+    // triangle twenty million vertices on, each corner twice
+    for (int k = 0; k < 2; k++)
+    {
+        const GLuint far = k == 0 ? 0u : 20000000u;
+        const GLuint idx[2][6] = { { 9, 0, 9, 1, 9, 2 }, { far, far + 1, far + 2, far + 2, far + 1, far } };
+        GLuint got[17] = { 0 };
+        int green;
+
+        glUniform1ui(glGetUniformLocation(prog, "far"), far);
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx[k], idx[k], GL_STATIC_DRAW);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        glDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_INT, 0, 2);
+
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+        green = countWhere(&t, 0, 60, 200, 255);
+
+        if (k == 0)
+        {
+            // named: 0, 1, 2 and 9, in each of two instances
+            CHECK_MSG(got[0] == 8, "first list: the vertex stage ran %u times, want 8", got[0]);
+            for (int v = 0; v < 16; v++)
+            {
+                GLuint want = v <= 2 || v == 9 ? 2u : 0u;
+
+                CHECK_MSG(got[1 + v] == want, "first list: vertex %d ran %u times, want %u", v, got[1 + v], want);
+            }
+        }
+        else
+        {
+            CHECK_MSG(got[0] == 6, "far indices: the vertex stage ran %u times, want 6", got[0]);
+            CHECK_MSG(green > 0, "far indices drew nothing");
+        }
+    }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteBuffers(1, &ebo);
+    glDeleteBuffers(1, &ssbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
 // A loop closes back to its first vertex, a fan turns about its first, and a
 // strip swaps the first two vertices of every other triangle.
 GPU_TEST(geometry_shader, loops_fans_and_strips_hand_over_their_vertices_in_order)
@@ -569,6 +752,69 @@ GPU_TEST(geometry_shader, loops_fans_and_strips_hand_over_their_vertices_in_orde
 
     glDeleteProgram(lines);
     glDeleteProgram(tris);
+}
+
+// Each piece reaches the geometry stage as if drawn alone.
+GPU_TEST(geometry_shader, a_restart_index_starts_a_new_primitive)
+{
+    static const struct {
+        const char *layout;
+        int n_in;
+        GLenum mode;
+        int n_idx;
+        GLuint idx[16];         // R stands for the restart index
+        int n_want;
+        int want[24];
+    } cases[] = {
+#define R 0xFFFFFFFFu
+        { "triangles", 3, GL_TRIANGLE_STRIP, 9, { 0, 1, 2, 3, R, 4, 5, 6, 7 }, 12,
+          { 0, 1, 2,  2, 1, 3,  4, 5, 6,  6, 5, 7 } },
+        { "triangles", 3, GL_TRIANGLE_FAN, 9, { 0, 1, 2, 3, R, 4, 5, 6, 7 }, 12,
+          { 0, 1, 2,  0, 2, 3,  4, 5, 6,  4, 6, 7 } },
+        { "triangles", 3, GL_TRIANGLES, 8, { 0, 1, R, 2, 3, 4, R, 5 }, 3, { 2, 3, 4 } },
+        { "lines", 2, GL_LINE_STRIP, 7, { 0, 1, 2, R, 3, 4, 5 }, 8, { 0, 1,  1, 2,  3, 4,  4, 5 } },
+        { "lines", 2, GL_LINE_LOOP, 6, { 0, 1, 2, R, 3, 4 }, 10, { 0, 1,  1, 2,  2, 0,  3, 4,  4, 3 } },
+        { "points", 1, GL_POINTS, 4, { 0, R, 1, 2 }, 3, { 0, 1, 2 } },
+        { "lines_adjacency", 4, GL_LINE_STRIP_ADJACENCY, 10, { 0, 1, 2, 3, 4, R, 5, 6, 7, 8 }, 12,
+          { 0, 1, 2, 3,  1, 2, 3, 4,  5, 6, 7, 8 } },
+        { "triangles_adjacency", 6, GL_TRIANGLE_STRIP_ADJACENCY, 15,
+          { 0, 1, 2, 3, 4, 5, 6, 7, R, 8, 9, 10, 11, 12, 13 }, 18,
+          { 0, 1, 2, 6, 4, 3,  4, 0, 2, 5, 6, 7,  8, 9, 10, 13, 12, 11 } },
+#undef R
+    };
+
+    glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++)
+    {
+        GLuint prog = linkRecorder(cases[c].layout, cases[c].n_in);
+
+        if (!prog)
+            continue;
+
+        for (int wide = 0; wide < 2; wide++)
+        {
+            GLushort idx16[16];
+            GLfloat got[24];
+
+            for (int k = 0; k < cases[c].n_idx; k++)
+                idx16[k] = cases[c].idx[k] == 0xFFFFFFFFu ? 0xFFFF : (GLushort)cases[c].idx[k];
+
+            for (int k = 0; k < 24; k++)
+                got[k] = -1.0f;
+
+            recordDraw(prog, cases[c].mode, 14, wide ? (const void *)cases[c].idx : (const void *)idx16,
+                       wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, cases[c].n_idx, 0, got, cases[c].n_want);
+
+            for (int k = 0; k < cases[c].n_want; k++)
+                CHECK_MSG(got[k] == (GLfloat)cases[c].want[k], "mode 0x%x %s: output %d recorded vertex %g, want %d",
+                          cases[c].mode, wide ? "32 bit" : "16 bit", k, got[k], cases[c].want[k]);
+        }
+
+        glDeleteProgram(prog);
+    }
+
+    glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
 }
 
 // A linked geometry stage's layout reads back through glGetProgramiv, and a
@@ -675,8 +921,7 @@ GPU_TEST(geometry_shader, pipeline_without_a_vertex_stage_is_an_error)
     glDeleteProgram(fs);
 }
 
-// A geometry stage may use every one of the GL_MAX_UNIFORM_LOCATIONS
-// locations. The link counted one too many and refused it.
+// GL 4.6 guarantees 1024 locations.
 GPU_TEST(geometry_shader, uniforms_fill_every_location)
 {
     static const char *VS =
@@ -1110,6 +1355,82 @@ GPU_TEST(geometry_shader, separate_draws_break_the_pass_once_each)
     mgl_target_destroy(&t);
 }
 
+GPU_TEST(geometry_shader, a_geometry_draw_between_two_draws_keeps_the_pipeline)
+{
+    static const GLfloat pts[8] = { -0.5f, -0.5f, 0.5f, -0.5f, -0.5f, 0.5f, 0.5f, 0.5f };
+    static const char *fs_colour =
+        "#version 410\n"
+        "uniform vec4 c;\n"
+        "out vec4 o;\n"
+        "void main() { o = c; }\n";
+    MGLTestTarget t;
+    GLuint prog, plain, vao, vbo, quad, qvbo;
+    GLint loc;
+    char log[2048];
+    unsigned char *px, c[4];
+
+    prog = linkVGF(QUAD_VS, QUAD_GS, GREEN_FS, log, sizeof log);
+    CHECK_MSG(prog != 0, "geometry program did not link: %s", log);
+    plain = mgl_build_program(QUAD_VS, fs_colour, log, sizeof log);
+    CHECK_MSG(plain != 0, "plain program did not link: %s", log);
+
+    if (!prog || !plain || !mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    vao = pointsVAO(pts, sizeof pts, &vbo);
+    quad = mgl_fullscreen_quad(&qvbo);
+    loc = glGetUniformLocation(plain, "c");
+    glViewport(0, 0, 64, 64);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glUseProgram(plain);
+    glBindVertexArray(quad);
+    glUniform4f(loc, 0, 0, 1, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    glUseProgram(prog);
+    glBindVertexArray(vao);
+    glDrawArrays(GL_POINTS, 0, 4);
+
+    glUseProgram(plain);
+    glBindVertexArray(quad);
+    glUniform4f(loc, 1, 1, 1, 1);
+    glViewport(0, 0, 32, 64);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glViewport(0, 0, 64, 64);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        static const struct { int x, y; unsigned char r, g, b; } want[] = {
+            { 16, 16, 255, 255, 255 }, { 16, 48, 255, 255, 255 }, { 2, 32, 255, 255, 255 },
+            { 48, 16, 0, 255, 0 }, { 48, 48, 0, 255, 0 }, { 62, 32, 0, 0, 255 },
+        };
+
+        for (int i = 0; i < 6; i++)
+        {
+            mgl_pixel_at(px, &t, want[i].x, want[i].y, c);
+            CHECK_MSG(abs(c[0] - want[i].r) < 40 && abs(c[1] - want[i].g) < 40 && abs(c[2] - want[i].b) < 40,
+                      "(%d,%d) is %d,%d,%d, want %d,%d,%d", want[i].x, want[i].y, c[0], c[1], c[2],
+                      want[i].r, want[i].g, want[i].b);
+        }
+        free(px);
+    }
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteProgram(plain);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &quad);
+    glDeleteBuffers(1, &qvbo);
+    mgl_target_destroy(&t);
+}
+
 // Sodium draws each region's chunks with one multi-draw
 GPU_TEST(geometry_shader, a_multi_draw_runs_its_geometry_together)
 {
@@ -1155,5 +1476,608 @@ GPU_TEST(geometry_shader, a_multi_draw_runs_its_geometry_together)
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     glDeleteBuffers(1, &ebo);
+    mgl_target_destroy(&t);
+}
+
+/* ---------- a geometry draw between two draws of a plain program ---------- */
+
+GPU_TEST(geometry_shader, a_plain_program_after_a_geometry_draw_reads_its_own_uniform)
+{
+    static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "void main() {\n"
+        "    for (int i = 0; i < 3; i++) {\n"
+        "        gl_Position = gl_in[i].gl_Position;\n"
+        "        EmitVertex();\n"
+        "    }\n"
+        "    EndPrimitive();\n"
+        "}\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "uniform vec4 colour;\n"
+        "out vec4 o;\n"
+        "void main() { o = colour; }\n";
+    MGLTestTarget t;
+    GLuint plain, geo, vao, vbo;
+    char log[2048];
+    unsigned char *px, c[4];
+
+    plain = mgl_build_program(vs, fs, log, sizeof log);
+    geo = linkVGF(vs, gs, fs, log, sizeof log);
+    CHECK_MSG(plain && geo, "programs did not link: %s", log);
+    if (!plain || !geo || !mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+        return;
+
+    glUseProgram(geo);
+    glUniform4f(glGetUniformLocation(geo, "colour"), 1, 0, 0, 1);
+    glUseProgram(plain);
+    glUniform4f(glGetUniformLocation(plain, "colour"), 0, 1, 0, 1);
+
+    mgl_target_bind(&t);
+    vao = pointsVAO(quad, sizeof quad, &vbo);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // plain on the left, geometry over the middle, plain again on the right
+    glViewport(0, 0, 32, 64);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glUseProgram(geo);
+    glViewport(16, 0, 32, 64);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glUseProgram(plain);
+    glViewport(48, 0, 16, 64);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glViewport(0, 0, 64, 64);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 8, 32, c);
+        CHECK_MSG(c[1] > 200 && c[0] < 60, "left %d,%d,%d, want the plain program's green", c[0], c[1], c[2]);
+        mgl_pixel_at(px, &t, 32, 32, c);
+        CHECK_MSG(c[0] > 200 && c[1] < 60, "middle %d,%d,%d, want the geometry program's red", c[0], c[1], c[2]);
+        mgl_pixel_at(px, &t, 56, 32, c);
+        CHECK_MSG(c[1] > 200 && c[0] < 60, "right %d,%d,%d, want the plain program's green", c[0], c[1], c[2]);
+        free(px);
+    }
+
+    glUseProgram(0);
+    glDeleteProgram(plain);
+    glDeleteProgram(geo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+GPU_TEST(geometry_shader, a_vao_switch_under_a_geometry_program_keeps_its_uniform)
+{
+    static const GLfloat left[12] = { -1,-1, 0,-1, -1,1,  0,-1, 0,1, -1,1 };
+    static const GLfloat right[12] = { 0,-1, 1,-1, 0,1,  1,-1, 1,1, 0,1 };
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "uniform vec2 nudge;\n"
+        "void main() {\n"
+        "    for (int i = 0; i < 3; i++) {\n"
+        "        gl_Position = gl_in[i].gl_Position + vec4(nudge, 0.0, 0.0);\n"
+        "        EmitVertex();\n"
+        "    }\n"
+        "    EndPrimitive();\n"
+        "}\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "uniform vec4 colour;\n"
+        "out vec4 o;\n"
+        "void main() { o = colour; }\n";
+    MGLTestTarget t;
+    GLuint geo, a, b, va, vb;
+    char log[2048];
+    unsigned char *px, c[4];
+
+    geo = linkVGF(vs, gs, fs, log, sizeof log);
+    CHECK_MSG(geo, "program did not link: %s", log);
+    if (!geo || !mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    a = pointsVAO(left, sizeof left, &va);
+    b = pointsVAO(right, sizeof right, &vb);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(geo);
+    glUniform2f(glGetUniformLocation(geo, "nudge"), 0, 0);
+
+    glUniform4f(glGetUniformLocation(geo, "colour"), 1, 0, 0, 1);
+    glBindVertexArray(a);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glUniform4f(glGetUniformLocation(geo, "colour"), 0, 1, 0, 1);
+    glBindVertexArray(b);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 16, 32, c);
+        CHECK_MSG(c[0] > 200 && c[1] < 60, "left %d,%d,%d, want red", c[0], c[1], c[2]);
+        mgl_pixel_at(px, &t, 48, 32, c);
+        CHECK_MSG(c[1] > 200 && c[0] < 60, "right %d,%d,%d, want green", c[0], c[1], c[2]);
+        free(px);
+    }
+
+    glUseProgram(0);
+    glDeleteProgram(geo);
+    glDeleteVertexArrays(1, &a);
+    glDeleteVertexArrays(1, &b);
+    glDeleteBuffers(1, &va);
+    glDeleteBuffers(1, &vb);
+    mgl_target_destroy(&t);
+}
+
+
+/* ---------- a texture only the geometry stage samples ---------- */
+
+// The geometry stage runs in a compute pass opened late in the draw. Two
+// draws in one pass with an upload between them.
+GPU_TEST(geometry_shader, an_upload_to_a_texture_only_the_geometry_stage_samples_reaches_the_next_draw)
+{
+    static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
+    static const unsigned char red[4] = { 255, 0, 0, 255 }, green[4] = { 0, 255, 0, 255 };
+    static const unsigned char blue[16] = { 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255 };
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "uniform sampler2D tex;\n"
+        "out vec4 g_col;\n"
+        "void main() {\n"
+        "    vec4 c = texelFetch(tex, ivec2(0), 0);\n"
+        "    for (int i = 0; i < 3; i++) {\n"
+        "        g_col = c;\n"
+        "        gl_Position = gl_in[i].gl_Position;\n"
+        "        EmitVertex();\n"
+        "    }\n"
+        "    EndPrimitive();\n"
+        "}\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "in vec4 g_col;\n"
+        "out vec4 o;\n"
+        "void main() { o = g_col; }\n";
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, tex;
+    char log[2048];
+    unsigned char *px, l[4] = { 0 }, m[4] = { 0 }, r[4] = { 0 };
+
+    prog = linkVGF(vs, gs, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "geometry sampling program did not link: %s", log);
+
+    if (!prog || !mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+    {
+        CHECK(0);
+        return;
+    }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    mgl_target_bind(&t);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+    vao = pointsVAO(quad, sizeof quad, &vbo);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // an update in place, then new storage made real only at the next draw
+    glViewport(0, 0, 21, 64);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, green);
+    glViewport(21, 0, 21, 64);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, blue);
+    glViewport(42, 0, 22, 64);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 10, 32, l);
+        mgl_pixel_at(px, &t, 31, 32, m);
+        mgl_pixel_at(px, &t, 53, 32, r);
+    }
+    free(px);
+    CHECK_MSG(l[0] > 200 && l[1] < 50 && l[2] < 50, "first draw gave %d,%d,%d, want the old red", l[0], l[1], l[2]);
+    CHECK_MSG(m[1] > 200 && m[0] < 50 && m[2] < 50, "second draw gave %d,%d,%d, want the uploaded green", m[0], m[1], m[2]);
+    CHECK_MSG(r[2] > 200 && r[0] < 50 && r[1] < 50, "third draw gave %d,%d,%d, want the respecified blue", r[0], r[1], r[2]);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+/* ---------- indices the GPU has not written yet ---------- */
+
+// The geometry emulation reads indices on the CPU, so a draw waits for a
+// pending glBufferSubData copy that overlaps its indices.
+
+static const char *TRI_GS =
+    "#version 410\n"
+    "layout(triangles) in;\n"
+    "layout(triangle_strip, max_vertices = 3) out;\n"
+    "void main() {\n"
+    "    for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); }\n"
+    "}\n";
+
+static const char *RED_FS =
+    "#version 410\n"
+    "out vec4 o;\n"
+    "void main() { o = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+
+// Slow vertex stage: many instances of a long loop, all outside the target,
+// so a CPU read that doesn't wait sees the old indices.
+static const char *SLOW_VS =
+    "#version 410\n"
+    "layout(location = 0) in vec2 p;\n"
+    "void main() {\n"
+    "    float a = p.x + float(gl_InstanceID) * 0.0001;\n"
+    "    for (int i = 0; i < 1024; i++)\n"
+    "        a = fract(sin(a * 1.37 + float(i)) * 43758.5);\n"
+    "    gl_Position = vec4(3.0 + a, 3.0, 0.0, 1.0);\n"
+    "}\n";
+
+GPU_TEST(geometry_shader, staged_index_write_reaches_a_geometry_draw)
+{
+    static const GLfloat quads[] = {
+        -0.9f, -0.8f,  -0.1f, -0.8f,  -0.1f, 0.8f,  -0.9f, 0.8f,   /* 0..3 left  */
+         0.1f, -0.8f,   0.9f, -0.8f,   0.9f, 0.8f,   0.1f, 0.8f,   /* 4..7 right */
+    };
+    static const GLushort left[6] = { 0, 1, 2, 0, 2, 3 }, right[6] = { 4, 5, 6, 4, 6, 7 };
+    const GLintptr far = 512 * 1024;
+    MGLTestTarget t;
+    GLuint plain, geo, vao, vbo, ebo;
+    char log[2048];
+    unsigned char *px, c[4];
+
+    plain = mgl_build_program(QUAD_VS, RED_FS, log, sizeof log);
+    geo = linkVGF(QUAD_VS, TRI_GS, GREEN_FS, log, sizeof log);
+    CHECK_MSG(plain && geo, "link: %s", log);
+    if (!plain || !geo)
+        return;
+    if (!mgl_target_create(&t, 64, 32, GL_RGBA8, 0))
+        SKIP("no target");
+
+    GLushort *init = calloc(1, 1 << 20);
+    memcpy(init, left, sizeof left);
+    memcpy((char *)init + far, left, sizeof left);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quads, quads, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glGenBuffers(1, &ebo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, 1 << 20, init, GL_DYNAMIC_DRAW);
+    free(init);
+
+    MGLTestTarget big;
+    GLuint slow = mgl_build_program(SLOW_VS, RED_FS, log, sizeof log);
+
+    CHECK_MSG(slow, "slow program: %s", log);
+    if (!slow || !mgl_target_create(&big, 2048, 2048, GL_RGBA8, 0))
+        SKIP("no slow target");
+
+    // both programs drawn once and finished first
+    mgl_target_bind(&t);
+    glUseProgram(plain);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+    glUseProgram(geo);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+    glFinish();
+
+    // the slow draw reads [0, 12) too, so the copy below waits for it
+    mgl_target_bind(&big);
+    glUseProgram(slow);
+    glDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0, 16384);
+
+    mgl_target_bind(&t);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // a pending plain draw reads [0, 12): rewriting them is a GPU copy
+    glUseProgram(plain);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+    GLuint s0 = statValue(MGL_STAT_STAGED_BUFFER_WRITES), w0 = statValue(MGL_STAT_GPU_WAITS);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof right, right);
+    CHECK_EQ_UINT(statValue(MGL_STAT_STAGED_BUFFER_WRITES) - s0, 1);
+
+    glUseProgram(geo);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+    // at most one wait; the slow draw makes a missed wait show old indices
+    CHECK_MSG(statValue(MGL_STAT_GPU_WAITS) - w0 <= 1, "the geometry draw waited %u times, want at most 1",
+              statValue(MGL_STAT_GPU_WAITS) - w0);
+
+    px = mgl_read_rgba8(&t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 48, 16, c);
+        CHECK_MSG(c[1] > 200 && c[0] < 60, "right half %d,%d,%d, want green", c[0], c[1], c[2]);
+        mgl_pixel_at(px, &t, 16, 16, c);
+        CHECK_MSG(c[0] > 200 && c[1] < 60, "left half %d,%d,%d, want red", c[0], c[1], c[2]);
+        free(px);
+    }
+
+    // a pending write elsewhere in the buffer does not make the draw wait
+    glFinish();
+    glUseProgram(plain);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)far);
+    s0 = statValue(MGL_STAT_STAGED_BUFFER_WRITES);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, far, sizeof right, right);
+    CHECK_EQ_UINT(statValue(MGL_STAT_STAGED_BUFFER_WRITES) - s0, 1);
+
+    w0 = statValue(MGL_STAT_GPU_WAITS);
+    glUseProgram(geo);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+    CHECK_EQ_UINT(statValue(MGL_STAT_GPU_WAITS) - w0, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(plain);
+    glDeleteProgram(geo);
+    glDeleteBuffers(1, &ebo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+    glDeleteProgram(slow);
+    mgl_target_destroy(&big);
+}
+
+static GLuint gsStat(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+// Unchanged indices aren't read again; rewritten, moved or restart-cut ones
+// are.
+GPU_TEST(geometry_shader, an_unchanged_index_list_is_read_once)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(std430, binding = 0) buffer Runs { uint total; uint runs[16]; };\n"
+        "void main() {\n"
+        "    uint v = uint(gl_VertexID);\n"
+        "    atomicAdd(total, 1u);\n"
+        "    if (v < 16u) atomicAdd(runs[v], 1u);\n"
+        "    gl_Position = vec4(v % 3u == 1u ? 3.0 : -1.0, v % 3u == 2u ? 3.0 : -1.0, 0.0, 1.0);\n"
+        "}\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "void main() { for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); } }\n";
+    static const char *fs =
+        "#version 460 core\nout vec4 o;\nvoid main() { o = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    // 0, 1, 2 twice over; 3, 4, 5 twice over; 3, 4, 5, a restart, 5, 4, 3
+    static const GLuint first[19] = { 0, 1, 2, 2, 1, 0,  3, 4, 5, 5, 4, 3,  3, 4, 5, 0xFFFFFFFFu, 5, 4, 3 };
+    static const GLuint again[6] = { 6, 7, 8, 8, 7, 6 };
+    static const struct {
+        const char *what;
+        GLsizei count;
+        size_t at;          // in indices
+        bool restart, rewrite;
+        int built;          // index lists built by this step's draws
+        GLuint runs[16];    // each vertex's runs per draw
+    } steps[] = {
+        { "the first draw", 6, 0, false, false, 1, { 1, 1, 1 } },
+        { "the same list again", 6, 0, false, false, 0, { 1, 1, 1 } },
+        { "a list from further on", 6, 6, false, false, 1, { 0, 0, 0, 1, 1, 1 } },
+        { "a list cut at a restart", 7, 12, true, false, 1, { 0, 0, 0, 1, 1, 1 } },
+        { "and again", 7, 12, true, false, 0, { 0, 0, 0, 1, 1, 1 } },
+        { "the first list written again", 6, 0, false, true, 1, { 0, 0, 0, 0, 0, 0, 1, 1, 1 } },
+        { "and again", 6, 0, false, false, 0, { 0, 0, 0, 0, 0, 0, 1, 1, 1 } },
+        { "the list from further on, after that write", 6, 6, false, false, 1, { 0, 0, 0, 1, 1, 1 } },
+    };
+    char log[2048] = "";
+    GLuint prog = linkVGF(vs, gs, fs, log, sizeof log);
+    MGLTestTarget t;
+    GLuint vao, ssbo, ebo;
+
+    CHECK_MSG(prog != 0, "did not link: %s", log);
+    if (!prog || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 8, 8);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &ssbo);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 17 * sizeof(GLuint), NULL, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+    glGenBuffers(1, &ebo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof first, first, GL_STATIC_DRAW);
+    glUseProgram(prog);
+    glClearColor(0, 0, 0, 1);
+
+    for (size_t k = 0; k < sizeof steps / sizeof steps[0]; k++)
+    {
+        GLuint built = gsStat(MGL_STAT_GS_INDEX_LISTS);
+
+        if (steps[k].rewrite)
+            glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof again, again);
+        (steps[k].restart ? glEnable : glDisable)(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+
+        for (int d = 0; d < 3; d++)
+        {
+            GLuint got[17] = { 0 }, want = 0;
+
+            glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDrawElements(GL_TRIANGLES, steps[k].count, GL_UNSIGNED_INT,
+                           (const void *)(steps[k].at * sizeof(GLuint)));
+            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+            glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+
+            for (int v = 0; v < 16; v++)
+            {
+                want += steps[k].runs[v];
+                CHECK_MSG(got[1 + v] == steps[k].runs[v], "%s, draw %d: vertex %d ran %u times, want %u",
+                          steps[k].what, d, v, got[1 + v], steps[k].runs[v]);
+            }
+            CHECK_MSG(got[0] == want, "%s, draw %d: the vertex stage ran %u times, want %u", steps[k].what, d,
+                      got[0], want);
+            CHECK_MSG(countWhere(&t, 0, 60, 200, 255) > 0, "%s, draw %d: nothing drawn", steps[k].what, d);
+        }
+
+        CHECK_MSG(gsStat(MGL_STAT_GS_INDEX_LISTS) - built == (GLuint)steps[k].built,
+                  "%s: %u index lists built in three draws, want %d", steps[k].what,
+                  gsStat(MGL_STAT_GS_INDEX_LISTS) - built, steps[k].built);
+    }
+
+    glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteBuffers(1, &ebo);
+    glDeleteBuffers(1, &ssbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+// MGL's generated vertex shader must not clash with an output named v.
+GPU_TEST(geometry_shader, an_output_called_v_is_drawn)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "out float a;\n"
+        "void main() { a = 1.0; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "in float a[];\n"
+        "out float v;\n"
+        "void main() { for (int i = 0; i < 3; i++) { v = a[i]; gl_Position = gl_in[i].gl_Position; EmitVertex(); } }\n";
+    static const char *fs =
+        "#version 460 core\nin float v;\nout vec4 o;\nvoid main() { o = vec4(0.0, v, 0.0, 1.0); }\n";
+    char log[2048] = "";
+    GLuint prog = linkVGF(vs, gs, fs, log, sizeof log);
+    MGLTestTarget t;
+    GLuint vao, vbo;
+
+    CHECK_MSG(prog != 0, "did not link: %s", log);
+    if (!prog || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 8, 8);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    CHECK_MSG(countWhere(&t, 0, 60, 200, 255) == 64, "%d of 64 pixels green", countWhere(&t, 0, 60, 200, 255));
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+// GL 4.6 7.3: main in one shader object, what it calls in another.
+GPU_TEST(geometry_shader, a_vertex_stage_of_two_shader_objects_feeds_the_geometry_stage)
+{
+    static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
+    static const char *vs_main =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "vec4 place(vec2 at);\n"
+        "void main() { gl_Position = place(p); }\n";
+    static const char *vs_place =
+        "#version 460 core\n"
+        "vec4 place(vec2 at) { return vec4(at, 0.0, 1.0); }\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "void main() {\n"
+        "    for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); }\n"
+        "    EndPrimitive();\n"
+        "}\n";
+    static const char *fs =
+        "#version 460 core\nout vec4 o;\nvoid main() { o = vec4(0,1,0,1); }\n";
+    const char *src[4] = { vs_main, vs_place, gs, fs };
+    const GLenum type[4] = { GL_VERTEX_SHADER, GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER };
+    MGLTestTarget t;
+    GLuint prog = glCreateProgram(), vao, vbo;
+    GLint ok = 0;
+    char log[2048] = "";
+
+    for (int i = 0; i < 4; i++)
+    {
+        GLuint sh = compileOne(type[i], src[i], log, sizeof log);
+
+        CHECK_MSG(sh != 0, "shader %d: %s", i, log);
+        glAttachShader(prog, sh);
+        glDeleteShader(sh);
+    }
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    glGetProgramInfoLog(prog, sizeof log, NULL, log);
+    CHECK_MSG(ok, "did not link: %s", log);
+
+    if (!ok || !mgl_target_create(&t, 32, 32, GL_RGBA8, 0))
+    {
+        glDeleteProgram(prog);
+        return;
+    }
+
+    mgl_target_bind(&t);
+    glUseProgram(prog);
+    vao = pointsVAO(quad, sizeof quad, &vbo);
+    glViewport(0, 0, 32, 32);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_EQ_INT(countWhere(&t, 0, 60, 200, 255), 32 * 32);
+
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
     mgl_target_destroy(&t);
 }

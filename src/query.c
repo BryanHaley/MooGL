@@ -41,6 +41,25 @@ bool isQueryName(GLMContext ctx, GLuint name)
     return searchHashTable(&ctx->state.query_table, name) != NULL;
 }
 
+// Core GL takes only names from GenQueries or CreateQueries (GL 4.6 core
+// 4.2.2); the compatibility profile makes a query for an unused name. ES keeps
+// the core rule even on a compatibility context.
+static Query *queryToUse(GLMContext ctx, GLuint id)
+{
+    Query *q = findQuery(ctx, id);
+
+#ifdef MGL_COMPAT_CONTEXTS
+    bool any_name = ctx->compat != NULL;
+#ifdef MGL_OGL_ES
+    any_name = any_name && ctx->es == NULL;
+#endif
+    if (q == NULL && id && any_name)
+        q = newQuery(ctx, id);
+#endif
+
+    return q;
+}
+
 static int queryTargetIndex(GLenum target)
 {
     switch (target)
@@ -216,7 +235,10 @@ void mglDeleteQueries(GLMContext ctx, GLsizei n, const GLuint *ids)
         for (int t = 0; t < _MAX_QUERY_TARGETS; t++)
             for (int s = 0; s < MAX_QUERY_STREAMS; s++)
                 if (ctx->state.active_query[t][s] == q)
+                {
                     ctx->state.active_query[t][s] = NULL;
+                    ctx->state.active_query_count--;
+                }
 
         if (q->visibility_offset >= 0 && ctx->mtl_funcs.mtlQueryResult)
             ctx->mtl_funcs.mtlQueryResult(ctx, q);
@@ -251,9 +273,9 @@ void mglBeginQueryIndexed(GLMContext ctx, GLenum target, GLuint index, GLuint id
             if (ctx->state.active_query[i][j] && ctx->state.active_query[i][j]->name == id)
                 ERROR_RETURN(GL_INVALID_OPERATION);
 
-    q = findQuery(ctx, id);
+    q = queryToUse(ctx, id);
 
-    // zero, a name glGenQueries never gave, or one since deleted
+    // zero, a name glGenQueries never gave (core), or one since deleted
     ERROR_CHECK_RETURN(q, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(q->target == 0 || q->target == target, GL_INVALID_OPERATION);
 
@@ -271,6 +293,7 @@ void mglBeginQueryIndexed(GLMContext ctx, GLenum target, GLuint index, GLuint id
     q->start_time = hostTimeNS();
 
     ctx->state.active_query[t][index] = q;
+    ctx->state.active_query_count++;
 
     // a render encoder may already be open, in which case counting starts now
     if (isOcclusionTarget(target) && ctx->mtl_funcs.mtlQueryBegin)
@@ -296,6 +319,7 @@ void mglEndQueryIndexed(GLMContext ctx, GLenum target, GLuint index)
     q->have_result = GL_TRUE;
 
     ctx->state.active_query[t][index] = NULL;
+    ctx->state.active_query_count--;
 
     // the renderer keeps counting for any other fragment query still running
     if (isOcclusionTarget(target) && ctx->mtl_funcs.mtlQueryEnd)
@@ -318,7 +342,7 @@ void mglQueryCounter(GLMContext ctx, GLuint id, GLenum target)
 
     ERROR_CHECK_RETURN(target == GL_TIMESTAMP, GL_INVALID_ENUM);
 
-    q = findQuery(ctx, id);
+    q = queryToUse(ctx, id);
 
     ERROR_CHECK_RETURN(q, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(q->active == GL_FALSE, GL_INVALID_OPERATION);
@@ -491,7 +515,8 @@ static void queryIntoBuffer(GLMContext ctx, GLuint id, GLuint buffer, GLenum pna
     ERROR_CHECK_RETURN(buf->data.buffer_data, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN((GLuint64)offset + value_size <= (GLuint64)buf->size, GL_INVALID_OPERATION);
 
-    memcpy((char *)buf->data.buffer_data + offset, &value, value_size);
+    // order after earlier GPU reads and staged writes of these bytes
+    mglBufferWriteBytes(ctx, buf, (size_t)offset, value_size, &value);
 }
 
 void mglGetQueryBufferObjectiv(GLMContext ctx, GLuint id, GLuint buffer, GLenum pname, GLintptr offset)

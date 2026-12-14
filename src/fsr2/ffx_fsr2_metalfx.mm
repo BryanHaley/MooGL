@@ -306,6 +306,9 @@ FfxErrorCode ffxFsr2ContextDispatch(FfxFsr2Context *context, const FfxFsr2Dispat
 
         FFX_RETURN_ON_ERROR(color && depth && motion && output, FFX_ERROR_INVALID_ARGUMENT);
 
+        // resolve every GL texture first: that may apply clears or remake it, which
+        // can't happen once our encoder is open on MGL's command buffer
+        id<MTLTexture> reactiveIn = reactive;
         id<MTLDevice> device = color.device;
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)MGLgetMetalCommandBuffer(gl);
         FFX_RETURN_ON_ERROR(cb, FFX_ERROR_BACKEND_API_ERROR);
@@ -320,7 +323,7 @@ FfxErrorCode ffxFsr2ContextDispatch(FfxFsr2Context *context, const FfxFsr2Dispat
 
             uint32_t size[2] = { rw, rh };
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setTexture:glTexture(gl, params->reactive) atIndex:0];
+            [enc setTexture:reactiveIn atIndex:0];
             [enc setTexture:composition atIndex:1];
             [enc setTexture:reactive atIndex:2];
             [enc setBytes:size length:sizeof(size) atIndex:0];

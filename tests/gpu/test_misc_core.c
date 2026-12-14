@@ -1046,6 +1046,255 @@ GPU_TEST(misc_core, clip_depth_mode_zero_to_one_keeps_z)
     mgl_target_destroy(&t);
 }
 
+// An application name spelled like the clip-depth macro must not break the
+// variant. Each spelling is tried as a uniform, a function and a local.
+GPU_TEST(misc_core, application_names_do_not_collide_with_the_clip_depth_macro)
+{
+    static const char *names[] = { "SPV_CLIP_ZERO_TO_ONE", "gl_MGLClipZeroToOne" };
+    // each leaves h = 0.5
+    static const char *const decl[3] = { "uniform float %s;\n", "float %s(float v) { return v + 0.5; }\n", "" };
+    static const char *const use[3] = {
+        "    float h = %s + 0.5;\n", "    float h = %s(0.0);\n", "    float %s = pos.x * 0.0 + 0.5;\n    float h = %s;\n",
+    };
+    MGLTestTarget t;
+    GLuint vbo, vao;
+
+    if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 1)) { CHECK(0); return; }
+    vao = mgl_fullscreen_quad(&vbo);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+
+    for (int n = 0; n < 2; n++)
+        for (int k = 0; k < 3; k++)
+        {
+            const char *kind = k == 0 ? "uniform" : k == 1 ? "function" : "local";
+            char d[128], u[256], vs[1024], log[1024];
+            GLuint prog;
+
+            snprintf(d, sizeof d, decl[k], names[n]);
+            snprintf(u, sizeof u, use[k], names[n], names[n]);
+            snprintf(vs, sizeof vs,
+                     "#version 450 core\n"
+                     "layout(location = 0) in vec2 pos;\n%s"
+                     "void main() {\n%s    gl_Position = vec4(pos, h, 1.0);\n}\n", d, u);
+            prog = mgl_build_program(vs, CLIP_FS, log, sizeof log);
+            mgl_drain_errors();
+
+            if (n == 1)
+            {
+                CHECK_MSG(prog == 0, "%s as a %s: built, want a compile error (GLSL 4.60 3.7)", names[n], kind);
+                if (prog)
+                    glDeleteProgram(prog);
+                continue;
+            }
+            CHECK_MSG(prog != 0, "%s as a %s did not link: %s", names[n], kind, log);
+            if (!prog)
+                continue;
+
+            glUseProgram(prog);
+            for (int m = 0; m < 2; m++)
+            {
+                GLubyte px[4] = { 0 };
+                GLfloat z = -1.0f;
+
+                glClipControl(GL_LOWER_LEFT, m ? GL_ZERO_TO_ONE : GL_NEGATIVE_ONE_TO_ONE);
+                glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                glDrawArrays(GL_TRIANGLES, 0, 6);
+                glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                glReadPixels(4, 4, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &z);
+                // z 0.5: depth 0.75 from -1..1, 0.5 from 0..1
+                CHECK_MSG(px[1] == 255 && px[0] == 0 && fabsf(z - (m ? 0.5f : 0.75f)) < 1e-3f,
+                          "%s as a %s, %s: pixel %u,%u depth %g - want green at %g", names[n], kind,
+                          m ? "0..1" : "-1..1", px[0], px[1], z, m ? 0.5 : 0.75);
+            }
+            glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+            glUseProgram(0);
+            glDeleteProgram(prog);
+        }
+
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glDisable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+static GLuint statValue(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+// Draws that need a failed variant are left out, not drawn with the plain
+// function. The failure is reported once.
+static const char *FAILED_VARIANT_VS =
+    "#version 450 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "void main() { gl_Position = vec4(pos, 0.3125, 1.0); }\n";
+
+// counts the reports of a variant that failed (shader compiler, error, high)
+static void countVariantReports(GLenum source, GLenum type, GLuint id, GLenum severity,
+                                GLsizei length, const GLchar *message, const void *user)
+{
+    (void)id; (void)length; (void)message;
+    if (source == GL_DEBUG_SOURCE_SHADER_COMPILER && type == GL_DEBUG_TYPE_ERROR &&
+        severity == GL_DEBUG_SEVERITY_HIGH)
+        (*(int *)user)++;
+}
+
+GPU_TEST(misc_core, a_clip_variant_that_failed_to_compile_is_not_compiled_again)
+{
+    int reports = 0;
+    static const GLboolean masks[4][4] = {
+        { 1, 1, 1, 1 }, { 1, 0, 1, 1 }, { 0, 1, 1, 1 }, { 1, 1, 0, 1 },
+    };
+    MGLTestTarget t;
+    GLuint vbo, vao, prog, before;
+    char log[1024];
+
+    if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 1)) { CHECK(0); return; }
+    // own source: programs from the same source share variants and failures
+    prog = mgl_build_program(FAILED_VARIANT_VS, CLIP_FS, log, sizeof log);
+    CHECK_MSG(prog != 0, "clip program did not build: %s", log);
+    if (!prog) { mgl_target_destroy(&t); return; }
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEBUG_OUTPUT);
+    glDebugMessageCallback(countVariantReports, &reports);
+    MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, 1);
+    before = statValue(MGL_STAT_FN_VARIANT_COMPILES);
+
+    // a colour mask is part of the pipeline: four masks, four pipelines
+    for (int i = 0; i < 4; i++)
+    {
+        glColorMask(masks[i][0], masks[i][1], masks[i][2], masks[i][3]);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    glFinish();
+
+    CHECK_MSG(statValue(MGL_STAT_FN_VARIANT_COMPILES) - before == 1, "%u variant compiles, want 1",
+              statValue(MGL_STAT_FN_VARIANT_COMPILES) - before);
+    // told once, through the debug output too, not once per draw
+    CHECK_MSG(reports == 1, "%d debug reports of the failed variant, want 1", reports);
+    glDebugMessageCallback(NULL, NULL);
+    glDisable(GL_DEBUG_OUTPUT);
+    {
+        GLubyte px[4] = { 0 };
+
+        glColorMask(1, 1, 1, 1);
+        glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        CHECK_MSG(px[0] == 255 && px[1] == 0, "pixel %u,%u,%u: want the clear colour (draws left out)",
+                  px[0], px[1], px[2]);
+    }
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+
+    MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, 0);
+    glColorMask(1, 1, 1, 1);
+    glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+// n draws (at most four), each with its own colour mask, after a red clear
+static void drawMasks(int n, GLubyte px[4])
+{
+    static const GLboolean masks[4][4] = {
+        { 1, 1, 1, 1 }, { 1, 0, 1, 1 }, { 0, 1, 1, 1 }, { 1, 1, 0, 1 },
+    };
+
+    glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    for (int i = 0; i < n; i++)
+    {
+        glColorMask(masks[i][0], masks[i][1], masks[i][2], masks[i][3]);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    glColorMask(1, 1, 1, 1);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+// Retried up to MGL_FN_VARIANT_TRIES compiles in all, then remembered.
+// Own sources: programs from the same source share variants.
+GPU_TEST(misc_core, a_variant_that_failed_without_a_compiler_error_is_tried_again)
+{
+    static const char *vs[2] = {
+        "#version 450 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "void main() { gl_Position = vec4(pos, 0.3126, 1.0); }\n",
+        "#version 450 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "void main() { gl_Position = vec4(pos, 0.3127, 1.0); }\n",
+    };
+    MGLTestTarget t;
+    GLuint vbo, vao, prog[2], before;
+    GLubyte px[4];
+    int reports = 0;
+    char log[1024];
+
+    if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 1)) { CHECK(0); return; }
+    for (int i = 0; i < 2; i++)
+    {
+        prog[i] = mgl_build_program(vs[i], CLIP_FS, log, sizeof log);
+        CHECK_MSG(prog[i] != 0, "program %d did not build: %s", i, log);
+    }
+    if (!prog[0] || !prog[1]) { mgl_target_destroy(&t); return; }
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glEnable(GL_DEBUG_OUTPUT);
+    glDebugMessageCallback(countVariantReports, &reports);
+
+    // fails every time: a compile for each of the first three draws that
+    // need it, then no more
+    MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, 2);
+    glUseProgram(prog[0]);
+    before = statValue(MGL_STAT_FN_VARIANT_COMPILES);
+    for (int frame = 0; frame < 3; frame++)
+    {
+        drawMasks(4, px);
+        CHECK_MSG(px[0] == 255 && px[1] == 0, "frame %d: pixel %u,%u: want the clear colour (left out)",
+                  frame, px[0], px[1]);
+    }
+    CHECK_MSG(statValue(MGL_STAT_FN_VARIANT_COMPILES) - before == 3, "%u compiles of a failing variant, want 3",
+              statValue(MGL_STAT_FN_VARIANT_COMPILES) - before);
+    CHECK_MSG(reports == 1, "%d reports, want 1", reports);
+
+    // fails once, then the error is gone: the next draw compiles it and draws
+    glUseProgram(prog[1]);
+    drawMasks(1, px);
+    CHECK_MSG(px[0] == 255 && px[1] == 0, "first frame: pixel %u,%u: want the clear colour (left out)", px[0], px[1]);
+    MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, 0);
+    drawMasks(4, px);
+    CHECK_MSG(px[0] == 0 && px[1] == 255, "after the error went: pixel %u,%u: want green (compiled again)",
+              px[0], px[1]);
+
+    glDebugMessageCallback(NULL, NULL);
+    glDisable(GL_DEBUG_OUTPUT);
+    glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog[0]);
+    glDeleteProgram(prog[1]);
+    mgl_target_destroy(&t);
+}
+
 GPU_TEST(misc_core, clip_origin_upper_left_turns_the_picture_over)
 {
     MGLTestTarget t;
@@ -1419,6 +1668,95 @@ GPU_TEST(misc_core, pipeline_stages_keep_their_own_same_named_uniform)
 
     glDeleteProgram(vp);
     glDeleteProgram(fp);
+}
+
+// The program MGL links from a pipeline's separate stages takes no name the
+// application can see.
+GPU_TEST(misc_core, a_pipeline_draws_with_a_program_that_takes_no_name)
+{
+    static const char *VS =
+        "#version 450 core\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "uniform float s;\n"
+        "out float v;\n"
+        "void main() {\n" FULL_TRIANGLE "    v = s;\n}\n";
+    static const char *FS =
+        "#version 450 core\nin float v;\nout vec4 o;\nvoid main() { o = vec4(v, 1.0, 0.0, 1.0); }\n";
+    enum { NAMES = 512 };
+    static GLboolean was_program[NAMES], was_shader[NAMES];
+    MGLTestTarget t;
+    GLuint vp, fp, pipe, vao, stale;
+    int extra = 0, extra_shaders = 0;
+
+    if (!mgl_target_create(&t, 4, 4, GL_RGBA8, 0)) { CHECK(0); return; }
+
+    vp = glCreateShaderProgramv(GL_VERTEX_SHADER, 1, &VS);
+    fp = glCreateShaderProgramv(GL_FRAGMENT_SHADER, 1, &FS);
+    glProgramUniform1f(vp, glGetUniformLocation(vp, "s"), 1.0f);
+    glGenProgramPipelines(1, &pipe);
+    glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, vp);
+    glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, fp);
+    glBindProgramPipeline(pipe);
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 0, 1);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+
+    // a name the application had and gave back, which the merged program
+    // would be given next
+    stale = glCreateProgram();
+    glDeleteProgram(stale);
+    for (GLuint n = 1; n < NAMES; n++)
+    {
+        was_program[n] = glIsProgram(n);
+        was_shader[n] = glIsShader(n);
+    }
+
+    for (int k = 0; k < 3; k++)
+    {
+        unsigned char *px, got[4] = { 0 };
+
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        px = mgl_read_rgba8(&t);
+        if (px)
+            mgl_pixel_at(px, &t, 1, 1, got);
+        free(px);
+        CHECK_MSG(got[0] == 255 && got[1] == 255, "draw %d gave %d %d, want 255 255", k, got[0], got[1]);
+
+        if (k == 0)
+        {
+            for (GLuint n = 1; n < NAMES; n++)
+            {
+                extra += glIsProgram(n) && !was_program[n];
+                extra_shaders += glIsShader(n) && !was_shader[n];
+            }
+            CHECK_MSG(extra == 0, "%d program names the application never made are programs", extra);
+            CHECK_MSG(extra_shaders == 0, "%d shader names the application never made are shaders", extra_shaders);
+
+            glDeleteProgram(stale);
+            CHECK_EQ_UINT(glGetError(), GL_INVALID_VALUE);
+        }
+        else if (k == 1)
+        {
+            // every name that is not the application's own
+            for (GLuint n = 1; n < NAMES; n++)
+                if (n != vp && n != fp && !was_program[n] && !was_shader[n])
+                {
+                    glDeleteProgram(n);
+                    glDeleteShader(n);
+                }
+            mgl_drain_errors();
+        }
+    }
+
+    glBindProgramPipeline(0);
+    glDeleteProgramPipelines(1, &pipe);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(vp);
+    glDeleteProgram(fp);
+    mgl_target_destroy(&t);
 }
 
 // gl_PointCoord's t runs from the point's top under the default upper-left
@@ -2033,5 +2371,72 @@ GPU_TEST(misc_core, variables_named_like_cpp_keywords)
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+// After a draw left out for a failed zero-to-one variant, later draws with
+// nothing changed (or only the viewport) are left out too.
+GPU_TEST(misc_core, draws_after_one_left_out_for_a_failed_clip_depth_variant_are_left_out_too)
+{
+    MGLTestTarget t;
+    GLuint vbo, vao;
+    char vs[512], log[1024];
+
+    if (!mgl_target_create(&t, 12, 4, GL_RGBA8, 1)) { CHECK(0); return; }
+    vao = mgl_fullscreen_quad(&vbo);
+
+    for (int fail = 1; fail <= 2; fail++)
+        for (int viewport = 0; viewport < 2; viewport++)
+        {
+            GLuint prog;
+            unsigned char *px, c[4];
+
+            snprintf(vs, sizeof vs,
+                     "#version 450 core\n"
+                     "layout(location = 0) in vec2 pos;\n"
+                     "void main() { gl_Position = vec4(pos, 0.%d1, 1.0); }\n", fail * 10 + viewport);
+            prog = mgl_build_program(vs, CLIP_FS, log, sizeof log);
+            CHECK_MSG(prog != 0, "program did not build: %s", log);
+            if (!prog)
+                continue;
+            glUseProgram(prog);
+            glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+
+            // drawn in the plain form first: its pipeline is bound when the failing state comes
+            glViewport(0, 0, 4, 4);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+
+            MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, fail);
+            glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+            glViewport(4, 0, 4, 4);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            if (viewport)
+                glViewport(8, 0, 4, 4);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glFinish();
+            MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, 0);
+            glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+
+            px = mgl_read_rgba8(&t);
+            for (int col = 0; col < 3 && px; col++)
+            {
+                mgl_pixel_at(px, &t, col * 4 + 2, 2, c);
+                if (col == 0)
+                    CHECK_MSG(c[1] == 255, "failure mode %d: the plain draw: %d,%d,%d", fail, c[0], c[1], c[2]);
+                else
+                    CHECK_MSG(c[1] == 0, "failure mode %d%s: column %d drawn (%d,%d,%d), want it left out", fail,
+                              viewport ? ", the viewport between" : "", col, c[0], c[1], c[2]);
+            }
+            free(px);
+            glUseProgram(0);
+            glDeleteProgram(prog);
+        }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
     mgl_target_destroy(&t);
 }

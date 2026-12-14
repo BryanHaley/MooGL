@@ -181,9 +181,15 @@ GLenum  mglClientWaitSync(GLMContext ctx, GLsync sync, GLbitfield flags, GLuint6
     if (mtlSyncSignaled(sync))
         return GL_ALREADY_SIGNALED;
 
-    // the flush bit means "behave as if glFlush came first"; a fence this
-    // context made needs its own work sent to go off at all
-    if ((flags & GL_SYNC_FLUSH_COMMANDS_BIT) || sync->owner == ctx)
+    // Send this context's fence if its command buffer is still being recorded, so
+    // a poll loop with no glFlush ends. GL only requires it with
+    // SYNC_FLUSH_COMMANDS_BIT (4.1.2).
+    if (sync->owner == ctx)
+    {
+        if (ctx->mtl_funcs.mtlSyncUnsent == NULL || ctx->mtl_funcs.mtlSyncUnsent(ctx, sync))
+            ctx->mtl_funcs.mtlFlush(ctx, false);
+    }
+    else if (flags & GL_SYNC_FLUSH_COMMANDS_BIT)
         ctx->mtl_funcs.mtlFlush(ctx, false);
 
     return mtlSyncWait(sync, timeout) ? GL_CONDITION_SATISFIED : GL_TIMEOUT_EXPIRED;
@@ -235,6 +241,10 @@ void mglGetSynciv(GLMContext ctx, GLsync sync, GLenum pname, GLsizei count, GLsi
             break;
 
         case GL_SYNC_STATUS:
+            // as a zero-timeout wait: this context's unsent fence is sent, once
+            if (!mtlSyncSignaled(sync) && sync->owner == ctx && ctx->mtl_funcs.mtlSyncUnsent &&
+                ctx->mtl_funcs.mtlSyncUnsent(ctx, sync))
+                ctx->mtl_funcs.mtlFlush(ctx, false);
             v = mtlSyncSignaled(sync) ? GL_SIGNALED : GL_UNSIGNALED;
             break;
 
@@ -267,7 +277,8 @@ void mglGetSynciv(GLMContext ctx, GLsync sync, GLenum pname, GLsizei count, GLsi
 void mglTextureBarrier(GLMContext ctx)
 {
     if (ctx->mtl_funcs.mtlMemoryBarrier)
-        ctx->mtl_funcs.mtlMemoryBarrier(ctx, GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+        ctx->mtl_funcs.mtlMemoryBarrier(ctx, GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT |
+                                            MGL_RENDERING_BARRIER_BIT);
 }
 
 #define MGL_ALL_MEMORY_BARRIERS \

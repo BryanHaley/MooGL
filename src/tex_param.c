@@ -572,12 +572,8 @@ bool getParam(GLMContext ctx, TextureParameter *tex_params, GLenum pname, GLint 
     return false;
 }
 
-// A setter stored its value. The sampler and the swizzle are built from these,
-// so the next draw has to rebind -- the draw path only rebinds textures when
-// the context says so, and a change between two draws in one pass was
-// invisible until a flush. A value that was already there changes nothing:
-// Project Zomboid sets a texture's filters on every bind, and each one cost
-// a new Metal sampler.
+// The sampler and swizzle are built from these, so the next draw must rebind.
+// A value that was already there changes nothing.
 static void noteParams(GLMContext ctx, Texture *tex, const TextureParameter *before)
 {
     if (memcmp(before, &tex->params, sizeof *before) == 0)
@@ -585,6 +581,13 @@ static void noteParams(GLMContext ctx, Texture *tex, const TextureParameter *bef
 
     tex->dirty_bits |= DIRTY_TEXTURE_PARAM;
     ctx->state.dirty_bits |= DIRTY_TEX;
+
+    // Metal allows the stencil-only view only on a texture made for format views;
+    // remade here, outside any draw
+    if (tex->params.depth_stencil_mode == GL_STENCIL_INDEX && before->depth_stencil_mode != GL_STENCIL_INDEX &&
+        !tex->format_view && mglFormatDesc(tex->internalformat)->kind == MGL_FMT_DEPTH_STENCIL &&
+        ctx->mtl_funcs.mtlAllowFormatViews)
+        ctx->mtl_funcs.mtlAllowFormatViews(ctx, tex);
 }
 
 // The tail every setter shares: store the value or complain about the pname.
@@ -593,6 +596,9 @@ static void noteParams(GLMContext ctx, Texture *tex, const TextureParameter *bef
 static void setTexParamiv(GLMContext ctx, Texture *tex, GLenum pname, const GLint *params)
 {
     GLenum err;
+
+    // ARB_bindless_texture: a texture with a handle keeps its parameters
+    ERROR_CHECK_RETURN(!tex->has_handle, GL_INVALID_OPERATION);
 
     if (mglSparseTexParam(tex, pname, *params, &err))
     {
@@ -625,6 +631,9 @@ static void setTexParamiv(GLMContext ctx, Texture *tex, GLenum pname, const GLin
 static void setTexParamfv(GLMContext ctx, Texture *tex, GLenum pname, const GLfloat *params)
 {
     GLenum err;
+
+    // ARB_bindless_texture: a texture with a handle keeps its parameters
+    ERROR_CHECK_RETURN(!tex->has_handle, GL_INVALID_OPERATION);
 
     if (mglSparseTexParam(tex, pname, (GLint)*params, &err))
     {
@@ -842,6 +851,8 @@ void mglTexParameterIiv(GLMContext ctx, GLenum target, GLenum pname, const GLint
     if (!tex)
         return;
 
+    ERROR_CHECK_RETURN(!tex->has_handle, GL_INVALID_OPERATION);
+
     TextureParameter before = tex->params;
 
     if (setTexParamsIiv(ctx, &tex->params, pname, params))
@@ -869,6 +880,8 @@ void mglTexParameterIuiv(GLMContext ctx, GLenum target, GLenum pname, const GLui
 
     if (!tex)
         return;
+
+    ERROR_CHECK_RETURN(!tex->has_handle, GL_INVALID_OPERATION);
 
     TextureParameter before = tex->params;
 
@@ -970,6 +983,8 @@ void mglTextureParameterIiv(GLMContext ctx, GLuint texture, GLenum pname, const 
         ERROR_CHECK_RETURN(e == GL_NO_ERROR, e);
     }
 
+    ERROR_CHECK_RETURN(!tex->has_handle, GL_INVALID_OPERATION);
+
     TextureParameter before = tex->params;
 
     if (setTexParamsIiv(ctx, &tex->params, pname, params))
@@ -997,6 +1012,8 @@ void mglTextureParameterIuiv(GLMContext ctx, GLuint texture, GLenum pname, const
         GLenum e = dsaParamError(tex, pname, (GLint)params[0]);
         ERROR_CHECK_RETURN(e == GL_NO_ERROR, e);
     }
+
+    ERROR_CHECK_RETURN(!tex->has_handle, GL_INVALID_OPERATION);
 
     TextureParameter before = tex->params;
 
