@@ -135,6 +135,38 @@ GPU_TEST(readback_rules, get_tex_image_writes_into_a_pack_buffer)
     glDeleteTextures(1, &tex);
 }
 
+GPU_TEST(readback_rules, an_unsynchronized_write_map_is_not_overwritten_by_an_earlier_read)
+{
+    MGLTestTarget t;
+    GLuint pbo = 0;
+    GLubyte got[4];
+
+    CHECK(mgl_target_create(&t, 4, 4, GL_RGBA8, 0));
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 64, NULL, GL_STREAM_READ);
+    glReadPixels(0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glFinish();
+
+    GLubyte *m = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, 4, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+    CHECK(m != NULL);
+    if (m)
+    {
+        memset(m, 0x42, 4);
+        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    }
+
+    glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, 4, got);
+    CHECK_MSG(got[0] == 0x42 && got[3] == 0x42, "read %02x %02x, want 42 42", got[0], got[3]);
+
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glDeleteBuffers(1, &pbo);
+    mgl_target_destroy(&t);
+}
+
 /* Table 8.3 lists the single-channel selectors, and table 8.5 pairs the packed
    types with the _INTEGER formats as well as the plain ones. */
 GPU_TEST(readback_rules, single_channel_selectors_are_legal)
@@ -505,4 +537,45 @@ GPU_TEST(readback_rules, integer_and_normalized_do_not_mix)
 
     glDeleteTextures(1, &ti);
     glDeleteTextures(1, &tn);
+}
+
+/* glReadPixels, into memory and into a pack buffer, after a dispatch, a draw,
+   a clear or a fence that left an encoder open: it reads that work. */
+GPU_TEST(readback_rules, read_pixels_after_work_left_open)
+{
+    int how = mgl_open_work_child("readback_rules.read_pixels_after_work_left_open");
+    MGLTestTarget t;
+    GLubyte got[8 * 8 * 4];
+    GLuint pbo;
+    const char *why;
+
+    if (how < 0)
+        return;
+
+    CHECK(mgl_target_create(&t, 8, 8, GL_RGBA8, 0));
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_PACK_BUFFER, sizeof got, NULL, GL_STREAM_READ);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    mgl_drain_errors();
+
+    mgl_leave_open((MGLOpenWork)how);
+    memset(got, 0xAB, sizeof got);
+    glReadPixels(0, 0, 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    why = mgl_open_work_check((MGLOpenWork)how, got, 8, 8);
+    CHECK_MSG(why == NULL, "into memory: %s", why);
+
+    mgl_leave_open((MGLOpenWork)how);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glReadPixels(0, 0, 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    memset(got, 0xAB, sizeof got);
+    glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, sizeof got, got);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    why = mgl_open_work_check((MGLOpenWork)how, got, 8, 8);
+    CHECK_MSG(why == NULL, "into a pack buffer: %s", why);
+
+    glDeleteBuffers(1, &pbo);
+    mgl_target_destroy(&t);
 }

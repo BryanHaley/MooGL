@@ -95,6 +95,17 @@ int  mgl_test_is_skipped(void);
             _a ? _a : "(null)", _b ? _b : "(null)");                          \
     } while (0)
 
+// Reruns test (suite.name) in a child process for each MGLOpenWork, so a Metal
+// abort fails only that child. Returns -1 in the parent, the MGLOpenWork in the child.
+int mgl_open_work_child(const char *test);
+
+// Reruns test (suite.name) in a child process with extra env ("NAME=value",
+// NULL-terminated). Returns 1 in the child, 0 in the parent.
+int mgl_run_in_child(const char *test, const char *const *env);
+
+// makes a Metal validation error abort the child
+extern const char *const mgl_metal_validation_env[];
+
 #define SKIP(reason) do { mgl_test_skip(reason); return; } while (0)
 
 #ifdef __cplusplus

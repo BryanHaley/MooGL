@@ -39,6 +39,43 @@ GPU_TEST(ctx, major_minor_version)
     CHECK_EQ_INT(minor, 6);
 }
 
+// Without robust contexts: NO_RESET_NOTIFICATION, reset status NO_ERROR, and
+// no robust-access bit in CONTEXT_FLAGS.
+GPU_TEST(ctx, reset_notification_is_never_delivered_and_says_so)
+{
+    GLint strategy = -1, flags = -1, n = 0;
+    GLboolean b = GL_FALSE;
+    int khr = 0;
+
+    mgl_drain_errors();
+    glGetIntegerv(GL_RESET_NOTIFICATION_STRATEGY, &strategy);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_MSG(strategy == GL_NO_RESET_NOTIFICATION, "strategy %#x, want NO_RESET_NOTIFICATION", strategy);
+    glGetBooleanv(GL_RESET_NOTIFICATION_STRATEGY, &b);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK(b == GL_TRUE);
+
+    CHECK_EQ_UINT(glGetGraphicsResetStatus(), GL_NO_ERROR);
+    glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
+    CHECK_MSG((flags & GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT) == 0, "context flags %#x claim robust access", flags);
+
+    // CONTEXT_ROBUST_ACCESS agrees with the CONTEXT_FLAGS bit
+    {
+        GLint robust = -1;
+
+        glGetIntegerv(0x90F3, &robust);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        CHECK_MSG(robust == GL_FALSE, "CONTEXT_ROBUST_ACCESS %d, want FALSE", robust);
+    }
+
+    glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+    for (GLint i = 0; i < n; i++)
+        if (strcmp((const char *)glGetStringi(GL_EXTENSIONS, i), "GL_KHR_robustness") == 0)
+            khr = 1;
+    CHECK_MSG(khr, "GL_KHR_robustness is not advertised");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
 GPU_TEST(ctx, extension_enumeration_is_consistent)
 {
     GLint n = 0;

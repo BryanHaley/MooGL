@@ -52,9 +52,13 @@ typedef struct {
 HashTable *createHashTable(GLuint size);
 void initHashTable(HashTable *ptr, GLuint size);
 GLuint getNewName(HashTable *table);
+void releaseHashName(HashTable *table, GLuint name);
 bool isFreeName(HashTable *table, GLuint name);
 void insertHashElement(HashTable *table, GLuint name, void *data);
 void *searchHashTable(HashTable *table, GLuint name);
 void deleteHashElement(HashTable *table, GLuint name);
+// takes the object out without giving its name back to this table, for an
+// object whose name comes from another table's set
+void removeHashElement(HashTable *table, GLuint name);
 
 #endif /* hash_table_h */

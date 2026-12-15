@@ -105,8 +105,47 @@
 - Any texture border colour is exact. Metal's samplers hold only three, so the shader adds any other
   by how much of the filter fell outside the texture; before, linear filtering blended the edge with
   the nearest of the three.
+- `MGL_RENDER_SCALE=<f>` (0.5 to just under 1) draws a window's frames at that fraction of its
+  size and upscales them with MetalFX, for games limited by fill rate.
+  `MGL_RENDER_SCALE_FILTER=linear` upscales with plain bilinear filtering instead. Only windowing
+  layers that report the smaller framebuffer size to the app turn it on (MooGL's GLFW does).
+- `MGL_SWAP_UNDEFINED=1` lets a swap leave the back buffer's contents undefined, which saves a
+  copy each frame. A CGL pixel format that asks for a backing store keeps it anyway.
+- `MGL_SWAP_WAIT_SHOWN=1` starts the next frame's work only once the last one is on its way to
+  the screen. It can help a GPU-bound game keep its vsync, and costs the overlap between frames.
+- Tools for finding where a frame's time goes:
+  - `MGL_DEBUG_FRAMES=<n>` prints what one frame did (clears, draws, blits) every n seconds.
+  - `MGL_DEBUG_PASSES=1` prints a line per render pass as it ends, and one per swap; any other
+    value is a file to append them to.
+  - `MGL_LABEL_ENCODERS=1` names every Metal encoder, for Instruments and GPU captures.
+  - `MGL_GPU_TIME_REPORT=<file>` appends the process's GPU time and frame counts to a file
+    when it exits. `MGL_GPU_TIME_REPORT_AFTER=<seconds>` leaves out the start-up.
+  - `MGL_CAPTURE_FRAME=<n>` writes a GPU capture of the frame after swap n, for Xcode, without
+    Xcode attached (with `MTL_CAPTURE_ENABLED=1`). `MGL_CAPTURE_FILE` names the file.
 
 ### Faster
+- A fence set during a render pass goes off when that pass ends, not after everything
+  recorded later in the command buffer. SuperTuxKart waits on such a fence each frame.
+- Flat inputs in the last-vertex order cost less: a triangle or line list's reordered indices
+  are kept with the buffer, or for a mapped buffer reordered straight into GPU memory.
+  Complementary Reimagined in Minecraft ran at a third of its speed.
+- `glGenerateMipmap` on a texture that already has its mip chain no longer makes the Metal
+  texture again from the CPU copy. BSL makes mipmaps of three screen-sized textures each frame.
+- `glClearBuffer*` calls before a draw become the load actions of the draw's pass, as `glClear`
+  does, instead of a pass each. A swap with nothing left to draw opens no pass of its own.
+- Project Zomboid with the Viewpoint mod: its render thread spent about half its time
+  waiting for the GPU, and an eighth making samplers.
+  - A `glBufferSubData` into a buffer that a buffer texture views is done by the GPU in order,
+    as other partial writes are, and no longer waits for everything drawn so far. Viewpoint
+    streams each frame's data through one such buffer.
+  - `glReadPixels` into a pixel pack buffer only records the copy. The bytes are brought in
+    when the buffer is next read, written or mapped, and that waits only if the copy has not
+    run yet. A buffer that has been bound to another target, or named directly, is still
+    read into at once, since the GPU may use it.
+  - Setting a texture parameter to the value it has leaves the texture alone; each call threw
+    its Metal sampler away. Samplers are also kept by their settings, so a texture going
+    back to settings seen before makes none.
+  - `MGL_STAT_SAMPLERS_BUILT` counts the Metal samplers made.
 - Geometry shaders cost less. The draws of one multi-draw run their geometry stage in one
   compute pass and draw in one render pass, where each used to break the pass. Each geometry
   kernel marks its own unused output as empty instead of a blit clearing it first, holds less

@@ -152,7 +152,10 @@ static GLuint64 textureHandle(GLMContext ctx, const char *func, GLuint texture, 
     }
 
     h->tex = tex;
+    tex->has_handle = GL_TRUE;
     h->sampler_name = sampler;
+    if (smp)
+        smp->has_handle = GL_TRUE;
     h->smp_slot = ctx->mtl_funcs.mtlBindlessSampler(ctx, smp ? &smp->params : &tex->params, tex->target);
     h->value = ((GLuint64)(HANDLE_TAG | h->smp_slot) << 32) | h->tex_slot;
 
@@ -196,6 +199,32 @@ GLuint64 glGetImageHandleARB(GLuint texture, GLint level, GLboolean layered, GLi
         return 0;
     }
 
+    // ARB_bindless_texture: INVALID_VALUE if the level doesn't exist, or <layered>
+    // is FALSE and <layer> is past the level's layers. Buffer and multisample
+    // textures have level 0 only; a target without layers has one layer.
+    bool ms = tex->target == GL_TEXTURE_2D_MULTISAMPLE || tex->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
+    bool level_there = tex->target == GL_TEXTURE_BUFFER || ms ? level == 0 :
+                       (GLuint)level < tex->mipmap_levels && tex->faces[0].levels &&
+                       tex->faces[0].levels[level].width > 0;
+    GLuint layers = level_there ? mglImageLayers(tex, (GLuint)level) : 0;
+
+    if (!level_there || (!layered && (GLuint)layer >= (layers ? layers : 1)))
+    {
+        bindlessError(ctx, __FUNCTION__, GL_INVALID_VALUE);
+        return 0;
+    }
+
+    // ARB_bindless_texture: INVALID_OPERATION if the texture is incomplete, or
+    // <layered> is TRUE and the target has no layers
+    if (!mglTextureSamplingComplete(tex, NULL) ||
+        (layered && tex->target != GL_TEXTURE_3D && tex->target != GL_TEXTURE_1D_ARRAY &&
+         tex->target != GL_TEXTURE_2D_ARRAY && tex->target != GL_TEXTURE_CUBE_MAP &&
+         tex->target != GL_TEXTURE_CUBE_MAP_ARRAY))
+    {
+        bindlessError(ctx, __FUNCTION__, GL_INVALID_OPERATION);
+        return 0;
+    }
+
     MglBindless *b = &ctx->bindless;
 
     for (GLuint i = 0; i < b->count; i++)
@@ -216,6 +245,7 @@ GLuint64 glGetImageHandleARB(GLuint texture, GLint level, GLboolean layered, GLi
     }
 
     h->tex = tex;
+    tex->has_handle = GL_TRUE;
     h->image = GL_TRUE;
     (tex->view_of ? tex->view_of : tex)->image_write = GL_TRUE;
     h->level = level;
@@ -226,6 +256,8 @@ GLuint64 glGetImageHandleARB(GLuint texture, GLint level, GLboolean layered, GLi
 
     return h->value;
 }
+
+void mglNoteCopiedWritable(GLMContext ctx, Buffer *ptr);
 
 static void makeResident(GLMContext ctx, const char *func, GLuint64 handle, bool image, bool resident, GLenum access)
 {
@@ -240,6 +272,29 @@ static void makeResident(GLMContext ctx, const char *func, GLuint64 handle, bool
     h->resident = resident;
     h->access = access;
     ctx->bindless.serial++;
+
+    // any draw may read or write a resident buffer texture without a binding, so
+    // its buffer never takes a direct CPU write
+    if (resident && h->tex && h->tex->target == GL_TEXTURE_BUFFER)
+    {
+        Buffer *buf = NULL;
+        GLintptr off = 0;
+        GLsizeiptr size = 0;
+
+        if (mglBufferTextureSource(ctx, h->tex, &buf, &off, &size) && buf)
+        {
+            buf->data.bindless = GL_TRUE;
+            if (buf->data.busy)
+                buf->data.busy->poisoned = true;
+
+            // a shader may store through it, so RGB32 copies must be remade after
+            if (image && access != GL_READ_ONLY)
+            {
+                buf->data.writable_bound = GL_TRUE;
+                mglNoteCopiedWritable(ctx, buf);
+            }
+        }
+    }
 }
 
 void glMakeTextureHandleResidentARB(GLuint64 handle)
@@ -364,4 +419,12 @@ void mglBindlessForgetTexture(GLMContext ctx, Texture *tex)
         h->resident = GL_FALSE;
         b->serial++;
     }
+}
+
+// ARB_bindless_texture: a texture with a handle can't change. Handles belong
+// to the share group.
+bool mglBindlessTextureHasHandle(GLMContext ctx, Texture *tex)
+{
+    (void)ctx;
+    return tex->has_handle;
 }

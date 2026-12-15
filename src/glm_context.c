@@ -32,6 +32,8 @@
 #include "MGLRenderer.h"
 #include "error.h"
 #include "mgl_log.h"
+
+GLuint64 mgl_bind_clock;
 #include "mgl_es.h"
 #include "programs.h"
 #include "shaders.h"
@@ -47,6 +49,8 @@ static GLMContext _last_ctx = NULL;
 // _ctx was only borrowed from _last_ctx; look again each call, since another
 // thread may destroy that context
 static __thread bool _ctx_borrowed = false;
+
+uint32_t mgl_fn_variants_live;
 
 /* Declared in MGLRenderer.m */
 extern void* CppCreateMGLRendererHeadless(void *glm_ctx);
@@ -140,6 +144,17 @@ static MGLShareGroup *joinShareGroup(GLMContext ctx, GLMContext share)
             tables[i]->lock = &g->lock;
     }
 
+    // With two or more contexts, another context may stage into or make
+    // shader-writable a buffer this one reads, and binds may have to show
+    // another's changes (mglNoteBind). Both are only ever raised, under the
+    // lock every shared lookup takes from now on; never cleared.
+    if (g->context_count >= 2)
+        for (GLuint i = 0; i < g->context_count; i++)
+        {
+            __atomic_store_n(&g->contexts[i]->cpu_lag_epoch, UINT64_MAX, __ATOMIC_RELAXED);
+            __atomic_store_n(&g->contexts[i]->bind_stamps, true, __ATOMIC_RELAXED);
+        }
+
     pthread_mutex_unlock(&g->lock);
 
     if (grown == NULL && share == NULL)
@@ -180,6 +195,21 @@ GLMContext createGLMContext(GLenum format, GLenum type,
     return createGLMContextShared(format, type, depth_format, depth_type, stencil_format, stencil_type, NULL);
 }
 
+// MGL_SWAP_UNDEFINED in the environment: set, not empty and not "0"
+bool mglSwapUndefinedFromEnvironment(void)
+{
+    const char *undef = getenv("MGL_SWAP_UNDEFINED");
+
+    return undef && *undef && strcmp(undef, "0") != 0;
+}
+
+// what MGLset(ctx, MGL_SWAP_UNDEFINED, on) does, for callers without the enum
+void mglSetSwapUndefined(GLMContext ctx, bool on)
+{
+    if (ctx)
+        ctx->swap_undefined = on;
+}
+
 GLMContext createGLMContextShared(GLenum format, GLenum type,
                                   GLenum depth_format, GLenum depth_type,
                                   GLenum stencil_format, GLenum stencil_type,
@@ -212,13 +242,27 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
 
     bzero((void *)ctx, sizeof(GLMContextRec));
 
-    ctx->state.share = joinShareGroup(ctx, share);
-
-    if (ctx->state.share == NULL)
+    if (!mglMakeDriverStore(ctx))
     {
         free(ctx);
         return NULL;
     }
+
+    ctx->state.share = joinShareGroup(ctx, share);
+
+    if (ctx->state.share == NULL)
+    {
+        free(ctx->driver_store);
+        free(ctx);
+        return NULL;
+    }
+
+    // A lone context holds back its fences; now another may wait on one, so
+    // flush them if that context is this thread's (otherwise the app must
+    // flush, GL 4.6 4.1.2). New fences go out as they are made.
+    if (save && save->state.share == ctx->state.share && ctx->state.share->context_count == 2 &&
+        save->mtl_funcs.mtlObj && save->mtl_funcs.mtlFlush)
+        save->mtl_funcs.mtlFlush(save, false);
 
     _ctx = ctx;
 
@@ -226,6 +270,17 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
     // MGL did before there was a way to ask
     ctx->swap_interval = 1;
     ctx->max_shader_compiler_threads = -1;
+
+    // for apps that redraw the whole window every frame
+    {
+        ctx->swap_undefined = mglSwapUndefinedFromEnvironment();
+    }
+
+    {
+        const char *wait = getenv("MGL_SWAP_WAIT_SHOWN");
+
+        ctx->swap_wait_shown = wait && *wait && strcmp(wait, "0") != 0;
+    }
 
     ctx->pixel_format.format = format;
     ctx->pixel_format.type = type;
@@ -258,10 +313,12 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
     assert(STATE(max_color_attachments) <= MAX_COLOR_ATTACHMENTS);
     assert(STATE(max_vertex_attribs) <= MAX_ATTRIBS);
 
-    STATE(draw_buffer) = GL_FRONT;
-    STATE(default_draw_buffer) = GL_FRONT;
-    STATE(default_read_buffer) = GL_FRONT;
-    STATE(read_buffer) = GL_FRONT;
+    // a double-buffered window draws and reads the back buffer to begin with
+    // (GL 4.6 17.4.1, 18.2.1); mglSetPresentOnFlush makes a single-buffered one
+    STATE(draw_buffer) = GL_BACK;
+    STATE(default_draw_buffer) = GL_BACK;
+    STATE(default_read_buffer) = GL_BACK;
+    STATE(read_buffer) = GL_BACK;
     STATE(active_texture) = 0;
 
     STATE(pack.swap_bytes) = false;
@@ -480,7 +537,12 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
     {
         mglCompatInit(ctx);
         if (ctx->compat)
+        {
             STATE_VAR(context_profile_mask) = GL_CONTEXT_COMPATIBILITY_PROFILE_BIT;
+            // loaders that read this bit (LWJGL) leave out deprecated functions
+            ctx->context_flags &= ~GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
+            STATE_VAR(context_flags) &= ~GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
+        }
     }
 #endif
 
@@ -508,6 +570,145 @@ GLMContext MGLgetCurrentContext(void)
     return _ctx;
 }
 
+void MGLset(GLMContext ctx, GLenum param, GLuint value)
+{
+    if (ctx == NULL)
+        ctx = _ctx;
+
+    if (ctx == NULL)
+        return;
+
+    switch (param)
+    {
+        case MGL_TEST_POISON_TEX_PARAMS: ctx->test_poison_tex_params = value != 0; break;
+        case MGL_TEST_SHOWN_TEXTURE: ctx->test_shown_texture = value; break;
+        case MGL_TEST_UPSCALER_FAILS: ctx->test_upscaler_fails = value; break;
+        case MGL_TEST_FAIL_COMPLETIONS: ctx->test_fail_completions = value; break;
+        case MGL_TEST_PAGE_CHECKS_OFF: ctx->test_page_checks_off = value != 0; ctx->state.dirty_bits |= DIRTY_IMAGE_UNIT_STATE; break;
+        case MGL_TEST_FAIL_COMPLETION_CODE: ctx->test_fail_code = value; break;
+        case MGL_TEST_FAIL_FN_VARIANTS: ctx->test_fail_fn_variants = value; break;
+        case MGL_TEST_TEX_WRAP_OFF: ctx->test_tex_wrap_off = value != 0; ctx->state.dirty_bits |= DIRTY_TEX; break;
+        case MGL_TEST_COMPLETION_DELAY_MS: ctx->test_completion_delay_ms = value; break;
+        case MGL_TEST_HOLD_QUEUE:
+        case MGL_TEST_RESET_METAL:
+            if (ctx->mtl_funcs.mtlObj)
+                mtlTestAction(ctx->mtl_funcs.mtlObj, param, value);
+            break;
+        case MGL_SWAP_UNDEFINED: ctx->swap_undefined = value != 0; break;
+    }
+}
+
+enum { DECIMAL_OK, DECIMAL_NOT_A_NUMBER, DECIMAL_TOO_PRECISE };
+
+// Digits with at most one decimal point, read the same in every locale
+// (strtod follows LC_NUMERIC). Matches C-locale strtod up to 15 significant
+// digits; more are refused.
+static int parseDecimal(const char *s, double *out)
+{
+    uint64_t digits = 0;
+    double scale = 1.0;
+    int count = 0, seen = 0;
+    bool point = false;
+
+    for (; *s; s++)
+    {
+        if (*s >= '0' && *s <= '9')
+        {
+            seen++;
+            if (digits != 0 || *s != '0')
+            {
+                if (++count > 15)
+                    return DECIMAL_TOO_PRECISE;
+                digits = digits * 10 + (uint64_t)(*s - '0');
+            }
+            if (point)
+                scale *= 10.0;
+        }
+        else if (*s == '.' && !point)
+            point = true;
+        else
+            return DECIMAL_NOT_A_NUMBER;
+    }
+
+    if (seen == 0)
+        return DECIMAL_NOT_A_NUMBER;
+
+    *out = (double)digits / scale;
+    return DECIMAL_OK;
+}
+
+float MGLenableRenderScale(GLMContext ctx)
+{
+    const char *v = getenv("MGL_RENDER_SCALE"), *filter = getenv("MGL_RENDER_SCALE_FILTER");
+    double f;
+
+    if (ctx == NULL)
+        ctx = _ctx;
+
+    if (ctx == NULL)
+        return 1.0f;
+
+    ctx->render_scale = 0.0f;
+    ctx->render_scale_linear = false;
+
+    if (v == NULL || *v == 0)
+        return 1.0f;
+
+    // a refused value is echoed, but not all of a long one
+    const char *more = strlen(v) > 40 ? "..." : "";
+
+    switch (parseDecimal(v, &f))
+    {
+        case DECIMAL_NOT_A_NUMBER:
+            MGL_ERR("MGL: MGL_RENDER_SCALE=\"%.40s%s\" ignored: it is not a decimal number such as 0.67 "
+                    "(digits and one point; no comma, sign, exponent or spaces), so the window is not scaled\n", v, more);
+            return 1.0f;
+
+        case DECIMAL_TOO_PRECISE:
+            MGL_ERR("MGL: MGL_RENDER_SCALE=\"%.40s%s\" ignored: it has more than 15 significant digits, "
+                    "so the window is not scaled\n", v, more);
+            return 1.0f;
+    }
+
+    if (!(f >= 0.5 && f <= 1.0))
+    {
+        MGL_ERR("MGL: MGL_RENDER_SCALE=\"%.40s%s\" ignored: it takes a factor from 0.5 to 1, so the window is not scaled\n",
+                v, more);
+        return 1.0f;
+    }
+
+    // below 1 as a double can still be 1 as the float the size is made from
+    if ((float)f >= 1.0f)
+        return 1.0f;
+
+    ctx->render_scale = (float)f;
+    ctx->render_scale_linear = filter && !strcmp(filter, "linear");
+    if (filter && *filter && strcmp(filter, "linear") && strcmp(filter, "metalfx"))
+        MGL_ERR("MGL: MGL_RENDER_SCALE_FILTER=\"%.40s%s\" ignored: it takes linear or metalfx; upscaling with metalfx\n",
+                filter, strlen(filter) > 40 ? "..." : "");
+
+    return ctx->render_scale;
+}
+
+// One side of the default framebuffer for a window side of n pixels
+int mglRenderScaled(GLMContext ctx, int n)
+{
+    if (ctx == NULL || ctx->render_scale <= 0.0f || n <= 0)
+        return n;
+
+    int m = (int)((double)n * ctx->render_scale + 0.5);
+
+    return m < 1 ? 1 : m;
+}
+
+void MGLscaleFramebufferSize(GLMContext ctx, int *width, int *height)
+{
+    if (width)
+        *width = mglRenderScaled(ctx, *width);
+    if (height)
+        *height = mglRenderScaled(ctx, *height);
+}
+
 void MGLget(GLMContext ctx, GLenum param, GLuint *data)
 {
     if (ctx == NULL)
@@ -526,6 +727,7 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_STENCIL_TYPE: *data = ctx->stencil_format.type; break;
         case MGL_CONTEXT_FLAGS: *data = ctx->context_flags; break;
         case MGL_SWAP_INTERVAL: *data = ctx->swap_interval; break;
+        case MGL_SWAP_UNDEFINED: *data = ctx->swap_undefined; break;
         case MGL_STAT_PIPELINES_BUILT: *data = ctx->stats.pipelines_built; break;
         case MGL_STAT_PIPELINE_LOOKUPS: *data = ctx->stats.pipeline_lookups; break;
         case MGL_STAT_GPU_WAITS: *data = ctx->stats.gpu_waits; break;
@@ -535,6 +737,50 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_STAT_PROGRAM_REBUILDS: *data = ctx->stats.program_rebuilds; break;
         case MGL_STAT_ATTRIB_CONVERSIONS: *data = ctx->stats.attrib_conversions; break;
         case MGL_STAT_FRAMES_PRESENTED: *data = ctx->stats.frames_presented; break;
+        case MGL_STAT_SAMPLERS_BUILT: *data = ctx->stats.samplers_built; break;
+        case MGL_STAT_BUFFERS_MADE: *data = ctx->stats.buffers_made; break;
+        case MGL_STAT_STAGED_BUFFER_WRITES: *data = ctx->stats.staged_buffer_writes; break;
+        case MGL_STAT_DIRECT_BUFFER_WRITES: *data = ctx->stats.direct_buffer_writes; break;
+        case MGL_STAT_COMMITS: *data = ctx->stats.commits; break;
+        case MGL_STAT_CLEAR_PASSES: *data = ctx->stats.clear_passes; break;
+        case MGL_STAT_BUFFER_SETS: *data = ctx->stats.buffer_sets; break;
+        case MGL_STAT_BUFFER_OFFSET_SETS: *data = ctx->stats.buffer_offset_sets; break;
+        case MGL_STAT_UNIFORM_REMAPS: *data = ctx->stats.uniform_remaps; break;
+        case MGL_STAT_UNIFORM_CHUNKS: *data = ctx->stats.uniform_chunks; break;
+        case MGL_STAT_TEXTURE_SETS: *data = ctx->stats.texture_sets; break;
+        case MGL_STAT_PIPELINE_REUSES: *data = ctx->stats.pipeline_reuses; break;
+        case MGL_STAT_ENCODER_STATE_SETS: *data = ctx->stats.encoder_state_sets; break;
+        case MGL_STAT_BACK_BUFFER_RESTORES: *data = ctx->stats.back_buffer_restores; break;
+        case MGL_STAT_DRAW_BUFFERS_MADE: *data = ctx->stats.draw_buffers_made; break;
+        case MGL_STAT_TEXTURE_REFILLS: *data = ctx->stats.texture_refills; break;
+        case MGL_STAT_RESTART_INDICES_SCANNED: *data = ctx->stats.restart_indices_scanned; break;
+        case MGL_STAT_GS_INDEX_LISTS: *data = ctx->stats.gs_index_lists; break;
+        case MGL_STAT_RESERVED_0:
+            *data = 0;
+            break;
+
+        case MGL_STAT_GPU_UNION_NS:
+            // waits for every committed command buffer's time to be added;
+            // uncommitted work isn't counted
+            if (ctx->mtl_funcs.mtlObj)
+            {
+                bool waited = false;
+
+                ctx->stats.gpu_union_ns = (GLuint) mtlGPUTime(ctx->mtl_funcs.mtlObj, &waited);
+                if (waited)
+                    ctx->stats.gpu_waits++;
+            }
+            *data = ctx->stats.gpu_union_ns;
+            break;
+        case MGL_STAT_FRAMES_UPSCALED: *data = ctx->stats.frames_upscaled; break;
+        case MGL_STAT_UPSCALERS_MADE: *data = ctx->stats.upscalers_made; break;
+        case MGL_STAT_INVALIDATED_LOADS: *data = ctx->stats.invalidated_loads; break;
+        case MGL_STAT_QUEUE_RESETS: *data = ctx->stats.queue_resets; break;
+        case MGL_STAT_IGNORED_QUEUE_COMMITS: *data = ctx->stats.ignored_queue_commits; break;
+        case MGL_STAT_ATOMIC_ORDERINGS: *data = ctx->stats.atomic_orderings; break;
+        case MGL_STAT_FN_VARIANT_COMPILES: *data = ctx->stats.fn_variant_compiles; break;
+        case MGL_STAT_FN_VARIANTS_LIVE: *data = __atomic_load_n(&mgl_fn_variants_live, __ATOMIC_RELAXED); break;
+        case MGL_STAT_IMAGE_BUFFER_STAND_INS: *data = ctx->stats.image_buffer_stand_ins; break;
 
         default:
             // MGLget is an MGL entry point, not GL, so there is no error to set
@@ -550,6 +796,12 @@ void MGLsetContextFlags(GLMContext ctx, GLuint flags)
     if (ctx == NULL)
         return;
 
+#ifdef MGL_COMPAT_CONTEXTS
+    // a compatibility context keeps the deprecated functions it has
+    if (ctx->compat)
+        flags &= ~GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
+#endif
+
     ctx->context_flags = flags;
     ctx->state.var.context_flags = flags;
 }
@@ -563,6 +815,9 @@ void MGLswapBuffers(GLMContext ctx)
         return;
 
     ctx->mtl_funcs.mtlSwapBuffers(ctx);
+
+    // the frame boundary: a program another context relinked takes over here
+    mglFollowRelinks(ctx);
 }
 
 // Zero means present as fast as the GPU draws; anything else paces the
@@ -580,9 +835,26 @@ void MGLsetSwapInterval(GLMContext ctx, int interval)
         ctx->mtl_funcs.mtlSetSwapInterval(ctx, interval);
 }
 
+// CGL's surface opacity: false makes the window's layer non-opaque
+void mglSetSurfaceOpaque(GLMContext ctx, bool opaque)
+{
+    if (ctx && ctx->mtl_funcs.mtlSetSurfaceOpaque)
+        ctx->mtl_funcs.mtlSetSurfaceOpaque(ctx, opaque);
+}
+
+// single-buffered: called as the context is made; draws and reads the front
+// buffer
 void mglSetPresentOnFlush(GLMContext ctx, bool on)
 {
+    GLenum b = on ? GL_FRONT : GL_BACK;
+
     ctx->present_on_flush = on;
+    STATE(default_draw_buffer) = STATE(default_read_buffer) = b;
+    if (ctx->state.framebuffer == NULL)
+        STATE(draw_buffer) = b;
+    if (ctx->state.readbuffer == NULL)
+        STATE(read_buffer) = b;
+    STATE(dirty_bits) |= DIRTY_FBO | DIRTY_STATE;
 }
 
 // only 2.1 for now, as Apple's legacy contexts reported
@@ -636,6 +908,7 @@ static void freePlainObj(GLMContext ctx, void *obj)     { (void)ctx; free(obj); 
 
 static void freeBufferObj(GLMContext ctx, void *obj)
 {
+    mglForgetBufferViews(ctx, (Buffer *)obj);
     mglReleaseBufferStorage(ctx, (Buffer *)obj);
     free(obj);
 }
@@ -661,6 +934,7 @@ static void freeSamplerObj(GLMContext ctx, void *obj)
 }
 
 void mglUseProgram(GLMContext ctx, GLuint program);
+void mglReleasePipelineStages(GLMContext ctx);
 
 // Frees the context and everything in it. Whatever the GPU is still doing
 // finishes first, since it may be reading any of it.
@@ -689,6 +963,37 @@ void destroyGLMContext(GLMContext ctx)
 #ifdef MGL_OGL_ES
     mglESFree(ctx);
 #endif
+
+    void mglDropPipelineProgram(GLMContext ctx, ProgramPipeline *pp);
+
+    // the copies of programs this context drew with are its own, and so are
+    // the programs its pipelines drew with
+    mglDropContextTwins(ctx);
+    for (size_t k = 0; k < ctx->state.program_pipeline_table.size; k++)
+    {
+        ProgramPipeline *pp = (ProgramPipeline *)ctx->state.program_pipeline_table.keys[k].data;
+
+        if (pp)
+            mglDropPipelineProgram(ctx, pp);
+    }
+
+    // and its pipelines release their programs while the group's tables still
+    // hold them
+    mglReleasePipelineStages(ctx);
+
+    // feedback still recording lets go of its program, while the group's
+    // tables still hold it
+    for (size_t k = 0; k < ctx->state.transform_feedback_table.size; k++)
+    {
+        TransformFeedback *tf = (TransformFeedback *)ctx->state.transform_feedback_table.keys[k].data;
+
+        if (tf)
+            mglReleaseFeedbackProgram(ctx, tf);
+    }
+
+    mglFreeDriverStore(ctx);
+    free(ctx->compat_written);
+    ctx->compat_written = NULL;
 
     bool last = leaveShareGroup(ctx);
     MGLShareGroup *group = ctx->state.share;
@@ -722,6 +1027,7 @@ void destroyGLMContext(GLMContext ctx)
     freeTable(ctx, &ctx->state.share->sampler_table, freeSamplerObj);
 
     mglFreeHeldObjects(ctx);
+    mglForgetGroupBufferTextures(ctx->state.share);
 
 #ifdef MGL_COMPAT_CONTEXTS
     mglCompatFreeListTable(ctx->state.share->compat_lists);
@@ -770,7 +1076,10 @@ own_objects:
         mtlReleaseRetained(ctx->mtl_funcs.mtlView);
 
     if (ctx->mtl_funcs.mtlObj)
+    {
+        mtlContextGone(ctx->mtl_funcs.mtlObj);
         mtlReleaseRetained(ctx->mtl_funcs.mtlObj);
+    }
 
     ctx->mtl_funcs.mtlView = NULL;
     ctx->mtl_funcs.mtlObj = NULL;

@@ -646,6 +646,8 @@ GPU_TEST(xfb, varyings_are_copied_not_referenced)
     char out[64] = { 0 };
     GLsizei len = 0, size = 0;
     GLenum type = 0;
+    GLuint vs, fs;
+    GLint ok = 0;
 
     CHECK(p != 0);
     if (!p) return;
@@ -654,7 +656,7 @@ GPU_TEST(xfb, varyings_are_copied_not_referenced)
     glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, t);
 
     strcpy(name0, "v_col");
-    strcpy(name1, "v_other");
+    strcpy(name1, "gl_SkipComponents1");
     names[0] = name0;
     names[1] = name1;
 
@@ -665,13 +667,26 @@ GPU_TEST(xfb, varyings_are_copied_not_referenced)
     memset(name0, 'X', sizeof name0);
     memset(name1, 'X', sizeof name1);
 
+    // the varyings take effect at the next link, so attach shaders again
+    vs = glCreateShader(GL_VERTEX_SHADER);
+    fs = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(vs, 1, &VS_IO, NULL);
+    glShaderSource(fs, 1, &FS_IO, NULL);
+    glCompileShader(vs);
+    glCompileShader(fs);
+    glAttachShader(p, vs);
+    glAttachShader(p, fs);
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_TRUE);
+
     glGetTransformFeedbackVarying(p, 0, sizeof out, &len, &size, &type, out);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
     CHECK_STR_EQ(out, "v_col");
     CHECK_EQ_INT(size, 1);
 
     glGetTransformFeedbackVarying(p, 1, sizeof out, &len, &size, &type, out);
-    CHECK_STR_EQ(out, "v_other");
+    CHECK_STR_EQ(out, "gl_SkipComponents1");
 
     glGetTransformFeedbackVarying(p, 5, sizeof out, &len, &size, &type, out);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
@@ -679,6 +694,8 @@ GPU_TEST(xfb, varyings_are_copied_not_referenced)
     glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, 0);
     glDeleteTransformFeedbacks(1, &t);
     glDeleteProgram(p);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
 }
 
 GPU_TEST(xfb, varyings_reject_bad_arguments)
@@ -963,6 +980,138 @@ GPU_TEST(spirv, shader_binary_accepts_a_module)
     glDeleteShader(s);
 }
 
+// glShaderBinary removes the source: SHADER_SOURCE_LENGTH 0 and an empty
+// glGetShaderSource, even after specializing (GL 4.6 7.2, 7.14).
+GPU_TEST(spirv, a_module_leaves_the_shader_with_no_source)
+{
+    static const char *glsl = "#version 460\nvoid main() {}\n";
+    GLuint s = glCreateShader(GL_VERTEX_SHADER);
+    char back[256];
+    GLint v = -1;
+    GLsizei got = -1;
+
+    glShaderSource(s, 1, &glsl, NULL);
+    glShaderBinary(1, &s, GL_SHADER_BINARY_FORMAT_SPIR_V, SPIRV_STUB, sizeof SPIRV_STUB);
+    glGetShaderiv(s, GL_SHADER_SOURCE_LENGTH, &v);
+    CHECK_EQ_INT(v, 0);
+    memset(back, 'x', sizeof back);
+    glGetShaderSource(s, sizeof back, &got, back);
+    CHECK_EQ_INT(got, 0);
+    CHECK_STR_EQ(back, "");
+
+    glSpecializeShader(s, "main", 0, NULL, NULL);
+    glGetShaderiv(s, GL_COMPILE_STATUS, &v);
+    CHECK_EQ_INT(v, GL_TRUE);
+    glGetShaderiv(s, GL_SHADER_SOURCE_LENGTH, &v);
+    CHECK_EQ_INT(v, 0);
+    memset(back, 'x', sizeof back);
+    glGetShaderSource(s, sizeof back, &got, back);
+    CHECK_EQ_INT(got, 0);
+    CHECK_STR_EQ(back, "");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteShader(s);
+}
+
+// glShaderBinary sets COMPILE_STATUS FALSE and empties the info log until
+// glSpecializeShader (GL 4.6 7.2).
+GPU_TEST(spirv, a_module_drops_the_previous_compile)
+{
+    static const char *good = "#version 460\nvoid main() { gl_Position = vec4(0.0); }\n";
+    static const char *bad = "#version 460\nvoid main() { nonsense; }\n";
+    GLuint s[2] = { glCreateShader(GL_VERTEX_SHADER), glCreateShader(GL_VERTEX_SHADER) };
+    char log[64];
+    GLint v = -1;
+
+    glShaderSource(s[0], 1, &good, NULL);
+    glCompileShader(s[0]);
+    glGetShaderiv(s[0], GL_COMPILE_STATUS, &v);
+    CHECK_EQ_INT(v, GL_TRUE);
+    glShaderSource(s[1], 1, &bad, NULL);
+    glCompileShader(s[1]);
+    glGetShaderiv(s[1], GL_INFO_LOG_LENGTH, &v);
+    CHECK(v > 1);
+
+    glShaderBinary(2, s, GL_SHADER_BINARY_FORMAT_SPIR_V, SPIRV_STUB, sizeof SPIRV_STUB);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    for (int i = 0; i < 2; i++)
+    {
+        glGetShaderiv(s[i], GL_SPIR_V_BINARY, &v);
+        CHECK_EQ_INT(v, GL_TRUE);
+        glGetShaderiv(s[i], GL_COMPILE_STATUS, &v);
+        CHECK_EQ_INT(v, GL_FALSE);
+        glGetShaderiv(s[i], GL_INFO_LOG_LENGTH, &v);
+        CHECK_EQ_INT(v, 0);
+        memset(log, 'x', sizeof log);
+        glGetShaderInfoLog(s[i], sizeof log, NULL, log);
+        CHECK_STR_EQ(log, "");
+
+        glSpecializeShader(s[i], "main", 0, NULL, NULL);
+        glGetShaderiv(s[i], GL_COMPILE_STATUS, &v);
+        CHECK_EQ_INT(v, GL_TRUE);
+    }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteShader(s[0]);
+    glDeleteShader(s[1]);
+}
+
+// glShaderSource after glShaderBinary sets SPIR_V_BINARY FALSE and leaves the
+// compile status FALSE, so a link needs a compile first (GL 4.6 7.1).
+GPU_TEST(spirv, source_after_a_module_needs_a_compile)
+{
+    static const char *vs = "#version 460\nvoid main() { gl_Position = vec4(0.0); }\n";
+    static const char *fs =
+        "#version 460\nlayout(location = 0) out vec4 o;\nvoid main() { o = vec4(1.0); }\n";
+    GLuint v = glCreateShader(GL_VERTEX_SHADER), f = glCreateShader(GL_FRAGMENT_SHADER);
+    GLuint old = glCreateProgram(), fresh = glCreateProgram();
+    GLint st = -1;
+
+    glShaderSource(v, 1, &vs, NULL);
+    glCompileShader(v);
+    glShaderSource(f, 1, &fs, NULL);
+    glCompileShader(f);
+    glAttachShader(old, v);
+    glAttachShader(old, f);
+    glLinkProgram(old);
+    glGetProgramiv(old, GL_LINK_STATUS, &st);
+    CHECK_EQ_INT(st, GL_TRUE);
+
+    glShaderBinary(1, &v, GL_SHADER_BINARY_FORMAT_SPIR_V, SPIRV_STUB, sizeof SPIRV_STUB);
+    glShaderSource(v, 1, &vs, NULL);
+    glGetShaderiv(v, GL_SPIR_V_BINARY, &st);
+    CHECK_EQ_INT(st, GL_FALSE);
+    glGetShaderiv(v, GL_COMPILE_STATUS, &st);
+    CHECK_EQ_INT(st, GL_FALSE);
+    glGetShaderiv(v, GL_SHADER_SOURCE_LENGTH, &st);
+    CHECK_EQ_INT(st, (GLint)strlen(vs) + 1);
+
+    glLinkProgram(old);
+    glGetProgramiv(old, GL_LINK_STATUS, &st);
+    CHECK_EQ_INT(st, GL_FALSE);
+    glAttachShader(fresh, v);
+    glAttachShader(fresh, f);
+    glLinkProgram(fresh);
+    glGetProgramiv(fresh, GL_LINK_STATUS, &st);
+    CHECK_EQ_INT(st, GL_FALSE);
+
+    // a source shader again: it compiles, and then links
+    glCompileShader(v);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glGetShaderiv(v, GL_COMPILE_STATUS, &st);
+    CHECK_EQ_INT(st, GL_TRUE);
+    glLinkProgram(fresh);
+    glGetProgramiv(fresh, GL_LINK_STATUS, &st);
+    CHECK_EQ_INT(st, GL_TRUE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(old);
+    glDeleteProgram(fresh);
+    glDeleteShader(v);
+    glDeleteShader(f);
+}
+
 GPU_TEST(spirv, shader_binary_rejects_bad_input)
 {
     GLuint s = glCreateShader(GL_VERTEX_SHADER);
@@ -988,6 +1137,12 @@ GPU_TEST(spirv, shader_binary_rejects_bad_input)
     // a zero length buffer must not be read
     glShaderBinary(1, &s, GL_SHADER_BINARY_FORMAT_SPIR_V, SPIRV_STUB, 0);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
+
+    // a program's name is INVALID_OPERATION, not INVALID_VALUE (GL 4.6 7.2)
+    GLuint p = glCreateProgram();
+    glShaderBinary(1, &p, GL_SHADER_BINARY_FORMAT_SPIR_V, SPIRV_STUB, sizeof SPIRV_STUB);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glDeleteProgram(p);
 
     glDeleteShader(s);
 }

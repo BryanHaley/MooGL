@@ -33,8 +33,51 @@ enum {
     MGL_STAT_CPU_EXPANSIONS,        // draws whose indices were expanded on the CPU
     MGL_STAT_PROGRAM_REBUILDS,      // times a program's Metal functions were remade
     MGL_STAT_ATTRIB_CONVERSIONS,    // vertex attributes converted to a format Metal reads
-    MGL_STAT_FRAMES_PRESENTED       // swaps that showed a frame in the window
+    MGL_STAT_FRAMES_PRESENTED,      // swaps that showed a frame in the window
+    MGL_STAT_SAMPLERS_BUILT,        // Metal samplers made
+    MGL_STAT_BUFFERS_MADE,          // Metal buffers allocated for GL buffer storage
+    MGL_STAT_STAGED_BUFFER_WRITES,  // CPU buffer writes done as a GPU copy because queued GPU work uses the bytes
+    MGL_STAT_DIRECT_BUFFER_WRITES,  // CPU buffer writes done in place into storage the GPU is using
+    MGL_STAT_COMMITS,               // command buffers committed from the GL thread
+    MGL_STAT_CLEAR_PASSES,          // render passes opened to carry out a clear
+    MGL_STAT_BUFFER_SETS,           // vertex/fragment buffer slots sent to the encoder (set*Buffer, set*Bytes, set*BufferOffset)
+    MGL_STAT_BUFFER_OFFSET_SETS,    // of those, set*BufferOffset: same buffer, new offset
+    MGL_STAT_UNIFORM_REMAPS,        // full re-maps of the stages' uniform and storage slots (mapBuffersToMTL)
+    MGL_STAT_UNIFORM_CHUNKS,        // uniform arena chunks taken from the scratch pool
+    MGL_STAT_TEXTURE_SETS,          // vertex/fragment texture and sampler slots sent to the encoder
+    MGL_STAT_PIPELINE_REUSES,       // draws whose pipeline inputs matched the last lookup's (no descriptor built)
+    MGL_STAT_ENCODER_STATE_SETS,    // render-state calls sent: pipeline, depth-stencil, viewports, scissors, cull, ...
+    MGL_STAT_BACK_BUFFER_RESTORES,  // frames shown copied back into the window's back buffer, which keeps them across a swap
+    MGL_STAT_DRAW_BUFFERS_MADE,     // window colour, depth and stencil textures allocated
+    MGL_STAT_TEXTURE_REFILLS,       // Metal textures made and filled again from the whole CPU copy
+    MGL_STAT_RESTART_INDICES_SCANNED, // indices read on the CPU to find out whether a list holds the restart index
+    MGL_STAT_GS_INDEX_LISTS,        // index lists a geometry draw built from its indices on the CPU
+    MGL_STAT_RESERVED_0,            // was MGL_STAT_GPU_NS; reads 0. Kept so later values don't move
+    MGL_STAT_GPU_UNION_NS,          // GPU time in ns, overlapping command buffers counted once
+                                    // (low 32 bits: take differences as GLuint)
+    MGL_STAT_FRAMES_UPSCALED,       // frames shown through MetalFX's spatial scaler (MGL_RENDER_SCALE)
+    MGL_STAT_UPSCALERS_MADE,        // MetalFX spatial scalers made or tried (MGL_RENDER_SCALE)
+    MGL_STAT_INVALIDATED_LOADS,     // render-pass attachments not loaded because glInvalidate*Framebuffer named them
+    MGL_STAT_QUEUE_RESETS,          // command queues replaced after Metal stopped taking work from one
+    MGL_STAT_IGNORED_QUEUE_COMMITS, // command buffers committed to a queue already reported ignored, or replaced: lost
+    MGL_STAT_ATOMIC_ORDERINGS,      // orderings inserted after image atomics (an event wait, or a GPU wait where there is no event)
+    MGL_STAT_FN_VARIANT_COMPILES,   // stage functions compiled again with a macro set (functionFor:macros:), failures included
+    MGL_STAT_FN_VARIANTS_LIVE,      // of those, the ones alive now, in every context of the process (not a running count)
+    MGL_STAT_IMAGE_BUFFER_STAND_INS, // stand-ins for empty imageBuffer units this context keeps for reuse (not a running count)
+
+    // context options, for MGLset and MGLget. Fixed values, never renumbered:
+    // give a new option the next value explicitly
+    MGL_SWAP_UNDEFINED = 0x10000    // nonzero: the back buffer is undefined after a swap (initially the MGL_SWAP_UNDEFINED environment variable)
 };
+
+#ifdef __cplusplus
+static_assert(MGL_STAT_GS_INDEX_LISTS == 34 && MGL_STAT_RESERVED_0 == 35 && MGL_STAT_GPU_UNION_NS == 36,
+              "the MGL_STAT_* values are published: add new ones at the end");
+#else
+_Static_assert(MGL_STAT_GS_INDEX_LISTS == 34 && MGL_STAT_RESERVED_0 == 35 && MGL_STAT_GPU_UNION_NS == 36,
+               "the MGL_STAT_* values are published: add new ones at the end");
+#endif
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -91,8 +134,24 @@ void MGLsetContextView(GLMContext ctx, void *view);
 // which stops it recording errors. NULL ctx means the current one.
 void MGLsetContextFlags(GLMContext ctx, GLuint flags);
 
+// Driver-level render scale. With MGL_RENDER_SCALE=<f> (0.5 <= f < 1) set,
+// the window's default framebuffer is f times the window size and each frame
+// is upscaled with MetalFX's spatial scaler (bilinear where MetalFX is
+// missing, or with MGL_RENDER_SCALE_FILTER=linear). Only a windowing layer
+// that reports the framebuffer size through MGLscaleFramebufferSize should
+// call this, before the context is bound to its view. f needs a decimal point
+// (0.67, not 0,67). Returns the factor in effect, 1 if unset or invalid.
+// NULL ctx means the current context.
+float MGLenableRenderScale(GLMContext ctx);
+
+// Scales a window size in pixels to ctx's default framebuffer size. Changes
+// it only if MGLenableRenderScale turned scaling on; NULL ctx leaves it as is.
+void MGLscaleFramebufferSize(GLMContext ctx, int *width, int *height);
+
 // MGLget can take NULL for the ctx, in this case it will use the current ctx
 void MGLget(GLMContext ctx, GLenum param, GLuint *data);
+// Sets a context option or test switch. NULL ctx means the current one.
+void MGLset(GLMContext ctx, GLenum param, GLuint value);
 
 // Metal interop. NULL ctx means the current one.
 // The id<MTLTexture> behind a GL texture, up to date with the GL work so far,

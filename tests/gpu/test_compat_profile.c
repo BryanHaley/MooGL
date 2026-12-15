@@ -11,6 +11,9 @@
  */
 
 #include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,10 +22,370 @@
 #include "MGLContext.h"
 #include "legacy_gl.h"
 
+extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
+
+GPU_TEST(compat_profile, core_context_refuses_legacy_calls)
+{
+    mgl_drain_errors();
+    glBegin(GL_TRIANGLES);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
+    glMatrixMode(GL_MODELVIEW);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
+}
+
+GPU_TEST(compat_profile, core_context_stays_forward_compatible)
+{
+    GLint flags = 0;
+    GLMContext prev = MGLgetCurrentContext();
+    // a new one: other tests change the shared context's flags
+    GLMContext c = createGLMContextProfile(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT,
+                                           GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE, NULL, GL_CONTEXT_CORE_PROFILE_BIT);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    MGLsetCurrentContext(c);
+    CppCreateMGLRendererHeadless(c);
+    glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
+    MGLsetCurrentContext(prev);
+    destroyGLMContext(c);
+
+    CHECK_MSG(flags & GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT, "flags 0x%x", flags);
+}
+
+GPU_TEST(compat_profile, core_clear_refuses_the_accumulation_buffer_bit)
+{
+    mgl_drain_errors();
+    glClear(GL_COLOR_BUFFER_BIT | GL_ACCUM_BUFFER_BIT);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_VALUE);
+}
+
+// GL 4.6 core E.2.2 removed component counts 1 to 4 as internal formats; 8.5
+// makes such a format INVALID_VALUE
+GPU_TEST(compat_profile, core_context_refuses_component_count_internal_formats)
+{
+    unsigned char px[16] = {0};
+    GLuint tex;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    mgl_drain_errors();
+
+    for (GLint n = 1; n <= 4; n++)
+    {
+        glTexImage2D(GL_TEXTURE_2D, 0, n, 1, 1, 0, GL_RED, GL_UNSIGNED_BYTE, px);
+        GLenum e = mgl_drain_errors();
+        CHECK_MSG(e == GL_INVALID_VALUE, "internal format %d: 0x%x", n, e);
+    }
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDeleteTextures(1, &tex);
+}
+
+/*
+ * What a core context accepts though GL 4.6 core appendix E.2.2 removed it,
+ * for old programs that make a core context and call these anyway. These
+ * tests are guards; changing one is the owner's decision.
+ */
+
+// The removed names, by value: the core headers no longer carry them
+#define LGL_ALPHA_TEST          0x0BC0
+#define LGL_ALPHA_TEST_FUNC     0x0BC1
+#define LGL_CLAMP               0x2900
+#define LGL_LUMINANCE           0x1909
+#define LGL_LUMINANCE_ALPHA     0x190A
+#define LGL_LUMINANCE8          0x8040
+#define LGL_ALPHA8              0x803C
+#define LGL_INTENSITY8          0x804B
+
+extern void glAlphaFunc(GLenum func, GLfloat ref);
+
+static GLMContext core_was;
+
+// a core context of its own, so names bound in it grow no shared table
+static GLMContext openCore(void)
+{
+    GLMContext c;
+
+    core_was = MGLgetCurrentContext();
+    c = createGLMContextProfile(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT,
+                                GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE, NULL, GL_CONTEXT_CORE_PROFILE_BIT);
+    if (c == NULL)
+        return NULL;
+
+    MGLsetCurrentContext(c);
+    CppCreateMGLRendererHeadless(c);
+    mgl_drain_errors();
+    return c;
+}
+
+static void closeCore(GLMContext c)
+{
+    MGLsetCurrentContext(core_was);
+    destroyGLMContext(c);
+}
+
+// The alpha test (E.2.2) is kept for shipped games; the fixed-function texture
+// enables do nothing and read back off.
+GPU_TEST(compat_profile, core_context_keeps_alpha_test_and_texture_enables)
+{
+    GLMContext c = openCore();
+    static const GLenum tex_caps[] = { GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP };
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+#ifndef MGL_NO_COMPAT_PROFILE
+    GLint func = 0;
+
+    glEnable(LGL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.5f);
+    glGetIntegerv(LGL_ALPHA_TEST_FUNC, &func);
+    CHECK_EQ_INT(glIsEnabled(LGL_ALPHA_TEST), GL_TRUE);
+    glDisable(LGL_ALPHA_TEST);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_EQ_INT(func, GL_GREATER);
+#endif
+
+    for (unsigned i = 0; i < sizeof tex_caps / sizeof *tex_caps; i++)
+    {
+        GLint v = -1;
+
+        glEnable(tex_caps[i]);
+        GLenum e_enable = mgl_drain_errors();
+        // enabling did nothing, and it says so without an error
+        GLboolean on = glIsEnabled(tex_caps[i]);
+        GLenum e_ask = mgl_drain_errors();
+        glGetIntegerv(tex_caps[i], &v);
+        GLenum e_get = mgl_drain_errors();
+        glDisable(tex_caps[i]);
+        GLenum e_disable = mgl_drain_errors();
+
+        CHECK_MSG(e_enable == GL_NO_ERROR && e_disable == GL_NO_ERROR, "cap 0x%x: 0x%x 0x%x",
+                  tex_caps[i], e_enable, e_disable);
+        CHECK_MSG(on == GL_FALSE && e_ask == GL_NO_ERROR, "IsEnabled(0x%x): %d, 0x%x", tex_caps[i], on, e_ask);
+        CHECK_MSG(v == 0 && e_get == GL_NO_ERROR, "GetIntegerv(0x%x): %d, 0x%x", tex_caps[i], v, e_get);
+    }
+
+    closeCore(c);
+}
+
+// E.2.2 "Token names and queries": the *_BITS ones read 0
+GPU_TEST(compat_profile, core_context_answers_removed_queries)
+{
+    static const GLenum gone[] = {
+        0x0BA0 /* MATRIX_MODE */, 0x0B32 /* LIST_BASE */, 0x0BB0 /* ATTRIB_STACK_DEPTH */,
+        0x0D58 /* ACCUM_RED_BITS */, 0x0C00 /* AUX_BUFFERS */, 0x0B54 /* SHADE_MODEL */,
+        0x0C40 /* RENDER_MODE */, 0x8192 /* GENERATE_MIPMAP_HINT */, 0x846D /* ALIASED_POINT_SIZE_RANGE */,
+    };
+    static const struct { GLenum bits, attachment, size; } bits[] = {
+        { 0x0D52 /* RED_BITS */, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE },
+        { 0x0D53 /* GREEN_BITS */, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE },
+        { 0x0D54 /* BLUE_BITS */, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE },
+        { 0x0D55 /* ALPHA_BITS */, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE },
+        { 0x0D56 /* DEPTH_BITS */, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE },
+        { 0x0D57 /* STENCIL_BITS */, GL_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE },
+    };
+    GLint v[16];
+    MGLTestTarget t;
+
+    mgl_drain_errors();
+
+    for (unsigned i = 0; i < sizeof gone / sizeof *gone; i++)
+    {
+        glGetIntegerv(gone[i], v);
+        GLenum e = mgl_drain_errors();
+        CHECK_MSG(e == GL_NO_ERROR, "glGetIntegerv(0x%x): 0x%x", gone[i], e);
+    }
+
+    CHECK(mgl_target_create(&t, 4, 4, GL_RGBA8, 1));
+    mgl_target_bind(&t);
+
+    for (unsigned i = 0; i < sizeof bits / sizeof *bits; i++)
+    {
+        GLint want = -1, got = -1;
+
+        glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, bits[i].attachment, bits[i].size, &want);
+        glGetIntegerv(bits[i].bits, &got);
+        CHECK_MSG(got == want && want > 0, "glGetIntegerv(0x%x) = %d, the attachment has %d", bits[i].bits, got, want);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    mgl_target_destroy(&t);
+}
+
+// E.2.1 and E.2.2 "Clamp wrap mode": taken without an error. A core context
+// still draws the line one pixel wide.
+GPU_TEST(compat_profile, core_context_takes_wide_lines_and_clamp)
+{
+    GLMContext c = openCore();
+    GLuint tex = 0;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glLineWidth(2.0f);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glLineWidth(1.0f);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, LGL_CLAMP);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+#ifndef MGL_NO_COMPAT_PROFILE
+    GLuint samp = 0;
+
+    glGenSamplers(1, &samp);
+    glSamplerParameteri(samp, GL_TEXTURE_WRAP_T, LGL_CLAMP);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteSamplers(1, &samp);
+#endif
+
+    glDeleteTextures(1, &tex);
+    closeCore(c);
+}
+
+// E.2.2 "Legacy pixel formats": sampled as the compatibility profile says
+GPU_TEST(compat_profile, core_context_takes_legacy_pixel_formats)
+{
+    GLMContext c = openCore();
+    unsigned char px[16] = { 0x40, 0x80 }, back[16];
+    GLuint tex = 0, rbo = 0;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    static const GLint internals[] = { GL_ALPHA, LGL_LUMINANCE, LGL_LUMINANCE_ALPHA,
+                                       LGL_LUMINANCE8, LGL_ALPHA8, LGL_INTENSITY8 };
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+
+    for (unsigned i = 0; i < sizeof internals / sizeof *internals; i++)
+    {
+        glTexImage2D(GL_TEXTURE_2D, 0, internals[i], 1, 1, 0, GL_RED, GL_UNSIGNED_BYTE, px);
+        GLenum e = mgl_drain_errors();
+        CHECK_MSG(e == GL_NO_ERROR, "internal format 0x%x: 0x%x", internals[i], e);
+    }
+
+    // a luminance upload to RGBA8 is grey (compatibility 8.4.4.4)
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, LGL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, px);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    memset(back, 0, sizeof back);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, back);
+    CHECK_MSG(back[0] == 0x40 && back[1] == 0x40 && back[2] == 0x40 && back[3] == 0x80,
+              "LUMINANCE_ALPHA into RGBA8 reads back %u %u %u %u", back[0], back[1], back[2], back[3]);
+
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_ALPHA, GL_UNSIGNED_BYTE, px);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteTextures(1, &tex);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, LGL_LUMINANCE8, 1, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteTextures(1, &tex);
+
+    glGenRenderbuffers(1, &rbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+    glRenderbufferStorage(GL_RENDERBUFFER, LGL_LUMINANCE8, 1, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteRenderbuffers(1, &rbo);
+
+    glReadPixels(0, 0, 1, 1, LGL_LUMINANCE, GL_UNSIGNED_BYTE, back);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    closeCore(c);
+}
+
+// E.2.2: textures, framebuffers, renderbuffers and indexed buffer bindings
+// take an ungenerated name; glBindBuffer, samplers, vertex arrays, pipelines
+// and transform feedback objects refuse one, as core says.
+GPU_TEST(compat_profile, core_context_binds_some_names_it_never_generated)
+{
+    GLMContext c = openCore();
+    const GLuint never = 900;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glBindTexture(GL_TEXTURE_2D, never);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_EQ_INT(glIsTexture(never), GL_TRUE);
+    glBindFramebuffer(GL_FRAMEBUFFER, never + 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glBindRenderbuffer(GL_RENDERBUFFER, never + 2);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, never + 3);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindBuffer(GL_ARRAY_BUFFER, never + 4);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glBindSampler(0, never + 5);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glBindVertexArray(never + 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, 0);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    closeCore(c);
+}
+
+// E.2.2: GLSL 1.10 and 1.20 compile as 3.30 core, so what they share works.
+// Fixed-function built-ins (gl_Vertex, ftransform, ...) fail with a log.
+GPU_TEST(compat_profile, core_context_compiles_old_glsl_it_can)
+{
+    static const char *kept[] = {
+        "#version 110\nvoid main() { gl_FragColor = vec4(1.0); }\n",
+        "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n",
+        "void main() { gl_FragColor = vec4(1.0); }\n",
+    };
+    GLMContext c = openCore();
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    for (unsigned i = 0; i < sizeof kept / sizeof *kept; i++)
+    {
+        GLuint sh = glCreateShader(GL_FRAGMENT_SHADER);
+        GLint ok = -1;
+
+        glShaderSource(sh, 1, &kept[i], NULL);
+        glCompileShader(sh);
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        CHECK_MSG(ok == GL_TRUE, "shader %u did not compile", i);
+        glDeleteShader(sh);
+    }
+
+    const char *fixed = "#version 110\nvoid main() { gl_Position = ftransform(); }\n";
+    GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+    GLint ok = -1;
+
+    glShaderSource(vs, 1, &fixed, NULL);
+    glCompileShader(vs);
+    glGetShaderiv(vs, GL_COMPILE_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_FALSE);
+    glDeleteShader(vs);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    closeCore(c);
+}
+
+// a core-only library (make MGL_NO_COMPAT=1) makes no compatibility context
+#ifndef MGL_NO_COMPAT_PROFILE
+
 #define W 32
 #define H 32
-
-extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
 
 static GLMContext was;
 
@@ -71,15 +434,6 @@ static void pixel(const MGLTestTarget *t, int x, int y, unsigned char out[4])
 
 #define NEAR(a, b) (abs((int)(a) - (int)(b)) <= 3)
 #define IS(p, r, g, b) (NEAR((p)[0], r) && NEAR((p)[1], g) && NEAR((p)[2], b))
-
-GPU_TEST(compat_profile, core_context_refuses_legacy_calls)
-{
-    mgl_drain_errors();
-    glBegin(GL_TRIANGLES);
-    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
-    glMatrixMode(GL_MODELVIEW);
-    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
-}
 
 GPU_TEST(compat_profile, immediate_mode_draws_a_coloured_triangle)
 {
@@ -805,6 +1159,820 @@ GPU_TEST(compat_profile, old_glsl_reads_the_fixed_function_state)
     closeCompat(c, &t);
 }
 
+static GLuint compiled(GLenum type, const char *src);
+
+// GL 4.6 7.3: a failed relink keeps the old executable, which still reads the
+// fixed-function matrices
+GPU_TEST(compat_profile, a_program_first_drawn_after_a_failed_relink_reads_the_matrices)
+{
+    MGLTestTarget t;
+    unsigned char left[4], right[4];
+    GLMContext c = openCompat(&t);
+    static const char *vs =
+        "void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; }\n";
+    static const char *fs = "void main() { gl_FragColor = vec4(0, 1, 0, 1); }\n";
+    GLuint prog, v, f, f2;
+    GLint ok = GL_TRUE;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = glCreateProgram();
+    v = compiled(GL_VERTEX_SHADER, vs);
+    f = compiled(GL_FRAGMENT_SHADER, fs);
+    glAttachShader(prog, v);
+    glAttachShader(prog, f);
+    glLinkProgram(prog);
+    glUseProgram(prog);
+
+    // a second main: the relink fails, and prog keeps its executable
+    f2 = compiled(GL_FRAGMENT_SHADER, fs);
+    glAttachShader(prog, f2);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_FALSE);
+    while (glGetError() != GL_NO_ERROR)
+        ;
+
+    // the left half, through the projection
+    glMatrixMode(GL_PROJECTION);
+    glOrtho(0, 2, 0, 2, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glBegin(GL_QUADS);
+    glVertex2f(0, 0);
+    glVertex2f(1, 0);
+    glVertex2f(1, 2);
+    glVertex2f(0, 2);
+    glEnd();
+
+    pixel(&t, 4, 4, left);
+    pixel(&t, 28, 4, right);
+    CHECK_MSG(IS(left, 0, 255, 0), "left %d %d %d, want green", left[0], left[1], left[2]);
+    CHECK_MSG(IS(right, 0, 0, 0), "right %d %d %d, want black", right[0], right[1], right[2]);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    glDeleteShader(f2);
+    closeCompat(c, &t);
+}
+
+// a full-screen quad of position, texture coordinate and colour at locations
+// 0, 1 and 2
+static GLuint attribQuad(void)
+{
+    static const GLfloat v[] = {
+        -1, -1, 0, 0, 1, 1, 1, 1,
+         1, -1, 1, 0, 1, 1, 1, 1,
+        -1,  1, 0, 1, 1, 1, 1, 1,
+         1,  1, 1, 1, 1, 1, 1, 1,
+    };
+    GLuint buf;
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_ARRAY_BUFFER, buf);
+    glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(GLfloat), (void *)0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(GLfloat), (void *)(2 * sizeof(GLfloat)));
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 8 * sizeof(GLfloat), (void *)(4 * sizeof(GLfloat)));
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glEnableVertexAttribArray(2);
+    return buf;
+}
+
+GPU_TEST(compat_profile, compatibility_context_is_not_forward_compatible)
+{
+    MGLTestTarget t;
+    GLint flags = -1;
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+        // LWJGL drops glAlphaFunc and the rest when this bit is set
+    glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
+    CHECK_MSG(!(flags & GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT), "flags 0x%x", flags);
+
+    // asking for it later does not make a compatibility context lose them
+    MGLsetContextFlags(c, GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT | GL_CONTEXT_FLAG_DEBUG_BIT);
+    glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
+    CHECK_MSG(!(flags & GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT), "flags 0x%x", flags);
+    CHECK_MSG(flags & GL_CONTEXT_FLAG_DEBUG_BIT, "flags 0x%x", flags);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, clear_takes_the_accumulation_buffer_bit)
+{
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+        // no accumulation buffer, so its bit does nothing, but the others still clear
+    mgl_drain_errors();
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT | GL_ACCUM_BUFFER_BIT);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    pixel(&t, W / 2, H / 2, p);
+    CHECK_MSG(IS(p, 0, 0, 255), "centre %d %d %d", p[0], p[1], p[2]);
+
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, glsl_330_may_use_the_old_texture_and_output_names)
+{
+    MGLTestTarget t;
+    unsigned char bl[4], br[4], tl[4];
+    GLMContext c = openCompat(&t);
+        // like Project Zomboid's default shader: 3.30 with no profile, using
+        // texture2D, its bias argument and gl_FragColor
+    static const char *vs =
+        "#version 330\n"
+        "layout (location = 0) in vec2 vPos;\n"
+        "layout (location = 1) in vec2 vUV;\n"
+        "layout (location = 2) in vec4 vCol;\n"
+        "out vec4 col;\n"
+        "out vec2 texCoord;\n"
+        "void main() {\n"
+        "    gl_Position = vec4(vPos, 0, 1);\n"
+        "    texCoord = vUV;\n"
+        "    col = vCol;\n"
+        "}\n";
+    static const char *fs =
+        "#version 330\n"
+        "uniform sampler2D DIFFUSE;\n"
+        "uniform int useTexture = 1;\n"
+        "in vec4 col;\n"
+        "in vec2 texCoord;\n"
+        "void main() {\n"
+        "    vec4 c = vec4(1.0);\n"
+        "    if (useTexture == 1)\n"
+        "        c = texture2D(DIFFUSE, texCoord.st, 0.0);\n"
+        "    c *= col;\n"
+        "    if (c.a == 0.0)\n"
+        "        discard;\n"
+        "    gl_FragColor = c;\n"
+        "}\n";
+    char log[1024] = "";
+    GLuint tex, prog, buf;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof(log));
+    CHECK_MSG(prog != 0, "build: %s", log);
+    if (!prog)
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    tex = checker();
+    buf = attribQuad();
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "DIFFUSE"), 0);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    // red, green / blue, white, stretched over the target
+    pixel(&t, 4, 4, bl);
+    pixel(&t, W - 4, 4, br);
+    pixel(&t, 4, H - 4, tl);
+    CHECK_MSG(IS(bl, 255, 0, 0), "bottom left %d %d %d", bl[0], bl[1], bl[2]);
+    CHECK_MSG(IS(br, 0, 255, 0), "bottom right %d %d %d", br[0], br[1], br[2]);
+    CHECK_MSG(IS(tl, 0, 0, 255), "top left %d %d %d", tl[0], tl[1], tl[2]);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteBuffers(1, &buf);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, glsl_150_core_may_use_texture2D)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+        // like Project Zomboid's world shader; Mesa takes the old lookups below
+        // GLSL 4.20 whatever the profile
+    static const char *vs =
+        "#version 150 core\n"
+        "in vec4 in_Position;\n"
+        "in vec2 in_TextureCoord;\n"
+        "out vec2 pass_TextureCoord;\n"
+        "void main() {\n"
+        "    gl_Position = in_Position;\n"
+        "    pass_TextureCoord = in_TextureCoord;\n"
+        "}\n";
+    static const char *fs =
+        "\xEF\xBB\xBF#version 150 core\n"
+        "uniform sampler2D texture_diffuse;\n"
+        "in vec2 pass_TextureCoord;\n"
+        "out vec4 out_Color;\n"
+        "void main() {\n"
+        "    out_Color = vec4(texture2D(texture_diffuse, pass_TextureCoord).xyz, 1.0);\n"
+        "}\n";
+    char log[1024] = "";
+    GLuint prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof(log));
+    CHECK_MSG(prog != 0, "build: %s", log);
+    if (prog)
+        glDeleteProgram(prog);
+
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, texture2D_reads_integer_samplers)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+        // like Project Zomboid's imposter shader: texture2D on an unsigned sampler
+    static const char *vs =
+        "#version 330\n"
+        "layout (location = 0) in vec2 pos;\n"
+        "out vec2 texcoord;\n"
+        "void main() { texcoord = pos; gl_Position = vec4(pos, 0, 1); }\n";
+    static const char *fs =
+        "#version 330\n"
+        "uniform sampler2D tex;\n"
+        "uniform usampler2D stencil;\n"
+        "uniform isampler2D counts;\n"
+        "in vec2 texcoord;\n"
+        "layout (location = 0) out vec4 colour;\n"
+        "void main() {\n"
+        "    uint s = texture2D(stencil, texcoord, 0.0).r;\n"
+        "    int n = texture2D(counts, texcoord).r;\n"
+        "    colour = texture2D(tex, texcoord, 0.0) * float(s) * float(n);\n"
+        "}\n";
+    char log[1024] = "";
+    GLuint prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof(log));
+    CHECK_MSG(prog != 0, "build: %s", log);
+    if (prog)
+        glDeleteProgram(prog);
+
+    closeCompat(c, &t);
+}
+
+static GLuint compiled(GLenum type, const char *src)
+{
+    GLuint sh = glCreateShader(type);
+    GLint ok = GL_FALSE;
+    char log[1024] = "";
+
+    glShaderSource(sh, 1, &src, NULL);
+    glCompileShader(sh);
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    glGetShaderInfoLog(sh, sizeof log, NULL, log);
+    CHECK_MSG(ok == GL_TRUE, "compile: %s", log);
+    return sh;
+}
+
+GPU_TEST(compat_profile, old_glsl_helper_units_link_into_a_330_stage_twice)
+{
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+        // like Project Zomboid's shaders: a 3.30 main declares what its #include
+        // pasted in, and older-GLSL helper units hold the bodies; a second program
+        // links the same helpers again
+    static const char *vs =
+        "#version 330\n"
+        "layout (location = 0) in vec2 vPos;\n"
+        "void main() { gl_Position = vec4(vPos, 0, 1); }\n";
+    static const char *fs_main =
+        "#version 330\n"
+        "uniform float amount;\n"
+        "vec3 rgb2hsv(vec3 c);\n"
+        "vec3 hueShift(vec3 col, float amount);\n"
+        "void main() {\n"
+        "    gl_FragColor = vec4(hueShift(vec3(1.0, 0.0, 0.5), amount), 1.0);\n"
+        "}\n";
+    static const char *fs_math =
+        "#version 110\n"
+        "vec3 rgb2hsv(vec3 c) { return c.zyx; }\n"
+        "vec3 hsv2rgb(vec3 c) { return c.zyx; }\n";
+    static const char *fs_hue =
+        "#version 120\n"
+        "vec3 rgb2hsv(vec3 c);\n"
+        "vec3 hueShift(vec3 col, float amount) { return rgb2hsv(col) * amount; }\n";
+    GLuint v, f, math, hue, buf;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    v = compiled(GL_VERTEX_SHADER, vs);
+    f = compiled(GL_FRAGMENT_SHADER, fs_main);
+    math = compiled(GL_FRAGMENT_SHADER, fs_math);
+    hue = compiled(GL_FRAGMENT_SHADER, fs_hue);
+    buf = attribQuad();
+
+    for (int i = 0; i < 2; i++)
+    {
+        GLuint prog = glCreateProgram();
+        GLint ok = GL_FALSE;
+        char log[1024] = "";
+
+        glAttachShader(prog, v);
+        glAttachShader(prog, f);
+        glAttachShader(prog, math);
+        glAttachShader(prog, hue);
+        glLinkProgram(prog);
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        CHECK_MSG(ok == GL_TRUE, "program %d link: %s", i, log);
+
+        if (ok)
+        {
+            glClear(GL_COLOR_BUFFER_BIT);
+            glUseProgram(prog);
+            glUniform1f(glGetUniformLocation(prog, "amount"), 1.0f);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+            // (1, 0, 0.5) reversed by the helper
+            pixel(&t, W / 2, H / 2, p);
+            CHECK_MSG(IS(p, 128, 0, 255), "program %d drew %d %d %d", i, p[0], p[1], p[2]);
+            glUseProgram(0);
+        }
+
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDeleteShader(v);
+    glDeleteShader(f);
+    glDeleteShader(math);
+    glDeleteShader(hue);
+    glDeleteBuffers(1, &buf);
+    closeCompat(c, &t);
+}
+
+// returns 0 when it does not link
+static GLuint linkUnits(const char *vs, const char **fs, int nfs)
+{
+    GLuint prog = glCreateProgram(), units[8];
+    GLint ok = GL_FALSE;
+    char log[2048] = "";
+
+    units[0] = compiled(GL_VERTEX_SHADER, vs);
+    for (int i = 0; i < nfs; i++)
+        units[i + 1] = compiled(GL_FRAGMENT_SHADER, fs[i]);
+    for (int i = 0; i <= nfs; i++)
+        glAttachShader(prog, units[i]);
+
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    glGetProgramInfoLog(prog, sizeof log, NULL, log);
+    CHECK_MSG(ok == GL_TRUE, "link: %s", log);
+
+    for (int i = 0; i <= nfs; i++)
+        glDeleteShader(units[i]);
+
+    if (!ok)
+    {
+        glDeleteProgram(prog);
+        return 0;
+    }
+
+    return prog;
+}
+
+static const char *posOnly =
+    "#version 330\n"
+    "layout (location = 0) in vec2 vPos;\n"
+    "void main() { gl_Position = vec4(vPos, 0, 1); }\n";
+
+GPU_TEST(compat_profile, old_glsl_units_of_one_stage_may_each_use_texture2D)
+{
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+        // two units of one stage must not both define the old lookups' replacements
+    const char *fs[2] = {
+        "#version 120\n"
+        "uniform sampler2D tex;\n"
+        "vec4 corner();\n"
+        "void main() { gl_FragColor = texture2D(tex, vec2(0.25, 0.25)) + corner(); }\n",
+        "#version 120\n"
+        "uniform sampler2D tex;\n"
+        "vec4 corner() { return texture2D(tex, vec2(0.75, 0.75)) * vec4(0.0, 0.0, 1.0, 0.0); }\n",
+    };
+    GLuint tex, buf, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    tex = checker();
+    buf = attribQuad();
+    prog = linkUnits(posOnly, fs, 2);
+
+    if (prog)
+    {
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        // red from the first texel, and the blue of white's from the last
+        pixel(&t, W / 2, H / 2, p);
+        CHECK_MSG(IS(p, 255, 0, 255), "drew %d %d %d", p[0], p[1], p[2]);
+
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteBuffers(1, &buf);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, old_glsl_may_redefine_a_built_in_function)
+{
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+        // like Project Zomboid's util/math: GLSL 1.10 lets a shader define its own
+        // clamp, min and max, which must not collide with Metal's. The early
+        // returns keep the helper from being inlined.
+    const char *fs[2] = {
+        "#version 330\n"
+        "uniform vec3 v;\n"
+        "vec3 clamp(vec3 a, float min, float max);\n"
+        "float min(float a, float b);\n"
+        "void main() { gl_FragColor = vec4(clamp(v, 0.0, 1.0).xy, min(v.z, 1.0), 1.0); }\n",
+        "#version 110\n"
+        "float min(float a, float b) { return b; }\n"
+        "float max(float a, float b) { return a; }\n"
+        "float clamp(float a, float min, float max) {\n"
+        "    if (a > max) return max;\n"
+        "    if (a < min) return min;\n"
+        "    return max;\n"
+        "}\n"
+        "vec3 clamp(vec3 a, float min, float max) {\n"
+        "    vec3 result;\n"
+        "    result.x = clamp(a.x, min, max);\n"
+        "    result.y = clamp(a.y, min, max);\n"
+        "    result.z = clamp(a.z, min, max);\n"
+        "    return result;\n"
+        "}\n",
+    };
+    GLuint buf, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    buf = attribQuad();
+    prog = linkUnits(posOnly, fs, 2);
+
+    if (prog)
+    {
+        glUseProgram(prog);
+        glUniform3f(glGetUniformLocation(prog, "v"), 0.25f, 0.5f, 0.0f);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        // the shader's own clamp gives its maximum for a value inside the
+        // range, and its min the second value
+        pixel(&t, W / 2, H / 2, p);
+        CHECK_MSG(IS(p, 255, 255, 255), "drew %d %d %d", p[0], p[1], p[2]);
+
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteBuffers(1, &buf);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_name_the_shader_defines_is_its_own)
+{
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+        // a shader's own macro mapping the old lookup to the new one must still work
+    const char *fs[1] = {
+        "#version 330\n"
+        "#define texture2D texture\n"
+        "uniform sampler2D tex;\n"
+        "void main() { gl_FragColor = texture2D(tex, vec2(0.25, 0.25)); }\n",
+    };
+    GLuint tex, buf, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    tex = checker();
+    buf = attribQuad();
+    prog = linkUnits(posOnly, fs, 1);
+
+    if (prog)
+    {
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        pixel(&t, W / 2, H / 2, p);
+        CHECK_MSG(IS(p, 255, 0, 0), "drew %d %d %d", p[0], p[1], p[2]);
+
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteBuffers(1, &buf);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+// draws the checker's red corner through fs and says what came out
+static void checkerCorner(const char *fs, int r, int g, int b)
+{
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+    GLuint tex, buf, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    tex = checker();
+    buf = attribQuad();
+    prog = linkUnits(posOnly, &fs, 1);
+
+    if (prog)
+    {
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        pixel(&t, W / 2, H / 2, p);
+        CHECK_MSG(IS(p, r, g, b), "drew %d %d %d", p[0], p[1], p[2]);
+
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteBuffers(1, &buf);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_lookup_the_shader_writes_itself_is_its_own)
+{
+        // a shader's own function named like a built-in; this one swaps red and blue
+    checkerCorner("#version 330\n"
+                  "uniform sampler2D tex;\n"
+                  "vec4 texture2D(sampler2D s, vec2 c) { return texture(s, c).bgra; }\n"
+                  "void main() { gl_FragColor = texture2D(tex, vec2(0.25, 0.25)); }\n",
+                  0, 0, 255);
+}
+
+GPU_TEST(compat_profile, a_330_shader_may_name_a_variable_sample)
+{
+        // sample, patch, subroutine and precise are names until GLSL 4.00, and
+        // the rewrite hands glslang a 4.10 shader
+    checkerCorner("#version 330\n"
+                  "uniform sampler2D tex;\n"
+                  "vec4 tint(vec4 patch) { return patch; }\n"
+                  "void main() { vec4 sample = texture2D(tex, vec2(0.25, 0.25)); gl_FragColor = tint(sample); }\n",
+                  255, 0, 0);
+}
+
+GPU_TEST(compat_profile, a_uniform_named_sample_keeps_its_name)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+        // a name the application asks for is not changed, so this does not compile
+    const char *fs =
+        "#version 330\n"
+        "uniform vec4 sample;\n"
+        "void main() { gl_FragColor = sample; }\n";
+    GLuint sh;
+    GLint ok = GL_TRUE;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    sh = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(sh, 1, &fs, NULL);
+    glCompileShader(sh);
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    CHECK(ok == GL_FALSE);
+
+    glDeleteShader(sh);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, glsl_430_without_a_profile_may_use_texture2D)
+{
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+        // like Project Zomboid's blitSimple; its 4.30 features stay
+    const char *fs[1] = {
+        "#version 430\n"
+        "layout (binding = 0) uniform sampler2D Tex;\n"
+        "layout (location = 0) out vec4 colour;\n"
+        "void main() { colour = texture2D(Tex, vec2(0.25, 0.25), 1.0); }\n",
+    };
+    GLuint tex, buf, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    tex = checker();
+    buf = attribQuad();
+    prog = linkUnits(posOnly, fs, 1);
+
+    if (prog)
+    {
+        glUseProgram(prog);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        pixel(&t, W / 2, H / 2, p);
+        CHECK_MSG(IS(p, 255, 0, 0), "drew %d %d %d", p[0], p[1], p[2]);
+
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteBuffers(1, &buf);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, glsl_330_without_old_names_is_left_alone)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    static const char *fs =
+        "#version 330\n"
+        "uniform sampler2D tex;\n"
+        "in vec2 uv;\n"
+        "out vec4 colour;\n"
+        "void main() {\n"
+        "    colour = texture(tex, uv);\n"
+        "}\n";
+    char back[1024] = "";
+    GLuint sh;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    sh = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(sh, 1, &fs, NULL);
+    glGetShaderSource(sh, sizeof back, NULL, back);
+    CHECK_STR_EQ(back, fs);
+    glDeleteShader(sh);
+
+    closeCompat(c, &t);
+}
+
+/*
+ * GL 4.6 7.14: SHADER_SOURCE_LENGTH and glGetShaderSource give the strings as
+ * given to glShaderSource, not the compatibility rewrite (glmark2 checks the
+ * length). The shader still compiles from the rewritten text.
+ */
+GPU_TEST(compat_profile, the_source_queries_give_back_the_strings_as_given)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    static const char *vs =
+        "#version 120\n"
+        "attribute vec3 position;\n"
+        "void main() {\n"
+        "    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex + vec4(position, 0.0);\n"
+        "}\n";
+    const GLint len = (GLint)strlen(vs);
+    char back[1024], log[1024] = "";
+    GLint v = -1;
+    GLsizei got = -1;
+    GLuint sh;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    sh = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(sh, 1, &vs, NULL);
+    glGetShaderiv(sh, GL_SHADER_SOURCE_LENGTH, &v);
+    CHECK_EQ_INT(v, len + 1);
+
+    memset(back, 'x', sizeof back);
+    glGetShaderSource(sh, sizeof back, &got, back);
+    CHECK_EQ_INT(got, len);
+    CHECK_STR_EQ(back, vs);
+
+    // exactly the reported length fits it all; one less drops the last character
+    memset(back, 'x', sizeof back);
+    glGetShaderSource(sh, len + 1, &got, back);
+    CHECK_EQ_INT(got, len);
+    CHECK(memcmp(back, vs, (size_t)len) == 0 && back[len] == 0);
+    memset(back, 'x', sizeof back);
+    glGetShaderSource(sh, len, &got, back);
+    CHECK_EQ_INT(got, len - 1);
+    CHECK(memcmp(back, vs, (size_t)len - 1) == 0 && back[len - 1] == 0);
+
+    // compiling is untouched: it still takes the rewritten text
+    glCompileShader(sh);
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &v);
+    glGetShaderInfoLog(sh, sizeof log, NULL, log);
+    CHECK_MSG(v == GL_TRUE, "compile: %s", log);
+    glGetShaderiv(sh, GL_SHADER_SOURCE_LENGTH, &v);
+    CHECK_EQ_INT(v, len + 1);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDeleteShader(sh);
+    closeCompat(c, &t);
+}
+
+/*
+ * GL 4.6 7.1 and 7.14: a part with a length takes exactly that many bytes
+ * (embedded nulls too), a negative length ends at its null; a second
+ * glShaderSource replaces the text the queries give.
+ */
+GPU_TEST(compat_profile, the_source_queries_give_back_several_strings_as_given)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    static const char part0[] = "#version 120\nvoid main() { gl_Position = gl_Vertex; }\n";
+    static const char part1[] = "// a\0b comment";
+    static const char part2[] = "\n";
+    const GLchar *parts[3] = { part0, part1, part2 };
+    const GLint lens[3] = { -1, (GLint)sizeof part1 - 1, 1 };
+    const size_t n0 = strlen(part0), n1 = sizeof part1 - 1;
+    const char *second = "#version 120\nvoid main() { gl_Position = ftransform(); }\n";
+    char want[256], back[256];
+    GLint v = -1;
+    GLsizei got = -1;
+    GLuint sh;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    memcpy(want, part0, n0);
+    memcpy(want + n0, part1, n1);
+    want[n0 + n1] = '\n';
+
+    sh = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(sh, 3, parts, lens);
+    glGetShaderiv(sh, GL_SHADER_SOURCE_LENGTH, &v);
+    CHECK_EQ_INT(v, (GLint)(n0 + n1 + 1) + 1);
+    memset(back, 'x', sizeof back);
+    glGetShaderSource(sh, sizeof back, &got, back);
+    CHECK_EQ_INT(got, (GLint)(n0 + n1 + 1));
+    CHECK(memcmp(back, want, n0 + n1 + 1) == 0 && back[n0 + n1 + 1] == 0);
+
+    // replaced after a compile: the queries give the new text
+    glShaderSource(sh, 1, &second, NULL);
+    glCompileShader(sh);
+    glShaderSource(sh, 1, &parts[0], NULL);
+    glGetShaderiv(sh, GL_SHADER_SOURCE_LENGTH, &v);
+    CHECK_EQ_INT(v, (GLint)n0 + 1);
+    glGetShaderSource(sh, sizeof back, NULL, back);
+    CHECK_STR_EQ(back, part0);
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &v);
+    CHECK_EQ_INT(v, GL_TRUE);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDeleteShader(sh);
+    closeCompat(c, &t);
+}
+
 static void twoQuads(void)
 {
     // green on the left, the same value given for every vertex
@@ -824,9 +1992,6 @@ static void twoQuads(void)
     glEnd();
 }
 
-// Each glEnd swapped in its own program and vertex array and back again, and
-// every glColor marked all state dirty, so every draw rebuilt the Metal
-// pipeline descriptor to look its pipeline up.
 GPU_TEST(compat_profile, glbegin_draws_reuse_the_pipeline)
 {
     MGLTestTarget t;
@@ -856,9 +2021,8 @@ GPU_TEST(compat_profile, glbegin_draws_reuse_the_pipeline)
     closeCompat(c, &t);
 }
 
-// Half-Life's masked textures: texels with alpha 0 are dropped by the alpha
-// test, depth and all, so what is behind shows through and a later
-// GL_EQUAL pass does not land there.
+// Half-Life's masked textures: alpha 0 texels are dropped, depth and all, so a
+// later GL_EQUAL pass does not land there.
 GPU_TEST(compat_profile, alpha_test_drops_clear_texels)
 {
     static const GLubyte px[8] = { 0, 255, 0, 0,  0, 255, 0, 255 };
@@ -914,9 +2078,8 @@ GPU_TEST(compat_profile, alpha_test_drops_clear_texels)
 }
 
 // An untextured draw, then an alpha-tested textured one, through the same
-// immediate-mode vertex array: the second program's uniforms, which hold the
-// alpha test, have to be bound for it. Done twice, as the first time the
-// vertex layout is still settling.
+// immediate-mode vertex array. Done twice: the first time the vertex layout is
+// still settling.
 GPU_TEST(compat_profile, alpha_test_after_another_program)
 {
     static const GLubyte px[8] = { 0, 255, 0, 0,  0, 255, 0, 255 };
@@ -965,10 +2128,8 @@ GPU_TEST(compat_profile, alpha_test_after_another_program)
     closeCompat(c, &t);
 }
 
-// Client vertices and client indices from one draw both go into the driver's
-// stream buffer. When the indices did not fit, the buffer took new storage and
-// the vertices copied just before were left in the old one. Each draw here
-// streams about 1.1 MB, so the fourth one runs out of room part way.
+// Client vertices and indices of one draw share the stream buffer. Each draw
+// streams about 1.1 MB, so the fourth runs out of room part way.
 GPU_TEST(compat_profile, a_full_stream_keeps_the_whole_draw)
 {
     enum { VERTS = 65536, INDICES = 150000 };
@@ -1020,8 +2181,7 @@ GPU_TEST(compat_profile, a_full_stream_keeps_the_whole_draw)
     closeCompat(c, &t);
 }
 
-// QuickTime's 4:2:2 frames: a red pair of pixels and a blue pair, in both
-// byte orders, come out as RGB.
+// QuickTime's 4:2:2 frames, in both byte orders
 GPU_TEST(compat_profile, ycbcr_422_textures_read_as_rgb)
 {
     // Y, Cb, Cr: red is (81, 90, 240), blue (41, 240, 110)
@@ -1063,59 +2223,8 @@ GPU_TEST(compat_profile, ycbcr_422_textures_read_as_rgb)
     closeCompat(c, &t);
 }
 
-// A GL_ALPHA texture uploaded with GL_UNPACK_ROW_BYTES_APPLE, as Core Animation
-// sends its glyph masks: two rows of 2 texels, each row 4 bytes apart.
-GPU_TEST(compat_profile, alpha_texture_with_apple_row_bytes)
-{
-    static const GLubyte rows[8] = { 64, 192, 9, 9,  64, 192, 9, 9 };
-    MGLTestTarget t;
-    GLMContext c = openCompat(&t);
-    unsigned char px[4][4];
-    GLint got = 0;
-    GLuint tex;
-
-    CHECK(c != NULL);
-    if (!c)
-        return;
-
-    glGenTextures(1, &tex);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glPixelStorei(0x8A16, 4); // GL_UNPACK_ROW_BYTES_APPLE
-    glGetIntegerv(0x8A16, &got);
-    CHECK_EQ_INT(4, got);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, 2, 2, 0, GL_ALPHA, GL_UNSIGNED_BYTE, rows);
-    glPixelStorei(0x8A16, 0);
-    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
-
-    // white times the texel's alpha, blended over black
-    glEnable(GL_TEXTURE_2D);
-    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glColor3f(1, 1, 1);
-    texturedQuad();
-
-    pixel(&t, 4, 4, px[0]);
-    pixel(&t, 28, 4, px[1]);
-    pixel(&t, 4, 28, px[2]);
-    pixel(&t, 28, 28, px[3]);
-    for (int i = 0; i < 4; i++)
-    {
-        int want = (i & 1) ? 192 : 64;
-        CHECK_MSG(IS(px[i], want, want, want), "corner %d: %d %d %d, want %d", i, px[i][0], px[i][1], px[i][2], want);
-    }
-
-    glDisable(GL_BLEND);
-    glDisable(GL_TEXTURE_2D);
-    glDeleteTextures(1, &tex);
-    closeCompat(c, &t);
-}
-
-// The client-storage switch and the texture range are kept and answered;
-// the extensions that name them are listed.
+// the client-storage switch and texture range are kept and answered, and their
+// extensions listed
 GPU_TEST(compat_profile, apple_texture_storage_hints)
 {
     static GLubyte memory[64];
@@ -1529,6 +2638,72 @@ GPU_TEST(compat_profile, wide_lines_draw_wide)
     closeCompat(c, &t);
 }
 
+// GL 4.6 7.3: MGL's wide-line program copy takes no name, so a stale name stays
+// free and deleting it is an error
+GPU_TEST(compat_profile, wide_lines_take_no_name)
+{
+    MGLTestTarget t;
+    unsigned char in[4];
+    GLboolean was_program[256], was_shader[256];
+    int extra = 0, extra_shaders = 0;
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    // one pixel wide first, so whatever the fixed function makes is made
+    glBegin(GL_LINES);
+    glColor3f(1, 0, 0);
+    glVertex2f(-1, 0);
+    glVertex2f(1, 0);
+    glEnd();
+
+    GLuint stale = glCreateProgram();
+
+    glDeleteProgram(stale);
+
+    for (GLuint n = 1; n < 256; n++)
+    {
+        was_program[n] = glIsProgram(n);
+        was_shader[n] = glIsShader(n);
+    }
+
+    for (int k = 0; k < 2; k++)
+    {
+        glClear(GL_COLOR_BUFFER_BIT);
+        glLineWidth(5.0f);
+        glBegin(GL_LINES);
+        glColor3f(1, 0, 0);
+        glVertex2f(-1, 0);
+        glVertex2f(1, 0);
+        glEnd();
+        glLineWidth(1.0f);
+
+        pixel(&t, W / 2, 13, in);
+        CHECK_MSG(IS(in, 255, 0, 0), "wide line %d: row 13 reads %d %d %d", k, in[0], in[1], in[2]);
+
+        if (k == 0)
+        {
+            for (GLuint n = 1; n < 256; n++)
+            {
+                extra += glIsProgram(n) && !was_program[n];
+                extra_shaders += glIsShader(n) && !was_shader[n];
+            }
+
+            CHECK_MSG(extra == 0, "%d program names the application never made are programs", extra);
+            CHECK_MSG(extra_shaders == 0, "%d shader names the application never made are shaders", extra_shaders);
+            CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+            glDeleteProgram(stale);
+            CHECK_EQ_UINT(glGetError(), GL_INVALID_VALUE);
+        }
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}
+
 GPU_TEST(compat_profile, wide_lines_from_a_geometry_shader)
 {
     static const char *src[3] = {
@@ -1761,8 +2936,7 @@ GPU_TEST(compat_profile, wide_lines_draw_polygon_mode_edges)
     closeCompat(c, &t);
 }
 
-// GL draws a quad's or polygon's outline in line mode, not the diagonals
-// it is split into triangles along
+// line mode draws a quad's or polygon's outline, not its triangle diagonals
 GPU_TEST(compat_profile, edge_flags_hide_wireframe_edges)
 {
     // the flag before a vertex marks the edge that starts there; the third hides the left edge
@@ -1875,6 +3049,1643 @@ GPU_TEST(compat_profile, polygon_mode_quads_leave_out_their_diagonals)
     }
 
     CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, alpha_func_and_ref_change_between_draws_of_one_program)
+{
+    // half alpha on the left, opaque on the right
+    static const GLubyte px[8] = { 0, 255, 0, 128,  0, 255, 0, 255 };
+    static const struct { GLboolean on; GLenum func; GLfloat ref; int left_green, right_green; } steps[] = {
+        { GL_TRUE, GL_GREATER, 0.25f, 1, 1 },
+        { GL_TRUE, GL_GREATER, 0.75f, 0, 1 },
+        { GL_TRUE, GL_LESS, 0.75f, 1, 0 },
+        { GL_FALSE, GL_LESS, 0.75f, 1, 1 },
+        { GL_TRUE, GL_GREATER, 0.75f, 0, 1 },
+    };
+    MGLTestTarget t;
+    unsigned char left[4], right[4];
+    GLMContext c = openCompat(&t);
+    GLuint tex;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    glClearColor(1, 0, 0, 1);
+
+    for (unsigned i = 0; i < sizeof steps / sizeof steps[0]; i++)
+    {
+        glClear(GL_COLOR_BUFFER_BIT);
+        if (steps[i].on)
+            glEnable(GL_ALPHA_TEST);
+        else
+            glDisable(GL_ALPHA_TEST);
+        glAlphaFunc(steps[i].func, steps[i].ref);
+        texturedQuad();
+
+        pixel(&t, 8, 16, left);
+        pixel(&t, 24, 16, right);
+        CHECK_MSG(steps[i].left_green ? IS(left, 0, 255, 0) : IS(left, 255, 0, 0),
+                  "step %u left %d %d %d", i, left[0], left[1], left[2]);
+        CHECK_MSG(steps[i].right_green ? IS(right, 0, 255, 0) : IS(right, 255, 0, 0),
+                  "step %u right %d %d %d", i, right[0], right[1], right[2]);
+    }
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, two_programs_alternate_alpha_refs)
+{
+    static const char *vs = "#version 120\nvoid main() { gl_Position = gl_Vertex; }\n";
+    static const char *fs_green = "#version 120\nvoid main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 0.5); }\n";
+    static const char *fs_blue = "#version 120\nvoid main() { gl_FragColor = vec4(0.0, 0.0, 1.0, 0.5); }\n";
+    // per round, per quarter: the program and its reference
+    static const struct { int blue; GLfloat ref; } rounds[2][4] = {
+        { { 0, 0.25f }, { 1, 0.75f }, { 0, 0.75f }, { 1, 0.25f } },
+        { { 0, 0.75f }, { 1, 0.25f }, { 0, 0.25f }, { 1, 0.75f } },
+    };
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    GLuint prog[2];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog[0] = linkUnits(vs, &fs_green, 1);
+    prog[1] = linkUnits(vs, &fs_blue, 1);
+    CHECK(prog[0] && prog[1]);
+    if (!prog[0] || !prog[1])
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    glClearColor(1, 0, 0, 1);
+    glEnable(GL_ALPHA_TEST);
+
+    for (int r = 0; r < 2; r++)
+    {
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        for (int q = 0; q < 4; q++)
+        {
+            glUseProgram(prog[rounds[r][q].blue]);
+            glAlphaFunc(GL_GREATER, rounds[r][q].ref);
+            glRectf(-1.0f + 0.5f * (GLfloat)q, -1.0f, -0.5f + 0.5f * (GLfloat)q, 1.0f);
+        }
+
+        for (int q = 0; q < 4; q++)
+        {
+            unsigned char p[4];
+            int kept = rounds[r][q].ref < 0.5f;
+
+            pixel(&t, 4 + 8 * q, 16, p);
+            if (!kept)
+                CHECK_MSG(IS(p, 255, 0, 0), "round %d quarter %d dropped, got %d %d %d", r, q, p[0], p[1], p[2]);
+            else if (rounds[r][q].blue)
+                CHECK_MSG(IS(p, 0, 0, 255), "round %d quarter %d blue, got %d %d %d", r, q, p[0], p[1], p[2]);
+            else
+                CHECK_MSG(IS(p, 0, 255, 0), "round %d quarter %d green, got %d %d %d", r, q, p[0], p[1], p[2]);
+        }
+    }
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDisable(GL_ALPHA_TEST);
+    glUseProgram(0);
+    glDeleteProgram(prog[0]);
+    glDeleteProgram(prog[1]);
+    closeCompat(c, &t);
+}
+
+// a GLSL program reading the old built-in matrices
+GPU_TEST(compat_profile, builtin_matrices_follow_a_change_after_an_unchanged_draw)
+{
+    static const char *vs =
+        "#version 120\n"
+        "void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; gl_FrontColor = gl_Color; }\n";
+    static const char *fs = "#version 120\nvoid main() { gl_FragColor = gl_Color; }\n";
+    MGLTestTarget t;
+    unsigned char left[4], right[4];
+    GLMContext c = openCompat(&t);
+    GLuint prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = linkUnits(vs, &fs, 1);
+    CHECK(prog != 0);
+    if (!prog)
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    glUseProgram(prog);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, W, 0, H, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+
+    glColor3f(0, 1, 0);
+    glRectf(0, 0, 16, 32);
+    // nothing changed for this one
+    glRectf(0, 0, 16, 32);
+
+    glTranslatef(16, 0, 0);
+    glColor3f(0, 0, 1);
+    glRectf(0, 0, 16, 32);
+
+    pixel(&t, 8, 16, left);
+    pixel(&t, 24, 16, right);
+    CHECK_MSG(IS(left, 0, 255, 0), "left %d %d %d", left[0], left[1], left[2]);
+    CHECK_MSG(IS(right, 0, 0, 255), "right, translated %d %d %d", right[0], right[1], right[2]);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    closeCompat(c, &t);
+}
+
+// Two programs reading different built-ins, drawn between two modelview moves,
+// one twice. A guard.
+GPU_TEST(compat_profile, two_programs_reading_different_builtins_follow_the_matrices_in_turn)
+{
+    static const char *vs_mvp =
+        "#version 120\n"
+        "void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; gl_FrontColor = gl_Color; }\n";
+    static const char *vs_split =
+        "#version 120\n"
+        "void main() { gl_Position = gl_ProjectionMatrix * (gl_ModelViewMatrix * gl_Vertex); gl_FrontColor = gl_Color; }\n";
+    static const char *fs = "#version 120\nvoid main() { gl_FragColor = gl_Color; }\n";
+    static const struct { int prog; float r, g, b; } draws[] = {
+        { 0, 0, 1, 0 }, { 1, 0, 0, 1 }, { 0, 1, 0, 0 }, { 1, 1, 1, 0 },
+    };
+    MGLTestTarget t;
+    unsigned char px[4];
+    GLMContext c = openCompat(&t);
+    GLuint prog[2];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog[0] = linkUnits(vs_mvp, &fs, 1);
+    prog[1] = linkUnits(vs_split, &fs, 1);
+    CHECK(prog[0] != 0 && prog[1] != 0);
+    if (!prog[0] || !prog[1])
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, W, 0, H, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+
+    // in each column the other program draws white first, then the column's
+    // own twice, the second with nothing changed; then one column on
+    for (int i = 0; i < 4; i++)
+    {
+        glUseProgram(prog[!draws[i].prog]);
+        glColor3f(1, 1, 1);
+        glRectf(0, 0, W / 4, H);
+        glUseProgram(prog[draws[i].prog]);
+        glColor3f(draws[i].r, draws[i].g, draws[i].b);
+        glRectf(0, 0, W / 4, H);
+        glRectf(0, 0, W / 4, H);
+        glTranslatef(W / 4, 0, 0);
+    }
+
+    for (int i = 0; i < 4; i++)
+    {
+        pixel(&t, i * W / 4 + W / 8, H / 2, px);
+        CHECK_MSG(IS(px, (int)draws[i].r * 255, (int)draws[i].g * 255, (int)draws[i].b * 255),
+                  "column %d drew %d %d %d", i, px[0], px[1], px[2]);
+    }
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog[0]);
+    glDeleteProgram(prog[1]);
+    closeCompat(c, &t);
+}
+
+// gl_TextureMatrix: loads, multiplies and pops between draws of one program
+GPU_TEST(compat_profile, texture_matrix_changes_reach_a_glsl_program)
+{
+    static const char *vs =
+        "#version 120\n"
+        "void main() { gl_Position = gl_Vertex; gl_FrontColor = vec4(gl_TextureMatrix[0][3].xyz, 1.0); }\n";
+    static const char *fs = "#version 120\nvoid main() { gl_FragColor = gl_Color; }\n";
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+    GLuint prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = linkUnits(vs, &fs, 1);
+    CHECK(prog != 0);
+    if (!prog)
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    glUseProgram(prog);
+    glMatrixMode(GL_TEXTURE);
+    glLoadIdentity();
+
+    glRectf(-1, -1, 1, 1);
+    glRectf(-1, -1, 1, 1);
+    pixel(&t, 16, 16, p);
+    CHECK_MSG(IS(p, 0, 0, 0), "identity %d %d %d", p[0], p[1], p[2]);
+
+    glTranslatef(0, 1, 0);
+    glRectf(-1, -1, 1, 1);
+    pixel(&t, 16, 16, p);
+    CHECK_MSG(IS(p, 0, 255, 0), "translated %d %d %d", p[0], p[1], p[2]);
+
+    glPushMatrix();
+    glTranslatef(1, -1, 0);
+    glRectf(-1, -1, 1, 1);
+    pixel(&t, 16, 16, p);
+    CHECK_MSG(IS(p, 255, 0, 0), "pushed and translated %d %d %d", p[0], p[1], p[2]);
+
+    glPopMatrix();
+    glRectf(-1, -1, 1, 1);
+    pixel(&t, 16, 16, p);
+    CHECK_MSG(IS(p, 0, 255, 0), "popped %d %d %d", p[0], p[1], p[2]);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    closeCompat(c, &t);
+}
+
+// glDrawPixels and glBitmap borrow unit 0; GL_TEXTURE_BINDING_2D must still
+// name what the active unit holds (§8.1)
+GPU_TEST(compat_profile, raster_operations_leave_the_texture_binding_queries_alone)
+{
+    static const GLubyte rgba[16] = { 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255 };
+    static const GLubyte glyph[2] = { 0xC0, 0xC0 };
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    GLuint tex[2];
+    GLint v = -1;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenTextures(2, tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex[0]);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+
+    glWindowPos2i(2, 2);
+    glDrawPixels(2, 2, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
+    CHECK_MSG((GLuint)v == tex[1], "after glDrawPixels on unit 3 the binding reads %d, want %u", v, tex[1]);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
+    CHECK_MSG((GLuint)v == tex[1], "binding the same texture again reads %d, want %u", v, tex[1]);
+
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glBitmap(2, 2, 0, 0, 0, 0, glyph);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
+    CHECK_MSG((GLuint)v == tex[1], "after glBitmap on unit 3 the binding reads %d, want %u", v, tex[1]);
+
+    glWindowPos2i(8, 8);
+    glCopyPixels(2, 2, 2, 2, GL_COLOR);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
+    CHECK_MSG((GLuint)v == tex[1], "after glCopyPixels on unit 3 the binding reads %d, want %u", v, tex[1]);
+
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
+    CHECK_MSG((GLuint)v == tex[0], "unit 0 reads %d, want %u", v, tex[0]);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDeleteTextures(2, tex);
+    closeCompat(c, &t);
+}
+
+static GLuint compatProgram(const char *vs, const char *fs)
+{
+    const char *src[2] = { vs, fs };
+    const GLenum type[2] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+    GLuint p = glCreateProgram();
+    GLint ok = 0;
+
+    for (int i = 0; i < 2; i++)
+    {
+        GLuint sh = glCreateShader(type[i]);
+
+        glShaderSource(sh, 1, &src[i], NULL);
+        glCompileShader(sh);
+        glAttachShader(p, sh);
+        glDeleteShader(sh);
+    }
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok)
+    {
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+// through a geometry stage MGL adds, for wide lines and for cull distances
+GPU_TEST(compat_profile, front_color_and_tex_coords_pass_through_an_added_geometry_stage)
+{
+    static const char *fs = "#version 120\nvoid main() { gl_FragColor = gl_Color + gl_TexCoord[0]; }\n";
+    static const char *wide_vs =
+        "#version 120\n"
+        "void main() { gl_Position = gl_Vertex; gl_FrontColor = vec4(1, 0, 0, 1); gl_TexCoord[0] = vec4(0, 1, 0, 0); }\n";
+    static const char *cull_vs =
+        "#version 450 compatibility\n"
+        "out float gl_CullDistance[1];\n"
+        "void main() { gl_Position = gl_Vertex; gl_FrontColor = vec4(1, 0, 0, 1); gl_TexCoord[0] = vec4(0, 1, 0, 0);\n"
+        "  gl_CullDistance[0] = 1.0; }\n";
+    MGLTestTarget t;
+    unsigned char in[4];
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    GLuint wide = compatProgram(wide_vs, fs), cull = compatProgram(cull_vs, fs);
+
+    CHECK(wide != 0 && cull != 0);
+
+    glUseProgram(wide);
+    glLineWidth(5.0f);
+    glBegin(GL_LINES);
+    glVertex2f(-1, 0);
+    glVertex2f(1, 0);
+    glEnd();
+    glLineWidth(1.0f);
+    pixel(&t, W / 2, 14, in);
+    CHECK_MSG(IS(in, 255, 255, 0), "wide line: %d %d %d, want yellow", in[0], in[1], in[2]);
+
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(cull);
+    glBegin(GL_TRIANGLES);
+    glVertex2f(-1, -1);
+    glVertex2f(3, -1);
+    glVertex2f(-1, 3);
+    glEnd();
+    pixel(&t, W / 2, H / 2, in);
+    CHECK_MSG(IS(in, 255, 255, 0), "culling program: %d %d %d, want yellow", in[0], in[1], in[2]);
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(wide);
+    glDeleteProgram(cull);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, wide_lines_from_a_vertex_stage_of_two_shader_objects)
+{
+    static const char *vs_main =
+        "#version 120\n"
+        "vec4 place(vec4 v);\n"
+        "void main() { gl_FrontColor = vec4(0, 1, 0, 1); gl_Position = place(gl_Vertex); }\n";
+    static const char *vs_place =
+        "#version 120\n"
+        "vec4 place(vec4 v) { return v; }\n";
+    static const char *fs = "#version 120\nvoid main() { gl_FragColor = gl_Color; }\n";
+    const char *src[3] = { vs_main, vs_place, fs };
+    const GLenum type[3] = { GL_VERTEX_SHADER, GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+    MGLTestTarget t;
+    unsigned char in[4], out[4];
+    GLMContext c = openCompat(&t);
+    GLint ok = 0;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    GLuint prog = glCreateProgram();
+
+    for (int i = 0; i < 3; i++)
+    {
+        GLuint sh = glCreateShader(type[i]);
+
+        glShaderSource(sh, 1, &src[i], NULL);
+        glCompileShader(sh);
+        glAttachShader(prog, sh);
+        glDeleteShader(sh);
+    }
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK(ok);
+
+    if (ok)
+    {
+        glUseProgram(prog);
+        glLineWidth(5.0f);
+        glBegin(GL_LINES);
+        glVertex2f(0, -1);
+        glVertex2f(0, 1);
+        glEnd();
+        glLineWidth(1.0f);
+
+        pixel(&t, 13, H / 2, in);
+        pixel(&t, 19, H / 2, out);
+        CHECK_MSG(IS(in, 0, 255, 0), "column 13: %d %d %d, want green", in[0], in[1], in[2]);
+        CHECK_MSG(IS(out, 0, 0, 0), "column 19: %d %d %d", out[0], out[1], out[2]);
+        CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+        glUseProgram(0);
+    }
+
+    glDeleteProgram(prog);
+    closeCompat(c, &t);
+}
+
+// --- multi-draws: one call to the backend unless the layer rewrites the draws ---
+
+// Four triangles, one a quadrant, every vertex its own colour
+typedef struct {
+    GLfloat x, y;
+    GLubyte c[4];
+} MdVertex;
+
+static const MdVertex MD_TRIS[12] = {
+    { -0.9f, -0.9f, { 255, 0, 0, 255 } },   { -0.1f, -0.9f, { 0, 255, 0, 255 } },   { -0.9f, -0.1f, { 0, 0, 255, 255 } },
+    { 0.1f, -0.9f, { 255, 255, 0, 255 } },  { 0.9f, -0.9f, { 0, 255, 255, 255 } },  { 0.1f, -0.1f, { 255, 0, 255, 255 } },
+    { -0.9f, 0.1f, { 128, 0, 0, 255 } },    { -0.1f, 0.1f, { 0, 128, 0, 255 } },    { -0.9f, 0.9f, { 0, 0, 128, 255 } },
+    { 0.1f, 0.1f, { 255, 128, 0, 255 } },   { 0.9f, 0.1f, { 0, 128, 255, 255 } },   { 0.1f, 0.9f, { 128, 0, 255, 255 } },
+};
+static const GLint MD_FIRST[4] = { 0, 3, 6, 9 };
+static const GLsizei MD_COUNT[4] = { 3, 3, 3, 3 };
+static const GLushort MD_INDEX[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+
+// The vertices in a buffer, through the fixed-function arrays
+static GLuint mdBuffer(const void *data, GLsizeiptr size)
+{
+    GLuint b;
+
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_ARRAY_BUFFER, b);
+    glBufferData(GL_ARRAY_BUFFER, size, data, GL_STATIC_DRAW);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glVertexPointer(2, GL_FLOAT, sizeof(MdVertex), (const void *)offsetof(MdVertex, x));
+    glEnableClientState(GL_COLOR_ARRAY);
+    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(MdVertex), (const void *)offsetof(MdVertex, c));
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    return b;
+}
+
+// The same four index lists in an element buffer: byte offsets
+static GLuint mdIndexBuffer(const void *indices[4])
+{
+    GLuint b;
+
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof MD_INDEX, MD_INDEX, GL_STATIC_DRAW);
+    for (int i = 0; i < 4; i++)
+        indices[i] = (const void *)(uintptr_t)(MD_FIRST[i] * sizeof(GLushort));
+    return b;
+}
+
+// the multi-draw's frame matches its draws made one by one
+static void mdSame(unsigned char *whole, unsigned char *single, const char *what)
+{
+    int lit = 0, differ = 0;
+
+    CHECK(whole != NULL && single != NULL);
+    if (whole && single)
+        for (int i = 0; i < W * H; i++)
+        {
+            lit += single[i * 4] || single[i * 4 + 1] || single[i * 4 + 2];
+            differ += memcmp(whole + i * 4, single + i * 4, 4) != 0;
+        }
+    CHECK_MSG(lit > 0, "%s: the single draws drew nothing", what);
+    CHECK_MSG(differ == 0, "%s: %d of %d pixels differ from the single draws", what, differ, W * H);
+    free(whole);
+    free(single);
+}
+
+static void mdArrays(const MGLTestTarget *t, GLenum mode, const GLint *first, const GLsizei *count, int n,
+                     const char *what)
+{
+    unsigned char *whole, *single;
+
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glMultiDrawArrays(mode, first, count, n);
+    whole = mgl_read_rgba8(t);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    for (int i = 0; i < n; i++)
+        glDrawArrays(mode, first[i], count[i]);
+    single = mgl_read_rgba8(t);
+    mdSame(whole, single, what);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+}
+
+static void mdElements(const MGLTestTarget *t, GLenum mode, const GLsizei *count, const void *const *indices, int n,
+                       const char *what)
+{
+    unsigned char *whole, *single;
+
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glMultiDrawElements(mode, count, GL_UNSIGNED_SHORT, indices, n);
+    whole = mgl_read_rgba8(t);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    for (int i = 0; i < n; i++)
+        glDrawElements(mode, count[i], GL_UNSIGNED_SHORT, indices[i]);
+    single = mgl_read_rgba8(t);
+    mdSame(whole, single, what);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+}
+
+static GLuint mdProgram(const char *vs, const char *fs)
+{
+    GLuint p = glCreateProgram();
+    const char *src[2] = { vs, fs };
+    const GLenum type[2] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+    GLint ok = 0;
+
+    for (int i = 0; i < 2; i++)
+    {
+        GLuint s = glCreateShader(type[i]);
+
+        glShaderSource(s, 1, &src[i], NULL);
+        glCompileShader(s);
+        glAttachShader(p, s);
+        glDeleteShader(s);
+    }
+    glBindAttribLocation(p, 0, "pos");
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    CHECK(ok);
+    return p;
+}
+
+// split into single draws, every one would see gl_DrawID 0; the counters cannot
+// tell the two apart
+GPU_TEST(compat_profile, a_multi_draw_of_a_program_reaches_the_backend_whole)
+{
+    static const char *vs = "#version 460\n"
+                            "layout(location = 0) in vec2 pos;\n"
+                            "out vec4 col;\n"
+                            "void main() {\n"
+                            "    col = vec4(gl_DrawID == 0 || gl_DrawID == 3, gl_DrawID == 1 || gl_DrawID == 3,\n"
+                            "               gl_DrawID == 2 || gl_DrawID == 3, 1.0);\n"
+                            "    gl_Position = vec4(pos, 0.0, 1.0);\n"
+                            "}\n";
+    static const char *fs = "#version 460\n"
+                            "in vec4 col;\n"
+                            "layout(location = 0) out vec4 o;\n"
+                            "void main() { o = col; }\n";
+    static const int at[4][2] = { { 6, 6 }, { 22, 6 }, { 6, 22 }, { 22, 22 } };
+    static const unsigned char want[4][3] = { { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 255, 255, 255 } };
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vao, vbo, ibo, prog;
+    unsigned char p[4];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof MD_TRIS, MD_TRIS, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(MdVertex), (const void *)offsetof(MdVertex, x));
+    ibo = mdIndexBuffer(indices);
+    prog = mdProgram(vs, fs);
+    glUseProgram(prog);
+
+    for (int form = 0; form < 2; form++)
+    {
+        // a fifth draw of no vertices draws nothing
+        static const GLint first[5] = { 0, 3, 6, 9, 0 };
+        static const GLsizei count[5] = { 3, 3, 3, 3, 0 };
+        const void *ix[5] = { indices[0], indices[1], indices[2], indices[3], indices[0] };
+
+        glClear(GL_COLOR_BUFFER_BIT);
+        if (form == 0)
+            glMultiDrawArrays(GL_TRIANGLES, first, count, 5);
+        else
+            glMultiDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, ix, 5);
+
+        for (int d = 0; d < 4; d++)
+        {
+            pixel(&t, at[d][0], at[d][1], p);
+            CHECK_MSG(IS(p, want[d][0], want[d][1], want[d][2]), "%s draw %d: %d %d %d",
+                      form ? "elements" : "arrays", d, p[0], p[1], p[2]);
+        }
+    }
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ibo);
+    glDeleteVertexArrays(1, &vao);
+    closeCompat(c, &t);
+}
+
+// Multi-draws the layer splits because it rewrites each draw, and fixed
+// function ones it does not need to. Fixed function and the alpha test go to
+// the backend whole; those two are guards.
+
+GPU_TEST(compat_profile, a_multi_draw_from_client_arrays_draws_its_draws)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glVertexPointer(2, GL_FLOAT, sizeof(MdVertex), &MD_TRIS[0].x);
+    glEnableClientState(GL_COLOR_ARRAY);
+    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(MdVertex), MD_TRIS[0].c);
+    for (int i = 0; i < 4; i++)
+        indices[i] = MD_INDEX + MD_FIRST[i];
+
+    mdArrays(&t, GL_TRIANGLES, MD_FIRST, MD_COUNT, 4, "client arrays");
+    mdElements(&t, GL_TRIANGLES, MD_COUNT, indices, 4, "client arrays and indices");
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_multi_draw_with_indices_in_client_memory_draws_its_draws)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vbo;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    vbo = mdBuffer(MD_TRIS, sizeof MD_TRIS);
+    for (int i = 0; i < 4; i++)
+        indices[i] = MD_INDEX + MD_FIRST[i];
+
+    mdElements(&t, GL_TRIANGLES, MD_COUNT, indices, 4, "client indices");
+    glDeleteBuffers(1, &vbo);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_multi_draw_of_quads_draws_its_draws)
+{
+    static const GLint first[2] = { 0, 4 };
+    static const GLsizei count[2] = { 4, 4 };
+    MdVertex quads[8];
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[2] = { (const void *)0, (const void *)(4 * sizeof(GLushort)) };
+    GLuint vbo, ibo;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    // the first two triangles' corners and a fourth, as two quads
+    for (int q = 0; q < 2; q++)
+    {
+        quads[q * 4 + 0] = MD_TRIS[q * 3 + 0];
+        quads[q * 4 + 1] = MD_TRIS[q * 3 + 1];
+        quads[q * 4 + 2] = MD_TRIS[q * 3 + 1];
+        quads[q * 4 + 2].y = MD_TRIS[q * 3 + 2].y;
+        quads[q * 4 + 3] = MD_TRIS[q * 3 + 2];
+    }
+    vbo = mdBuffer(quads, sizeof quads);
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof MD_INDEX, MD_INDEX, GL_STATIC_DRAW);
+
+    mdArrays(&t, GL_QUADS, first, count, 2, "quads");
+    mdElements(&t, GL_QUADS, count, indices, 2, "indexed quads");
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ibo);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_multi_draw_through_fixed_function_and_the_alpha_test_draws_its_draws)
+{
+    MdVertex tris[12];
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vbo, ibo;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    // the alpha test cuts each triangle short of its third corner
+    memcpy(tris, MD_TRIS, sizeof tris);
+    for (int i = 2; i < 12; i += 3)
+        tris[i].c[3] = 0;
+    vbo = mdBuffer(tris, sizeof tris);
+    ibo = mdIndexBuffer(indices);
+
+    mdArrays(&t, GL_TRIANGLES, MD_FIRST, MD_COUNT, 4, "fixed function");
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.5f);
+    mdArrays(&t, GL_TRIANGLES, MD_FIRST, MD_COUNT, 4, "alpha test");
+    mdElements(&t, GL_TRIANGLES, MD_COUNT, indices, 4, "alpha test, indexed");
+    glDisable(GL_ALPHA_TEST);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ibo);
+    closeCompat(c, &t);
+}
+
+// Metal takes a flat input from a primitive's first vertex, GL from its last
+GPU_TEST(compat_profile, a_multi_draw_with_a_flat_input_takes_each_triangles_last_vertex)
+{
+    static const char *vs = "#version 460\n"
+                            "layout(location = 0) in vec2 pos;\n"
+                            "layout(location = 1) in vec4 colour;\n"
+                            "flat out vec4 col;\n"
+                            "void main() { col = colour; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *fs = "#version 460\n"
+                            "flat in vec4 col;\n"
+                            "layout(location = 0) out vec4 o;\n"
+                            "void main() { o = col; }\n";
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vao, vbo, ibo, prog;
+    unsigned char p[4];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof MD_TRIS, MD_TRIS, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(MdVertex), (const void *)offsetof(MdVertex, x));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(MdVertex), (const void *)offsetof(MdVertex, c));
+    ibo = mdIndexBuffer(indices);
+    prog = mdProgram(vs, fs);
+    glUseProgram(prog);
+
+    mdArrays(&t, GL_TRIANGLES, MD_FIRST, MD_COUNT, 4, "flat");
+    mdElements(&t, GL_TRIANGLES, MD_COUNT, indices, 4, "flat, indexed");
+
+    // the first triangle's last vertex is blue
+    glClear(GL_COLOR_BUFFER_BIT);
+    glMultiDrawArrays(GL_TRIANGLES, MD_FIRST, MD_COUNT, 4);
+    pixel(&t, 6, 6, p);
+    CHECK_MSG(IS(p, 0, 0, 255), "first triangle %d %d %d", p[0], p[1], p[2]);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ibo);
+    glDeleteVertexArrays(1, &vao);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_multi_draw_in_a_display_list_draws_its_draws)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    unsigned char *listed, *single;
+    GLuint vbo, list;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    vbo = mdBuffer(MD_TRIS, sizeof MD_TRIS);
+    list = glGenLists(1);
+
+    // compiling draws nothing
+    glClear(GL_COLOR_BUFFER_BIT);
+    glNewList(list, GL_COMPILE);
+    glMultiDrawArrays(GL_TRIANGLES, MD_FIRST, MD_COUNT, 4);
+    glEndList();
+    {
+        unsigned char *none = mgl_read_rgba8(&t);
+        int lit = 0;
+
+        for (int i = 0; none && i < W * H * 4; i += 4)
+            lit += none[i] || none[i + 1] || none[i + 2];
+        CHECK_EQ_INT(lit, 0);
+        free(none);
+    }
+
+    glCallList(list);
+    listed = mgl_read_rgba8(&t);
+    glClear(GL_COLOR_BUFFER_BIT);
+    for (int i = 0; i < 4; i++)
+        glDrawArrays(GL_TRIANGLES, MD_FIRST[i], MD_COUNT[i]);
+    single = mgl_read_rgba8(&t);
+    mdSame(listed, single, "display list");
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDeleteLists(list, 1);
+    glDeleteBuffers(1, &vbo);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_multi_draw_with_a_polygon_mode_a_face_draws_its_draws)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    MdVertex tris[12];
+    GLuint vbo, ibo;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    // the second and fourth triangles wound the other way: back faces
+    memcpy(tris, MD_TRIS, sizeof tris);
+    for (int i = 3; i < 12; i += 6)
+    {
+        MdVertex v = tris[i + 1];
+
+        tris[i + 1] = tris[i + 2];
+        tris[i + 2] = v;
+    }
+    vbo = mdBuffer(tris, sizeof tris);
+    ibo = mdIndexBuffer(indices);
+    glPolygonMode(GL_FRONT, GL_LINE);
+    glPolygonMode(GL_BACK, GL_FILL);
+
+    mdArrays(&t, GL_TRIANGLES, MD_FIRST, MD_COUNT, 4, "front lines");
+    mdElements(&t, GL_TRIANGLES, MD_COUNT, indices, 4, "front lines, indexed");
+
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ibo);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_wireframe_multi_draw_leaves_out_the_edges_flagged_off)
+{
+    static GLboolean flags[12];
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    GLuint vbo;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    // every triangle's edge from its second vertex, the diagonal, left out
+    for (int i = 0; i < 12; i++)
+        flags[i] = i % 3 != 1;
+    vbo = mdBuffer(MD_TRIS, sizeof MD_TRIS);
+    glEnableClientState(GL_EDGE_FLAG_ARRAY);
+    glEdgeFlagPointer(0, flags);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+
+    mdArrays(&t, GL_TRIANGLES, MD_FIRST, MD_COUNT, 4, "edge flags");
+
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    glDisableClientState(GL_EDGE_FLAG_ARRAY);
+    glDeleteBuffers(1, &vbo);
+    closeCompat(c, &t);
+}
+
+// A guard: both the layer and the backend drop the restart index from points.
+GPU_TEST(compat_profile, a_multi_draw_of_points_with_restart_draws_its_draws)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vbo, ibo;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    vbo = mdBuffer(MD_TRIS, sizeof MD_TRIS);
+    ibo = mdIndexBuffer(indices);
+    glPointSize(3.0f);
+    glEnable(GL_PRIMITIVE_RESTART);
+    glPrimitiveRestartIndex(4);
+
+    mdElements(&t, GL_POINTS, MD_COUNT, indices, 4, "points with a restart");
+
+    // vertex 4, the restart index, is no point
+    {
+        unsigned char p[4];
+
+        glClear(GL_COLOR_BUFFER_BIT);
+        glMultiDrawElements(GL_POINTS, MD_COUNT, GL_UNSIGNED_SHORT, indices, 4);
+        pixel(&t, 30, 1, p);
+        CHECK_MSG(IS(p, 0, 0, 0), "restart vertex drawn: %d %d %d", p[0], p[1], p[2]);
+        pixel(&t, 1, 1, p);
+        CHECK_MSG(!IS(p, 0, 0, 0), "vertex 0 not drawn");
+    }
+
+    glDisable(GL_PRIMITIVE_RESTART);
+    glPointSize(1.0f);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ibo);
+    closeCompat(c, &t);
+}
+
+// returns the number of pixels that differ from the black clear
+static int mdLit(const MGLTestTarget *t)
+{
+    unsigned char *px = mgl_read_rgba8(t);
+    int lit = 0;
+
+    for (int i = 0; px && i < W * H; i++)
+        lit += px[i * 4] || px[i * 4 + 1] || px[i * 4 + 2];
+    free(px);
+    return lit;
+}
+
+// compatibility 10.7.5; the backend knows nothing of glBegin
+GPU_TEST(compat_profile, a_multi_draw_inside_begin_and_end_is_an_error_and_draws_nothing)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vbo, ibo;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    vbo = mdBuffer(MD_TRIS, sizeof MD_TRIS);
+    ibo = mdIndexBuffer(indices);
+    for (int i = 0; i < 2; i++)
+    {
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBegin(GL_TRIANGLES);
+        if (i)
+            glMultiDrawElements(GL_TRIANGLES, MD_COUNT, GL_UNSIGNED_SHORT, indices, 4);
+        else
+            glMultiDrawArrays(GL_TRIANGLES, MD_FIRST, MD_COUNT, 4);
+        glEnd();
+        CHECK_MSG(glGetError() == GL_INVALID_OPERATION, "%s inside glBegin raised no INVALID_OPERATION",
+                  i ? "glMultiDrawElements" : "glMultiDrawArrays");
+        CHECK_MSG(mdLit(&t) == 0, "%s inside glBegin drew", i ? "glMultiDrawElements" : "glMultiDrawArrays");
+        mgl_drain_errors();
+    }
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &vbo);
+    closeCompat(c, &t);
+}
+
+// compatibility 21.2
+GPU_TEST(compat_profile, a_multi_draw_in_selection_mode_records_a_hit_and_draws_nothing)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vbo, ibo, buf[64];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    vbo = mdBuffer(MD_TRIS, sizeof MD_TRIS);
+    ibo = mdIndexBuffer(indices);
+    for (int i = 0; i < 2; i++)
+    {
+        GLint hits;
+
+        memset(buf, 0, sizeof buf);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glSelectBuffer(64, buf);
+        glRenderMode(GL_SELECT);
+        glInitNames();
+        glPushName(5 + i);
+        if (i)
+            glMultiDrawElements(GL_TRIANGLES, MD_COUNT, GL_UNSIGNED_SHORT, indices, 4);
+        else
+            glMultiDrawArrays(GL_TRIANGLES, MD_FIRST, MD_COUNT, 4);
+        hits = glRenderMode(GL_RENDER);
+        CHECK_MSG(hits == 1 && buf[0] == 1 && buf[3] == (GLuint)(5 + i), "%s: %d hits, name %u, want 1 hit of %d",
+                  i ? "glMultiDrawElements" : "glMultiDrawArrays", hits, buf[3], 5 + i);
+        CHECK_MSG(mdLit(&t) == 0, "%s in selection mode drew", i ? "glMultiDrawElements" : "glMultiDrawArrays");
+    }
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &vbo);
+    closeCompat(c, &t);
+}
+
+// compatibility 21.3. What it returns is not checked: feedback mode returns
+// nothing for any draw (README, "Known limits").
+GPU_TEST(compat_profile, a_multi_draw_in_feedback_mode_draws_nothing)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vbo, ibo;
+    GLfloat fb[64];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    vbo = mdBuffer(MD_TRIS, sizeof MD_TRIS);
+    ibo = mdIndexBuffer(indices);
+    for (int i = 0; i < 2; i++)
+    {
+        glClear(GL_COLOR_BUFFER_BIT);
+        glFeedbackBuffer(64, GL_2D, fb);
+        glRenderMode(GL_FEEDBACK);
+        if (i)
+            glMultiDrawElements(GL_TRIANGLES, MD_COUNT, GL_UNSIGNED_SHORT, indices, 4);
+        else
+            glMultiDrawArrays(GL_TRIANGLES, MD_FIRST, MD_COUNT, 4);
+        glRenderMode(GL_RENDER);
+        CHECK_MSG(mdLit(&t) == 0, "%s in feedback mode drew", i ? "glMultiDrawElements" : "glMultiDrawArrays");
+    }
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &vbo);
+    closeCompat(c, &t);
+}
+
+// GL 4.6 compatibility 8.14.1, eq. 8.9: the LOD is biased by the texture's
+// TEXTURE_LOD_BIAS plus the unit's (glTexEnv), clamped together, for every
+// lookup, GLSL or fixed function.
+
+// 8x8 red, 4x4 green, 2x2 blue, 1x1 white
+static GLuint biasLevels(void)
+{
+    static GLubyte lv[4][64 * 4];
+    static const GLubyte rgb[4][3] = { { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 255, 255, 255 } };
+    GLuint tex;
+
+    for (int l = 0; l < 4; l++)
+        for (int i = 0; i < 64; i++)
+        {
+            memcpy(&lv[l][i * 4], rgb[l], 3);
+            lv[l][i * 4 + 3] = 255;
+        }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    for (int l = 0; l < 4; l++)
+        glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA8, 8 >> l, 8 >> l, 0, GL_RGBA, GL_UNSIGNED_BYTE, lv[l]);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    return tex;
+}
+
+// pixels slot * 8 to slot * 8 + 7 across, 0 to 7 up, a texel a pixel
+static void biasQuad(int slot)
+{
+    GLfloat x0 = slot * 8 / (GLfloat)W * 2 - 1, x1 = (slot + 1) * 8 / (GLfloat)W * 2 - 1;
+    GLfloat y0 = -1, y1 = 8 / (GLfloat)H * 2 - 1;
+
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 0); glVertex2f(x0, y0);
+    glTexCoord2f(1, 0); glVertex2f(x1, y0);
+    glTexCoord2f(1, 1); glVertex2f(x1, y1);
+    glTexCoord2f(0, 1); glVertex2f(x0, y1);
+    glEnd();
+}
+
+// unit bias 1, 0, 1, then 1 with a texture bias of 1, drawn in one pass:
+// levels 1, 0, 1 and 2
+static void unitBiasCheck(const MGLTestTarget *t, const char *what)
+{
+    static const unsigned char want[4][3] = { { 0, 255, 0 }, { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 } };
+    unsigned char *px = mgl_read_rgba8(t), got[4];
+
+    for (int i = 0; i < 4; i++)
+    {
+        memset(got, 0, sizeof got);
+        if (px)
+            mgl_pixel_at(px, t, i * 8 + 3, 3, got);
+        CHECK_MSG(IS(got, want[i][0], want[i][1], want[i][2]), "%s, draw %d read %d %d %d, want %d %d %d", what, i,
+                  got[0], got[1], got[2], want[i][0], want[i][1], want[i][2]);
+    }
+    free(px);
+}
+
+GPU_TEST(compat_profile, the_unit_lod_bias_applies_to_glsl_programs)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    static const char *vs =
+        "#version 120\n"
+        "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = gl_MultiTexCoord0; }\n";
+    static const char *fs =
+        "#version 120\n"
+        "uniform sampler2D tex;\n"
+        "void main() { gl_FragColor = texture2D(tex, gl_TexCoord[0].xy); }\n";
+    char log[1024] = "";
+    GLuint tex, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof(log));
+    CHECK_MSG(prog != 0, "build: %s", log);
+    if (!prog)
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    tex = biasLevels();
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+    for (int i = 0; i < 4; i++)
+    {
+        static const GLfloat unit[4] = { 1, 0, 1, 1 };
+
+        glTexEnvf(GL_TEXTURE_FILTER_CONTROL, GL_TEXTURE_LOD_BIAS, unit[i]);
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, i == 3 ? 1.0f : 0.0f);
+        biasQuad(i);
+    }
+    unitBiasCheck(&t, "GLSL program");
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, the_unit_lod_bias_applies_once_in_fixed_function)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    GLuint tex;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    tex = biasLevels();
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    for (int i = 0; i < 4; i++)
+    {
+        static const GLfloat unit[4] = { 1, 0, 1, 1 };
+
+        glTexEnvf(GL_TEXTURE_FILTER_CONTROL, GL_TEXTURE_LOD_BIAS, unit[i]);
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, i == 3 ? 1.0f : 0.0f);
+        biasQuad(i);
+    }
+    unitBiasCheck(&t, "fixed function");
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+// A program drawing wide lines goes through a twin with a geometry stage,
+// whose fragment stage must take the wrapper when needed: clamp to edge, a
+// border Metal cannot hold, clamp to edge, in one pass.
+GPU_TEST(compat_profile, wide_lines_take_the_texture_wrapper_when_needed)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    static const char *vs =
+        "#version 120\n"
+        "void main() { gl_Position = gl_Vertex; }\n";
+    static const char *fs =
+        "#version 120\n"
+        "uniform sampler2D tex;\n"
+        "void main() { gl_FragColor = texture2DLod(tex, vec2(2.5), 0.0); }\n";
+    static const GLfloat border[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+    char log[1024] = "";
+    unsigned char *px, got[3][4];
+    GLuint tex, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof(log));
+    CHECK_MSG(prog != 0, "build: %s", log);
+    if (!prog)
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    tex = biasLevels();
+    glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+    glLineWidth(5.0f);
+    for (int i = 0; i < 3; i++)
+    {
+        GLfloat y = (4 + i * 10) / (GLfloat)H * 2 - 1;
+        GLenum wrap = i == 1 ? GL_CLAMP_TO_BORDER : GL_CLAMP_TO_EDGE;
+
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+        glBegin(GL_LINES);
+        glVertex2f(-1, y);
+        glVertex2f(1, y);
+        glEnd();
+    }
+    glLineWidth(1.0f);
+
+    px = mgl_read_rgba8(&t);
+    for (int i = 0; i < 3; i++)
+    {
+        memset(got[i], 0, 4);
+        if (px)
+            mgl_pixel_at(px, &t, W / 2, 4 + i * 10 + 1, got[i]);
+    }
+    free(px);
+
+    CHECK_MSG(IS(got[0], 255, 0, 0), "first line, clamped to the edge, read %d %d %d", got[0][0], got[0][1], got[0][2]);
+    CHECK_MSG(IS(got[1], 64, 128, 191), "second line, clamped to the border, read %d %d %d",
+              got[1][0], got[1][1], got[1][2]);
+    CHECK_MSG(IS(got[2], 255, 0, 0), "third line, clamped to the edge, read %d %d %d", got[2][0], got[2][1], got[2][2]);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+// GL 4.6 compatibility 6.1 and 4.2.2: glBindBuffer and glBeginQuery take an
+// unused name. Samplers, pipelines and transform feedback objects still refuse
+// one. Component counts are still taken as internal formats.
+GPU_TEST(compat_profile, compat_context_binds_names_it_never_generated)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    // the context's tables are its own, and grow to the largest name bound
+    const GLuint never = 800;
+    unsigned char px[16] = {0};
+    GLuint tex = 0;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    mgl_drain_errors();
+    glBindBuffer(GL_ARRAY_BUFFER, never);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_EQ_INT(glIsBuffer(never), GL_TRUE);
+    glBufferData(GL_ARRAY_BUFFER, 16, NULL, GL_STATIC_DRAW);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    glBeginQuery(GL_SAMPLES_PASSED, never + 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glEndQuery(GL_SAMPLES_PASSED);
+    CHECK_EQ_INT(glIsQuery(never + 1), GL_TRUE);
+    glQueryCounter(never + 2, GL_TIMESTAMP);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindSampler(0, never + 3);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glBindProgramPipeline(never + 4);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, never + 5);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    for (GLint n = 1; n <= 4; n++)
+    {
+        glTexImage2D(GL_TEXTURE_2D, 0, n, 1, 1, 0, GL_RED, GL_UNSIGNED_BYTE, px);
+        GLenum e = mgl_drain_errors();
+        CHECK_MSG(e == GL_NO_ERROR, "internal format %d: 0x%x", n, e);
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDeleteTextures(1, &tex);
+
+    GLuint names[3] = { never, never + 1, never + 2 };
+
+    glDeleteBuffers(1, &names[0]);
+    glDeleteQueries(2, &names[1]);
+    closeCompat(c, &t);
+}
+
+// --- fixed-function flat shading: the provoking vertex (compatibility 13.6) ---
+
+// One shape per mode, and per primitive a pixel inside it with the vertex
+// Table 13.2 makes provoking under each convention (counted from 0). Quads
+// always follow the last-vertex rule, a polygon takes its first.
+typedef struct {
+    int x, y, first, last;
+} FlatPrim;
+
+typedef struct {
+    GLenum mode;
+    const char *name;
+    int n;
+    GLfloat v[10][2];
+    int prims;
+    FlatPrim p[4];
+} FlatShape;
+
+static const FlatShape FLAT_SHAPES[] = {
+    { GL_TRIANGLES, "triangles", 6, { { 2, 2 }, { 14, 2 }, { 2, 14 }, { 18, 18 }, { 30, 18 }, { 18, 30 } },
+      2, { { 6, 6, 0, 2 }, { 22, 22, 3, 5 } } },
+    { GL_TRIANGLE_STRIP, "a triangle strip", 5, { { 2, 4 }, { 2, 28 }, { 14, 4 }, { 14, 28 }, { 26, 4 } },
+      3, { { 6, 12, 0, 2 }, { 10, 20, 1, 3 }, { 18, 12, 2, 4 } } },
+    { GL_TRIANGLE_FAN, "a triangle fan", 5, { { 16, 2 }, { 2, 20 }, { 10, 30 }, { 22, 30 }, { 30, 20 } },
+      3, { { 9, 17, 1, 2 }, { 16, 20, 2, 3 }, { 22, 17, 3, 4 } } },
+    { GL_QUADS, "quads", 8,
+      { { 2, 2 }, { 14, 2 }, { 14, 14 }, { 2, 14 }, { 18, 18 }, { 30, 18 }, { 30, 30 }, { 18, 30 } },
+      2, { { 8, 8, 3, 3 }, { 24, 24, 7, 7 } } },
+    { GL_QUAD_STRIP, "a quad strip", 6, { { 2, 2 }, { 2, 30 }, { 14, 2 }, { 14, 30 }, { 28, 2 }, { 28, 30 } },
+      2, { { 8, 16, 3, 3 }, { 21, 16, 5, 5 } } },
+    { GL_POLYGON, "a polygon", 5, { { 16, 2 }, { 30, 12 }, { 24, 30 }, { 8, 30 }, { 2, 12 } },
+      1, { { 16, 17, 0, 0 } } },
+    { GL_LINES, "lines", 4, { { 2.5f, 8.5f }, { 29.5f, 8.5f }, { 2.5f, 24.5f }, { 29.5f, 24.5f } },
+      2, { { 15, 8, 0, 1 }, { 15, 24, 2, 3 } } },
+    { GL_LINE_STRIP, "a line strip", 3, { { 4.5f, 6.5f }, { 27.5f, 6.5f }, { 27.5f, 27.5f } },
+      2, { { 15, 6, 0, 1 }, { 27, 16, 1, 2 } } },
+    { GL_LINE_LOOP, "a line loop", 4, { { 4.5f, 4.5f }, { 27.5f, 4.5f }, { 27.5f, 27.5f }, { 4.5f, 27.5f } },
+      4, { { 15, 4, 0, 1 }, { 27, 15, 1, 2 }, { 15, 27, 2, 3 }, { 4, 15, 3, 0 } } },
+};
+
+static void flatColour(int k, GLubyte c[4])
+{
+    c[0] = (GLubyte)(20 + 25 * k);
+    c[1] = (GLubyte)(230 - 20 * k);
+    c[2] = (GLubyte)(60 + 17 * k);
+    c[3] = 255;
+}
+
+// how: 0 glDrawArrays from a buffer, 1 glDrawElements with an element buffer,
+// 2 glMultiDrawArrays, 3 glBegin and glEnd
+static void flatDraw(const FlatShape *s, int how)
+{
+    MdVertex v[10];
+    GLushort ix[10];
+    GLuint vbo, ibo;
+    const GLint first = 0;
+    const GLsizei count = s->n;
+
+    for (int k = 0; k < s->n; k++)
+    {
+        v[k].x = s->v[k][0] / (W / 2) - 1.0f;
+        v[k].y = s->v[k][1] / (H / 2) - 1.0f;
+        flatColour(k, v[k].c);
+        ix[k] = (GLushort)k;
+    }
+
+    if (how == 3)
+    {
+        glBegin(s->mode);
+        for (int k = 0; k < s->n; k++)
+        {
+            glColor4ub(v[k].c[0], v[k].c[1], v[k].c[2], v[k].c[3]);
+            glVertex2f(v[k].x, v[k].y);
+        }
+        glEnd();
+        return;
+    }
+
+    vbo = mdBuffer(v, (GLsizeiptr)(sizeof v[0] * (size_t)s->n));
+    if (how == 1)
+    {
+        glGenBuffers(1, &ibo);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(sizeof ix[0] * (size_t)s->n), ix, GL_STATIC_DRAW);
+        glDrawElements(s->mode, s->n, GL_UNSIGNED_SHORT, NULL);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        glDeleteBuffers(1, &ibo);
+    }
+    else if (how == 2)
+        glMultiDrawArrays(s->mode, &first, &count, 1);
+    else
+        glDrawArrays(s->mode, 0, s->n);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDeleteBuffers(1, &vbo);
+}
+
+// GL_FLAT uses the provoking vertex: the last by default, the first after
+// glProvokingVertex (Table 13.2). Metal takes the first, so vertices get reordered.
+GPU_TEST(compat_profile, fixed_function_flat_shading_takes_each_primitives_provoking_vertex)
+{
+    static const char *path[4] = { "glDrawArrays", "glDrawElements", "glMultiDrawArrays", "glBegin" };
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glShadeModel(GL_FLAT);
+    for (int conv = 0; conv < 2; conv++)
+    {
+        glProvokingVertex(conv ? GL_FIRST_VERTEX_CONVENTION : GL_LAST_VERTEX_CONVENTION);
+        for (size_t m = 0; m < sizeof FLAT_SHAPES / sizeof FLAT_SHAPES[0]; m++)
+        {
+            const FlatShape *s = &FLAT_SHAPES[m];
+
+            for (int how = 0; how < 4; how++)
+            {
+                unsigned char *px;
+
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                flatDraw(s, how);
+                px = mgl_read_rgba8(&t);
+                for (int i = 0; px && i < s->prims; i++)
+                {
+                    const FlatPrim *p = &s->p[i];
+                    int want = conv ? p->first : p->last;
+                    GLubyte w[4];
+                    unsigned char got[4];
+
+                    flatColour(want, w);
+                    mgl_pixel_at(px, &t, p->x, p->y, got);
+                    CHECK_MSG(abs(got[0] - w[0]) <= 2 && abs(got[1] - w[1]) <= 2 && abs(got[2] - w[2]) <= 2,
+                              "%s, %s convention, %s: primitive %d is %d,%d,%d, want vertex %d's %d,%d,%d",
+                              s->name, conv ? "first" : "last", path[how], i, got[0], got[1], got[2], want,
+                              w[0], w[1], w[2]);
+                }
+                free(px);
+            }
+        }
+    }
+    glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+    glShadeModel(GL_SMOOTH);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}
+
+// glEnd already hands quads, strips, polygons and fans over in provoking order;
+// they must not be reordered again.
+GPU_TEST(compat_profile, a_programs_flat_input_takes_each_primitives_provoking_vertex)
+{
+    static const char *vs =
+        "#version 330 compatibility\n"
+        "flat out vec4 c;\n"
+        "void main() { c = gl_Color; gl_Position = gl_Vertex; }\n";
+    static const char *fs =
+        "#version 330 compatibility\n"
+        "flat in vec4 c;\n"
+        "out vec4 o;\n"
+        "void main() { o = c; }\n";
+    static const char *path[4] = { "glDrawArrays", "glDrawElements", "glMultiDrawArrays", "glBegin" };
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    char log[2048] = "";
+    GLuint prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    if (!prog)
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    glUseProgram(prog);
+    for (int conv = 0; conv < 2; conv++)
+    {
+        glProvokingVertex(conv ? GL_FIRST_VERTEX_CONVENTION : GL_LAST_VERTEX_CONVENTION);
+        for (size_t m = 0; m < sizeof FLAT_SHAPES / sizeof FLAT_SHAPES[0]; m++)
+        {
+            const FlatShape *s = &FLAT_SHAPES[m];
+
+            for (int how = 0; how < 4; how++)
+            {
+                unsigned char *px;
+
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                flatDraw(s, how);
+                px = mgl_read_rgba8(&t);
+                for (int i = 0; px && i < s->prims; i++)
+                {
+                    const FlatPrim *p = &s->p[i];
+                    int want = conv ? p->first : p->last;
+                    GLubyte w[4];
+                    unsigned char got[4];
+
+                    flatColour(want, w);
+                    mgl_pixel_at(px, &t, p->x, p->y, got);
+                    CHECK_MSG(abs(got[0] - w[0]) <= 2 && abs(got[1] - w[1]) <= 2 && abs(got[2] - w[2]) <= 2,
+                              "%s, %s convention, %s: primitive %d is %d,%d,%d, want vertex %d's %d,%d,%d",
+                              s->name, conv ? "first" : "last", path[how], i, got[0], got[1], got[2], want,
+                              w[0], w[1], w[2]);
+                }
+                free(px);
+            }
+        }
+    }
+    glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}
+
+// QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION is FALSE (13.6)
+GPU_TEST(compat_profile, quads_say_they_do_not_follow_the_provoking_vertex_convention)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    GLboolean follows = GL_TRUE;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGetBooleanv(GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION, &follows);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    CHECK_EQ_INT(follows, GL_FALSE);
+    closeCompat(c, &t);
+}
+
+// A GL_ALPHA texture uploaded with GL_UNPACK_ROW_BYTES_APPLE, as Core Animation
+// sends its glyph masks: two rows of 2 texels, each row 4 bytes apart.
+GPU_TEST(compat_profile, alpha_texture_with_apple_row_bytes)
+{
+    static const GLubyte rows[8] = { 64, 192, 9, 9,  64, 192, 9, 9 };
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    unsigned char px[4][4];
+    GLint got = 0;
+    GLuint tex;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(0x8A16, 4); // GL_UNPACK_ROW_BYTES_APPLE
+    glGetIntegerv(0x8A16, &got);
+    CHECK_EQ_INT(4, got);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, 2, 2, 0, GL_ALPHA, GL_UNSIGNED_BYTE, rows);
+    glPixelStorei(0x8A16, 0);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    // white times the texel's alpha, blended over black
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor3f(1, 1, 1);
+    texturedQuad();
+
+    pixel(&t, 4, 4, px[0]);
+    pixel(&t, 28, 4, px[1]);
+    pixel(&t, 4, 28, px[2]);
+    pixel(&t, 28, 28, px[3]);
+    for (int i = 0; i < 4; i++)
+    {
+        int want = (i & 1) ? 192 : 64;
+        CHECK_MSG(IS(px[i], want, want, want), "corner %d: %d %d %d, want %d", i, px[i][0], px[i][1], px[i][2], want);
+    }
+
+    glDisable(GL_BLEND);
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &tex);
     closeCompat(c, &t);
 }
 
@@ -2039,3 +4850,4 @@ GPU_TEST(compat_profile, arb_vertex_and_fragment_programs)
     CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
     closeCompat(c, &t);
 }
+#endif /* MGL_NO_COMPAT_PROFILE */

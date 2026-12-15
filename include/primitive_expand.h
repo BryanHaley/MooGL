@@ -60,11 +60,11 @@ void               primitive_expander_free(PrimitiveExpander *exp);
  * expander and remains valid until the next expand call on the same
  * expander, or until the expander is freed.  Do not free it yourself.
  *
- * When `mtlType` is 0 and `indices` is NULL, the mode was GL_PATCHES
- * with no tessellation shader; the caller must raise GL_INVALID_OPERATION
- * and must not issue a draw.
+ * When `refused` is set (GL_PATCHES without tessellation, or the expansion
+ * failed), the caller must raise GL_INVALID_OPERATION and not draw.
  */
 typedef struct {
+    bool        refused;
     unsigned    mtlType;      /* PEX_MTL* value                       */
     const void *indices;      /* owned by the expander                */
     GLsizei     indexCount;   /* number of indices                    */
@@ -104,5 +104,12 @@ PrimitiveExpansion primitive_expand_elements(PrimitiveExpander *exp,
 bool primitive_mode_needs_expand(GLenum mode);
 // count indices of type from offset into the bound element buffer
 bool primitive_mode_needs_expand_ctx(GLMContext ctx, GLenum mode, GLsizei count, GLenum type, size_t offset);
+bool primitive_wants_provoking_order(GLMContext ctx, GLenum mode);
+bool primitive_gs_wants_provoking_order(GLMContext ctx);
+bool primitive_buffer_holds_restart(GLMContext ctx, GLenum type);
+bool primitive_list_holds_restart(GLMContext ctx, GLsizei count, GLenum type, size_t offset);
+// n indices of a GL_TRIANGLES or GL_LINES list, each primitive turned to start
+// at its last vertex; size is the bytes per index
+void primitive_lead_last(GLenum mode, size_t size, const void *src, void *dst, size_t n);
 
 #endif /* primitive_expand_h */

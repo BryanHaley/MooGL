@@ -41,7 +41,7 @@
 extern Program *findProgram(GLMContext ctx, GLuint program);
 GLuint mglCreateProgram(GLMContext ctx);
 void mglDeleteProgram(GLMContext ctx, GLuint program);
-void mglLinkProgram(GLMContext ctx, GLuint program);
+void mglLinkOwnProgram(GLMContext ctx, GLuint program);
 void mglAttachShader(GLMContext ctx, GLuint program, GLuint shader);
 GLuint mglCreateShader(GLMContext ctx, GLenum type);
 void mglDeleteShader(GLMContext ctx, GLuint shader);
@@ -324,7 +324,7 @@ enum {
 
 enum {
     FG_ENV = 0,             // per unit: env colour
-    FG_SCALE = 8,           // per unit: (lod bias, rgb scale, alpha scale)
+    FG_SCALE = 8,           // per unit: (unused, rgb scale, alpha scale)
     FG_FOG_COLOR = 16,
     FG_FOG = 17,            // density, start, end, scale
     FG_COUNT = 18,
@@ -719,13 +719,13 @@ static char *fragmentShader(const FFKey *k)
         switch (uk->target)
         {
             case T_CUBE:
-                add(&b, "    vec4 t%d = texture(mgl_Texture%d, c%d.xyz, mgl_FFFrag[%d].x);\n", u, u, u, FG_SCALE + u);
+                add(&b, "    vec4 t%d = texture(mgl_Texture%d, c%d.xyz);\n", u, u, u);
                 break;
             case T_RECT:
                 add(&b, "    vec4 t%d = textureProj(mgl_Texture%d, c%d);\n", u, u, u);
                 break;
             default:
-                add(&b, "    vec4 t%d = textureProj(mgl_Texture%d, c%d, mgl_FFFrag[%d].x);\n", u, u, u, FG_SCALE + u);
+                add(&b, "    vec4 t%d = textureProj(mgl_Texture%d, c%d);\n", u, u, u);
                 break;
         }
     }
@@ -785,7 +785,7 @@ static MGLFFProgram *buildProgram(GLMContext ctx, const FFKey *k)
     p = mglCreateProgram(ctx);
     mglAttachShader(ctx, p, v);
     mglAttachShader(ctx, p, f);
-    mglLinkProgram(ctx, p);
+    mglLinkOwnProgram(ctx, p);
     mglDeleteShader(ctx, v);
     mglDeleteShader(ctx, f);
 
@@ -980,14 +980,44 @@ static const Builtin builtins[] = {
 typedef struct {
     GLint loc;
     short builtin, index;
-    GLfloat last[16];
-    bool written;
 } CacheEntry;
 
+// Worked out at the first draw and never changed after; any context drawing
+// the program reads it, so it's put in place whole (mglCompatWriteBuiltins).
 struct MGLBuiltinCache_t {
     CacheEntry *e;
     int n;
+    // only when every entry lives in the context's storage may a write be skipped
+    // against the context's last value; one without a driver id is in the
+    // program's storage, which another context may have written
+    bool all_own;
 };
+
+// What a context last wrote of each built-in into its own driver storage
+// (driver_ids), shared by every program it draws. Allocated at the first
+// draw that writes one (ctx->compat_written).
+#define MGL_BUILTIN_ELEMENTS 8
+_Static_assert(MGL_COMPAT_UNITS <= MGL_BUILTIN_ELEMENTS && MGL_COMPAT_LIGHTS <= MGL_BUILTIN_ELEMENTS &&
+               MGL_COMPAT_PLANES <= MGL_BUILTIN_ELEMENTS, "a built-in array is longer than its slots");
+
+typedef struct {
+    GLfloat last[16];
+    bool written;
+} WrittenBuiltin;
+
+// Per recently drawn program: whether every entry was written since the
+// inputs last changed.
+#define MGL_SETTLED_PROGRAMS 16
+
+typedef struct {
+    // what every value() input was, and a count moved on when one changes
+    GLuint compat_id, matrix_serial, values_serial, epoch;
+    GLfloat point_size;
+    GLuint clip_on; // which clip planes are enabled (mgl_ClipUse)
+    // programs (by link_serial) whose entries all matched value() at that epoch
+    GLuint settled_link[MGL_SETTLED_PROGRAMS], settled_epoch[MGL_SETTLED_PROGRAMS];
+    WrittenBuiltin slot[];
+} WrittenBuiltins;
 
 static void transpose4(const GLfloat *m, GLfloat *t)
 {
@@ -1129,6 +1159,7 @@ static struct MGLBuiltinCache_t *buildCache(GLMContext ctx, Program *prog)
     if (cache == NULL)
         return NULL;
 
+    cache->all_own = prog->driver_ids != NULL;
     ctx->error_suppress++;
 
     for (int b = 0; b < NUM_BUILTINS; b++)
@@ -1146,7 +1177,8 @@ static struct MGLBuiltinCache_t *buildCache(GLMContext ctx, Program *prog)
             else
                 snprintf(name, sizeof(name), "%s", builtins[b].name);
 
-            loc = mglGetUniformLocation(ctx, prog->name, name);
+            // after a failed relink the kept executable's matrices still need writing
+            loc = mglUniformLocationOf(prog, name);
 
             if (loc < 0)
                 continue;
@@ -1165,12 +1197,57 @@ static struct MGLBuiltinCache_t *buildCache(GLMContext ctx, Program *prog)
             cache->e[cache->n].builtin = (short)b;
             cache->e[cache->n].index = (short)i;
             cache->n++;
+            if (prog->driver_ids == NULL || loc >= MAX_UNIFORM_LOCATIONS || prog->driver_ids[loc] == 0)
+                cache->all_own = false;
         }
     }
     ctx->error_suppress--;
     STATE(error) = err;
 
     return cache;
+}
+
+// Only the built-ins the program declares are looked up by name; looking up
+// all of them costs every link noticeably.
+static bool declaresVariable(Program *prog, const char *var, size_t n)
+{
+    for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++)
+    {
+        SpirvResourceList *list = &prog->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
+
+        for (GLuint i = 0; i < list->count; i++)
+        {
+            const char *name = list->list[i].name;
+
+            if (name && !strncmp(name, var, n) && (name[n] == 0 || name[n] == '[' || name[n] == '.'))
+                return true;
+        }
+    }
+
+    return false;
+}
+
+void mglCompatMarkBuiltins(Program *prog, void (*mark)(Program *, GLint))
+{
+    for (int b = 0; b < NUM_BUILTINS; b++)
+    {
+        int count = builtins[b].count ? builtins[b].count : 1;
+
+        if (!declaresVariable(prog, builtins[b].name, strcspn(builtins[b].name, "[.")))
+            continue;
+
+        for (int i = 0; i < count; i++)
+        {
+            char name[96];
+
+            if (builtins[b].count)
+                snprintf(name, sizeof(name), builtins[b].name, i);
+            else
+                snprintf(name, sizeof(name), "%s", builtins[b].name);
+
+            mark(prog, mglUniformLocationOf(prog, name));
+        }
+    }
 }
 
 void mglCompatForgetBuiltins(Program *prog)
@@ -1251,7 +1328,8 @@ static void ffValues(GLMContext ctx, GLfloat *mat, GLfloat *normal, GLfloat *vec
         memcpy(g + 16, C->tex[u].eye_plane, 64);
 
         memcpy(frag + (FG_ENV + u) * 4, C->tex[u].color, 16);
-        frag[(FG_SCALE + u) * 4 + 0] = C->tex[u].lod_bias;
+        // the unit's LOD bias reaches the lookup through the texture parameters
+        frag[(FG_SCALE + u) * 4 + 0] = 0.0f;
         frag[(FG_SCALE + u) * 4 + 1] = C->tex[u].rgb_scale;
         frag[(FG_SCALE + u) * 4 + 2] = C->tex[u].alpha_scale;
         frag[(FG_SCALE + u) * 4 + 3] = 1.0f;
@@ -1307,6 +1385,8 @@ static void writeFF(GLMContext ctx, MGLFFProgram *ff)
     ff->written = true;
 }
 
+void mglWriteProgramUniformFloats(GLMContext ctx, Program *pptr, GLint location, const GLfloat *v, int cols, int rows);
+
 void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
 {
     struct MGLBuiltinCache_t *cache;
@@ -1324,38 +1404,103 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
         }
     }
 
-    if (prog->compat_cache == NULL)
-        prog->compat_cache = buildCache(ctx, prog);
+    // another context may be making it at the same time; the first one put in
+    // place wins
+    cache = (struct MGLBuiltinCache_t *)__atomic_load_n(&prog->compat_cache, __ATOMIC_ACQUIRE);
+    if (cache == NULL)
+    {
+        void *made = buildCache(ctx, prog), *none = NULL;
 
-    cache = (struct MGLBuiltinCache_t *)prog->compat_cache;
+        if (made && !__atomic_compare_exchange_n(&prog->compat_cache, &none, made, false,
+                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        {
+            free(((struct MGLBuiltinCache_t *)made)->e);
+            free(made);
+        }
+
+        cache = (struct MGLBuiltinCache_t *)__atomic_load_n(&prog->compat_cache, __ATOMIC_ACQUIRE);
+    }
+
     if (cache == NULL || cache->n == 0)
         return;
 
+    WrittenBuiltins *w = (WrittenBuiltins *)ctx->compat_written;
+
+    if (w == NULL)
+    {
+        w = (WrittenBuiltins *)calloc(1, sizeof(WrittenBuiltins) +
+                                         (size_t)NUM_BUILTINS * MGL_BUILTIN_ELEMENTS * sizeof(WrittenBuiltin));
+        if (w == NULL)
+            return;
+        ctx->compat_written = w;
+    }
+
+    // without driver storage for every entry, some values are in the program's
+    // storage, which another context may have written, so write them all
+    bool own = cache->all_own;
+
+    // value() reads only the matrices (matrix_serial), the fixed-function state
+    // (values_serial), the point size and which clip planes are enabled
+    {
+        GLfloat ps = STATE_VAR(point_size);
+        GLuint clip_on = 0;
+
+        for (int i = 0; i < MGL_COMPAT_PLANES; i++)
+            clip_on |= (GLuint)ctx->state.caps.clip_distances[i] << i;
+
+        GLuint h = prog->link_serial % MGL_SETTLED_PROGRAMS;
+
+        if (w->epoch == 0 || w->compat_id != C->id || w->matrix_serial != C->matrix_serial ||
+            w->values_serial != C->values_serial || memcmp(&w->point_size, &ps, sizeof ps) ||
+            w->clip_on != clip_on)
+        {
+            w->epoch++;
+            w->compat_id = C->id;
+            w->matrix_serial = C->matrix_serial;
+            w->values_serial = C->values_serial;
+            w->point_size = ps;
+            w->clip_on = clip_on;
+        }
+        else if (own && w->settled_link[h] == prog->link_serial && w->settled_epoch[h] == w->epoch)
+            return;
+
+        if (own)
+        {
+            w->settled_link[h] = prog->link_serial;
+            w->settled_epoch[h] = w->epoch;
+        }
+    }
+
     ctx->error_suppress++;
+    ctx->uniform_kept_write++;
 
     for (int i = 0; i < cache->n; i++)
     {
         CacheEntry *e = &cache->e[i];
         const Builtin *b = &builtins[e->builtin];
+        WrittenBuiltin *wb = &w->slot[e->builtin * MGL_BUILTIN_ELEMENTS + e->index];
         GLfloat v[16];
         int n = value(ctx, b->what, e->index, v);
 
-        if (n == 0 || (e->written && !memcmp(e->last, v, (size_t)n * sizeof(GLfloat))))
+        if (n == 0 || (own && wb->written && !memcmp(wb->last, v, (size_t)n * sizeof(GLfloat))))
             continue;
 
+        // into prog, not by name: a name would reach the struct a relink in another
+        // context put in its place
         switch (b->kind)
         {
-            case K_MAT4: mglProgramUniformMatrix4fv(ctx, prog->name, e->loc, 1, GL_FALSE, v); break;
-            case K_MAT3: mglProgramUniformMatrix3fv(ctx, prog->name, e->loc, 1, GL_FALSE, v); break;
-            case K_VEC4: mglProgramUniform4fv(ctx, prog->name, e->loc, 1, v); break;
-            case K_VEC3: mglProgramUniform3fv(ctx, prog->name, e->loc, 1, v); break;
-            default: mglProgramUniform1fv(ctx, prog->name, e->loc, 1, v); break;
+            case K_MAT4: mglWriteProgramUniformFloats(ctx, prog, e->loc, v, 4, 4); break;
+            case K_MAT3: mglWriteProgramUniformFloats(ctx, prog, e->loc, v, 3, 3); break;
+            case K_VEC4: mglWriteProgramUniformFloats(ctx, prog, e->loc, v, 0, 4); break;
+            case K_VEC3: mglWriteProgramUniformFloats(ctx, prog, e->loc, v, 0, 3); break;
+            default: mglWriteProgramUniformFloats(ctx, prog, e->loc, v, 0, 1); break;
         }
 
-        memcpy(e->last, v, (size_t)n * sizeof(GLfloat));
-        e->written = true;
+        memcpy(wb->last, v, (size_t)n * sizeof(GLfloat));
+        wb->written = true;
     }
 
+    ctx->uniform_kept_write--;
     ctx->error_suppress--;
     STATE(error) = err;
 }

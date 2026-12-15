@@ -298,6 +298,59 @@ GPU_TEST(objects, reused_name_still_holds_data)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 
+// Shaders and programs share one name set; a deleted shader's name is reused,
+// also when it is freed at detach.
+GPU_TEST(objects, a_deleted_shaders_name_goes_back_to_programs_and_shaders)
+{
+    static const char *fs = "#version 460 core\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n";
+    GLuint peak = 0, first = 0;
+
+    for (int round = 0; round < 50; round++)
+    {
+        GLuint sh[4], prog = glCreateProgram();
+
+        // no later round may go higher than round 0
+        if (round == 1)
+            first = peak;
+
+        for (int i = 0; i < 4; i++)
+        {
+            sh[i] = glCreateShader(GL_FRAGMENT_SHADER);
+            if (sh[i] > peak)
+                peak = sh[i];
+        }
+        if (prog > peak)
+            peak = prog;
+
+        // two go at once, two at the detach after they are deleted
+        glShaderSource(sh[2], 1, &fs, NULL);
+        glAttachShader(prog, sh[2]);
+        glAttachShader(prog, sh[3]);
+        for (int i = 0; i < 4; i++)
+            glDeleteShader(sh[i]);
+        glDetachShader(prog, sh[2]);
+        glDetachShader(prog, sh[3]);
+        glDeleteProgram(prog);
+
+        for (int i = 0; i < 4; i++)
+            CHECK(!glIsShader(sh[i]) && !glIsProgram(sh[i]));
+    }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_MSG(peak < first + 10, "names ran from %u to %u for five live shaders and programs, so shader names are not reused",
+              first, peak);
+
+    // a reused name is one kind of object
+    GLuint s = glCreateShader(GL_VERTEX_SHADER), p;
+
+    glDeleteShader(s);
+    p = glCreateProgram();
+    CHECK_EQ_UINT(p, s);
+    CHECK(glIsProgram(p) && !glIsShader(p));
+    glDeleteProgram(p);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
 // A program deleted while in use is only flagged; its name stays valid until
 // it stops being current.
 GPU_TEST(objects, a_program_deleted_in_use_keeps_its_name)

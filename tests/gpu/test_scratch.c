@@ -142,3 +142,66 @@ GPU_TEST(scratch, repeated_frames_do_not_grow_without_bound)
     glDeleteProgram(prog);
     mgl_target_destroy(&t);
 }
+
+/* Uniforms live in a per-command-buffer arena; a flush between draws must
+   not lose them. */
+GPU_TEST(scratch, uniform_copies_survive_a_flush_between_draws)
+{
+    static const char *UFS =
+        "#version 460 core\n"
+        "uniform vec4 tint;\n"
+        "out vec4 c;\n"
+        "void main() { c = tint; }\n";
+    char log[512] = "";
+    GLuint prog = mgl_build_program(VS, UFS, log, sizeof log);
+    GLuint vbo, vao;
+    GLint loc;
+    MGLTestTarget t;
+    unsigned char *px;
+
+    CHECK_MSG(prog != 0, "%s", log);
+    if (!prog || !mgl_target_create(&t, 16, 4, GL_RGBA8, 0))
+        return;
+
+    vao = make_fan(&vbo, 64);
+    loc = glGetUniformLocation(prog, "tint");
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(prog);
+    glBindVertexArray(vao);
+    glEnable(GL_SCISSOR_TEST);
+    for (int i = 0; i < 16; i++)
+    {
+        glViewport(-8, -8, 32, 20);
+        glScissor(i, 0, 1, 4);
+        glUniform4f(loc, (float)i / 15.0f, 1.0f - (float)i / 15.0f, 0.0f, 1.0f);
+        glDrawArrays(GL_TRIANGLE_FAN, 0, 66);
+        if (i % 3 == 0)
+            glFlush();
+    }
+    glDisable(GL_SCISSOR_TEST);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    CHECK(px != NULL);
+    for (int i = 0; px && i < 16; i++)
+    {
+        unsigned char c[4];
+        int want = (i * 255 + 7) / 15;
+
+        mgl_pixel_at(px, &t, i, 2, c);
+        if (abs((int)c[0] - want) > 2 || abs((int)c[1] - (255 - want)) > 2)
+        {
+            CHECK_MSG(0, "column %d is %u,%u, want %d,%d", i, c[0], c[1], want, 255 - want);
+            break;
+        }
+    }
+    free(px);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}

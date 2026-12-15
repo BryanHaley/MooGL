@@ -8,8 +8,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
+#include <stdbool.h>
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 /* ---------- glCreateSamplers, glBindSamplers ---------- */
 
@@ -713,6 +716,97 @@ GPU_TEST(tex_sampler_params, border_survives_nested_helper_calls)
     glDeleteProgram(prog);
 }
 
+// two textures in a sampler array, each with its own border colour: sampling
+// outside element 1 must read element 1's border
+static void arrayBorderCase(const char *fs)
+{
+    static const char *VS =
+        "#version 410\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const GLfloat border[2][4] = { { 0.25f, 0.5f, 0.75f, 1.0f }, { 0.75f, 0.25f, 0.5f, 1.0f } };
+    static const GLint units[2] = { 0, 1 };
+    GLubyte white[4] = { 255, 255, 255, 255 };
+    MGLTestTarget target;
+    GLuint prog, tex[2], vbo, vao;
+    unsigned char *px, c[4];
+    char log[2048] = "";
+
+    prog = mgl_build_program(VS, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog || !mgl_target_create(&target, 4, 4, GL_RGBA8, 0)) return;
+
+    glGenTextures(2, tex);
+    for (int i = 0; i < 2; i++)
+    {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, tex[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+        glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border[i]);
+    }
+    glActiveTexture(GL_TEXTURE0);
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glUniform1iv(glGetUniformLocation(prog, "a"), 2, units);
+    glUniform1i(glGetUniformLocation(prog, "which"), 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&target);
+    mgl_pixel_at(px, &target, 2, 2, c);
+    free(px);
+
+    CHECK_MSG(abs(c[0] - 191) <= 2 && abs(c[1] - 64) <= 2 && abs(c[2] - 128) <= 2,
+              "read %d %d %d, want element 1's border 191 64 128", c[0], c[1], c[2]);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteTextures(2, tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&target);
+}
+
+GPU_TEST(tex_sampler_params, each_element_of_a_sampler_array_has_its_own_border)
+{
+    arrayBorderCase(
+        "#version 410\n"
+        "uniform sampler2D a[2];\n"
+        "uniform int which;\n"
+        "out vec4 o;\n"
+        "void main() { if (which == 0) o = texture(a[0], vec2(-1.0)); else o = texture(a[1], vec2(-1.0)); }\n");
+}
+
+// A helper that reads the array itself hands one element on to another helper
+GPU_TEST(tex_sampler_params, a_helper_passes_on_one_element_of_a_sampler_array)
+{
+    arrayBorderCase(
+        "#version 410\n"
+        "uniform sampler2D a[2];\n"
+        "uniform int which;\n"
+        "out vec4 o;\n"
+        "vec4 inner(sampler2D s, vec2 p) { if (which > 5) return vec4(0.0); return texture(s, p); }\n"
+        "vec4 pick(int i, vec2 p) { if (i == 0) return inner(a[0], p); return inner(a[1], p); }\n"
+        "void main() { o = pick(which, vec2(-1.0)); }\n");
+}
+
+GPU_TEST(tex_sampler_params, a_helper_takes_a_whole_sampler_array)
+{
+    arrayBorderCase(
+        "#version 410\n"
+        "uniform sampler2D a[2];\n"
+        "uniform int which;\n"
+        "out vec4 o;\n"
+        "vec4 inner(sampler2D s, vec2 p) { if (which > 5) return vec4(0.0); return texture(s, p); }\n"
+        "vec4 pick(sampler2D s[2], int i, vec2 p) { if (i == 0) return inner(s[0], p); return inner(s[1], p); }\n"
+        "void main() { o = pick(a, which, vec2(-1.0)); }\n");
+}
+
 // Each texel a gather reads past a clamp-to-border edge is the border colour
 GPU_TEST(tex_sampler_params, gather_texels_outside_take_the_border)
 {
@@ -845,6 +939,68 @@ GPU_TEST(tex_sampler_params, texture_lod_bias_moves_the_level)
     mgl_target_destroy(&target);
 }
 
+// GL 4.6 8.14.3: an immutable texture clamps its base level to its last level,
+// so BASE_LEVEL 10 on three levels samples level 2, with and without mipmaps.
+GPU_TEST(tex_sampler_params, an_immutable_base_level_past_the_last_level_samples_the_last_level)
+{
+    static const char *VS =
+        "#version 410\n"
+        "layout(location = 0) in vec2 p;\n"
+        "out vec2 uv;\n"
+        "void main() { uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *FS =
+        "#version 410\n"
+        "uniform sampler2D t;\n"
+        "in vec2 uv;\n"
+        "out vec4 o;\n"
+        "void main() { o = texture(t, uv); }\n";
+    static const GLenum filters[2] = { GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST };
+    static GLubyte red[4 * 4 * 4], green[2 * 2 * 4], blue[4] = { 0, 0, 255, 255 };
+    MGLTestTarget target;
+    GLuint prog, tex, vbo, vao;
+    unsigned char *px, c[4];
+    char log[1024];
+
+    for (int i = 0; i < 4 * 4; i++) { red[i * 4] = 255; red[i * 4 + 3] = 255; }
+    for (int i = 0; i < 2 * 2; i++) { green[i * 4 + 1] = 255; green[i * 4 + 3] = 255; }
+
+    prog = mgl_build_program(VS, FS, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog || !mgl_target_create(&target, 8, 8, GL_RGBA8, 0)) return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 3, GL_RGBA8, 4, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    glTexSubImage2D(GL_TEXTURE_2D, 1, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, green);
+    glTexSubImage2D(GL_TEXTURE_2D, 2, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, blue);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 10);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "t"), 0);
+
+    for (int f = 0; f < 2; f++)
+    {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filters[f]);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        px = mgl_read_rgba8(&target);
+        mgl_pixel_at(px, &target, 3, 3, c);
+        free(px);
+        CHECK_MSG(c[0] < 30 && c[1] < 30 && c[2] > 220, "%s: read %d %d %d, want level 2 (blue)",
+                  f ? "NEAREST" : "NEAREST_MIPMAP_NEAREST", c[0], c[1], c[2]);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&target);
+}
+
 // GL_TEXTURE_MIN_LOD keeps a draw at one texel a pixel off level zero
 GPU_TEST(tex_sampler_params, min_lod_keeps_a_draw_off_level_zero)
 {
@@ -949,6 +1105,75 @@ GPU_TEST(tex_sampler_params, cube_edges_are_not_seamless_by_default)
     mgl_pixel_at(px, &target, 3, 3, c);
     free(px);
     CHECK_MSG(c[0] == 0, "+X edge read %d, want 0", c[0]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&target);
+}
+
+// in one pass, with nothing else changed: off, on, off
+GPU_TEST(tex_sampler_params, toggling_seamless_cube_maps_between_draws_is_seen)
+{
+    static const char *VS =
+        "#version 410\n"
+        "layout(location = 0) in vec2 p;\n"
+        "out vec2 uv;\n"
+        "void main() { uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *FS =
+        "#version 410\n"
+        "uniform samplerCube t;\n"
+        "in vec2 uv;\n"
+        "out vec4 o;\n"
+        "void main() { o = textureLod(t, normalize(vec3(1.0, uv)), 0.0); }\n";
+    static GLubyte face[4 * 4 * 4];
+    MGLTestTarget target;
+    GLuint prog, tex, vbo, vao;
+    unsigned char *px, c[3][4];
+    char log[1024];
+
+    prog = mgl_build_program(VS, FS, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog || !mgl_target_create(&target, 12, 4, GL_RGBA8, 0)) return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, tex);
+    glTexStorage2D(GL_TEXTURE_CUBE_MAP, 1, GL_RGBA8, 4, 4);
+
+    for (int f = 0; f < 6; f++)
+    {
+        for (int i = 0; i < 16; i++) { face[i * 4] = (GLubyte)(f * 40); face[i * 4 + 3] = 255; }
+        glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, face);
+    }
+
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    for (int i = 0; i < 3; i++)
+    {
+        if (i == 1)
+            glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+        else
+            glDisable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+        glViewport(i * 4, 0, 4, 4);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    glDisable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+    px = mgl_read_rgba8(&target);
+
+    // the top right pixel of each looks close to the +Y and +Z edges of +X
+    for (int i = 0; i < 3; i++)
+        mgl_pixel_at(px, &target, i * 4 + 3, 3, c[i]);
+    free(px);
+    CHECK_MSG(c[0][0] == 0, "first draw, seamless off, read %d, want 0", c[0][0]);
+    CHECK_MSG(c[1][0] > 20, "second draw, seamless on, read %d, want the faces beside it blended in", c[1][0]);
+    CHECK_MSG(c[2][0] == 0, "third draw, seamless off again, read %d, want 0", c[2][0]);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
     glDeleteVertexArrays(1, &vao);
@@ -1111,6 +1336,70 @@ GPU_TEST(tex_sampler_params, a_shader_samples_twenty_textures)
     mgl_target_destroy(&target);
 }
 
+// Desktop drivers give 192 units, 32 for each of six stages, and programs
+// written for them park textures on the high ones
+GPU_TEST(tex_sampler_params, a_shader_samples_a_texture_on_unit_159)
+{
+    enum { UNIT = 159 };
+    static const char *VS =
+        "#version 410\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *FS =
+        "#version 410\n"
+        "uniform sampler2D t;\n"
+        "out vec4 o;\n"
+        "void main() { o = texture(t, vec2(0.5)); }\n";
+    static const GLubyte texel[4] = { 40, 80, 120, 255 };
+    MGLTestTarget target;
+    GLuint prog, tex, smp, vbo, vao;
+    GLint units = 0, bound = -1;
+    unsigned char *px, c[4];
+    char log[1024];
+
+    glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &units);
+    CHECK_MSG(units >= 192, "GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS is %d", units);
+
+    prog = mgl_build_program(VS, FS, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog || !mgl_target_create(&target, 2, 2, GL_RGBA8, 0)) return;
+
+    glCreateTextures(GL_TEXTURE_2D, 1, &tex);
+    glTextureStorage2D(tex, 1, GL_RGBA8, 1, 1);
+    glTextureSubImage2D(tex, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    glBindTextureUnit(UNIT, tex);
+    glGenSamplers(1, &smp);
+    glSamplerParameteri(smp, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glSamplerParameteri(smp, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindSampler(UNIT, smp);
+    glActiveTexture(GL_TEXTURE0 + UNIT);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    glActiveTexture(GL_TEXTURE0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_EQ_INT(bound, (GLint)tex);
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "t"), UNIT);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&target);
+    mgl_pixel_at(px, &target, 1, 1, c);
+    free(px);
+    CHECK_MSG(c[0] == 40 && c[1] == 80 && c[2] == 120, "read %d %d %d, want 40 80 120", c[0], c[1], c[2]);
+
+    glBindSampler(UNIT, 0);
+    glBindTextureUnit(UNIT, 0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteSamplers(1, &smp);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&target);
+}
+
 // the same with textures of several kinds, an array, and an image beside them
 GPU_TEST(tex_sampler_params, a_shader_samples_twenty_textures_of_mixed_kinds)
 {
@@ -1253,4 +1542,1186 @@ GPU_TEST(tex_sampler_params, a_shader_samples_twenty_textures_of_mixed_kinds)
     glDeleteTextures(N, tex);
     glDeleteProgram(prog);
     mgl_target_destroy(&target);
+}
+
+/* ---------- what a draw samples after the slots last held something else ---------- */
+
+/* The renderer skips slots that already hold what a draw wants. Each of these
+   changes what a slot must hold without changing the GL binding. */
+
+#define SH_W 32
+#define SH_H 32
+
+static const char *SH_VS =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+
+static const char *SH_FS =
+    "#version 460 core\n"
+    "uniform sampler2D tex;\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main() { frag = texture(tex, vec2(0.5)); }\n";
+
+typedef struct {
+    MGLTestTarget t;
+    GLuint p, vao, vbo;
+} ShadowRig;
+
+static int shadow_rig(ShadowRig *r)
+{
+    char log[1024];
+
+    if (!mgl_target_create(&r->t, SH_W, SH_H, GL_RGBA8, 0))
+        return 0;
+    r->p = mgl_build_program(SH_VS, SH_FS, log, sizeof log);
+    r->vao = mgl_fullscreen_quad(&r->vbo);
+    mgl_target_bind(&r->t);
+    glBindVertexArray(r->vao);
+    glUseProgram(r->p);
+    glActiveTexture(GL_TEXTURE0);
+    glUniform1i(glGetUniformLocation(r->p, "tex"), 0);
+    return r->p != 0;
+}
+
+static void shadow_rig_free(ShadowRig *r)
+{
+    glUseProgram(0);
+    glDeleteProgram(r->p);
+    glDeleteVertexArrays(1, &r->vao);
+    glDeleteBuffers(1, &r->vbo);
+    mgl_target_destroy(&r->t);
+}
+
+static void shadow_draw_and_read(ShadowRig *r, unsigned char out[4])
+{
+    unsigned char *px;
+
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    px = mgl_read_rgba8(&r->t);
+    memset(out, 0, 4);
+    if (px)
+        mgl_pixel_at(px, &r->t, SH_W / 2, SH_H / 2, out);
+    free(px);
+}
+
+static GLuint shadow_solid(GLsizei size, const unsigned char rgba[4])
+{
+    unsigned char px[16 * 4];
+    GLuint tex;
+
+    for (int i = 0; i < size * size; i++)
+        memcpy(px + i * 4, rgba, 4);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    return tex;
+}
+
+GPU_TEST(tex_sampler_params, respecifying_a_bound_texture_reaches_the_next_draw)
+{
+    static const unsigned char red[4] = { 255, 0, 0, 255 }, blue[4] = { 0, 0, 255, 255 };
+    unsigned char px[16 * 4], c[4];
+    ShadowRig r;
+    GLuint tex;
+
+    if (!shadow_rig(&r)) SKIP("no target");
+    tex = shadow_solid(2, red);
+
+    shadow_draw_and_read(&r, c);
+    CHECK_MSG(c[0] > 200 && c[2] < 50, "first draw gave %d,%d,%d, want red", c[0], c[1], c[2]);
+
+    // new storage of another size, the binding untouched
+    for (int i = 0; i < 16; i++)
+        memcpy(px + i * 4, blue, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+
+    shadow_draw_and_read(&r, c);
+    CHECK_MSG(c[2] > 200 && c[0] < 50, "after glTexImage2D gave %d,%d,%d, want blue", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteTextures(1, &tex);
+    shadow_rig_free(&r);
+}
+
+GPU_TEST(tex_sampler_params, a_sampler_object_change_between_draws_is_seen)
+{
+    // left texel black, right texel white: the middle is their boundary
+    static const unsigned char px[8] = { 0, 0, 0, 255, 255, 255, 255, 255 };
+    unsigned char c[4];
+    ShadowRig r;
+    GLuint tex, smp;
+
+    if (!shadow_rig(&r)) SKIP("no target");
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+
+    glGenSamplers(1, &smp);
+    glSamplerParameteri(smp, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glSamplerParameteri(smp, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindSampler(0, smp);
+
+    shadow_draw_and_read(&r, c);
+    CHECK_MSG(c[0] < 16 || c[0] > 240, "GL_NEAREST gave %d, want black or white", c[0]);
+
+    glSamplerParameteri(smp, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glSamplerParameteri(smp, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    shadow_draw_and_read(&r, c);
+    CHECK_MSG(c[0] >= 64 && c[0] <= 192, "GL_LINEAR gave %d, want grey", c[0]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindSampler(0, 0);
+    glDeleteSamplers(1, &smp);
+    glDeleteTextures(1, &tex);
+    shadow_rig_free(&r);
+}
+
+// both draws in one pass: only the sampler change can make it send a new one
+GPU_TEST(tex_sampler_params, a_sampler_object_change_in_the_same_pass_is_seen)
+{
+    // left texel black, right texel white: the middle is their boundary
+    static const unsigned char px[8] = { 0, 0, 0, 255, 255, 255, 255, 255 };
+    unsigned char *pix, l[4] = { 0 }, rt[4] = { 0 };
+    ShadowRig r;
+    GLuint tex, smp;
+
+    if (!shadow_rig(&r)) SKIP("no target");
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+
+    glGenSamplers(1, &smp);
+    glSamplerParameteri(smp, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glSamplerParameteri(smp, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindSampler(0, smp);
+
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, SH_W / 2, SH_H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    glSamplerParameteri(smp, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glSamplerParameteri(smp, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glScissor(SH_W / 2, 0, SH_W / 2, SH_H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_SCISSOR_TEST);
+
+    pix = mgl_read_rgba8(&r.t);
+    if (pix)
+    {
+        mgl_pixel_at(pix, &r.t, SH_W / 4, SH_H / 2, l);
+        mgl_pixel_at(pix, &r.t, 3 * SH_W / 4, SH_H / 2, rt);
+        free(pix);
+    }
+    CHECK_MSG(l[0] < 16 || l[0] > 240, "GL_NEAREST gave %d, want black or white", l[0]);
+    CHECK_MSG(rt[0] >= 64 && rt[0] <= 192, "GL_LINEAR gave %d, want grey", rt[0]);
+
+    // deleting the bound sampler leaves the unit to the texture's own
+    // parameters, nearest here
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, SH_W / 2, SH_H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    glDeleteSamplers(1, &smp);
+    glScissor(SH_W / 2, 0, SH_W / 2, SH_H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_SCISSOR_TEST);
+
+    pix = mgl_read_rgba8(&r.t);
+    if (pix)
+    {
+        mgl_pixel_at(pix, &r.t, SH_W / 4, SH_H / 2, l);
+        mgl_pixel_at(pix, &r.t, 3 * SH_W / 4, SH_H / 2, rt);
+        free(pix);
+    }
+    CHECK_MSG(l[0] >= 64 && l[0] <= 192, "with the sampler gave %d, want grey", l[0]);
+    CHECK_MSG(rt[0] < 16 || rt[0] > 240, "after deleting it gave %d, want black or white", rt[0]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteTextures(1, &tex);
+    shadow_rig_free(&r);
+}
+
+// Two samplers swapped on one unit for 2000 draws in one pass. A guard: how
+// many samplers the renderer keeps alive is not visible to a test.
+GPU_TEST(tex_sampler_params, samplers_swapped_on_every_draw_of_a_pass_keep_their_filters)
+{
+    // left texel black, right texel white: the middle is their boundary
+    static const unsigned char px[8] = { 0, 0, 0, 255, 255, 255, 255, 255 };
+    unsigned char *pix, l[4] = { 0 }, rt[4] = { 0 };
+    GLuint tex, smp[2], p0 = 0, p1 = 0;
+    ShadowRig r;
+
+    if (!shadow_rig(&r)) SKIP("no target");
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+
+    glGenSamplers(2, smp);
+    glSamplerParameteri(smp[0], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glSamplerParameteri(smp[0], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glSamplerParameteri(smp[1], GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glSamplerParameteri(smp[1], GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    // the first draw opens the pass
+    glBindSampler(0, smp[0]);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    MGLget(NULL, MGL_STAT_RENDER_PASSES, &p0);
+
+    glEnable(GL_SCISSOR_TEST);
+    for (int i = 0; i < 2000; i++)
+    {
+        glBindSampler(0, smp[i & 1]);
+        glScissor((i & 1) ? SH_W / 2 : 0, 0, SH_W / 2, SH_H);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    glDisable(GL_SCISSOR_TEST);
+    MGLget(NULL, MGL_STAT_RENDER_PASSES, &p1);
+    CHECK_MSG(p1 == p0, "the draws took %u render passes, want them all in one", p1 - p0);
+
+    pix = mgl_read_rgba8(&r.t);
+    if (pix)
+    {
+        mgl_pixel_at(pix, &r.t, SH_W / 4, SH_H / 2, l);
+        mgl_pixel_at(pix, &r.t, 3 * SH_W / 4, SH_H / 2, rt);
+        free(pix);
+    }
+    CHECK_MSG(l[0] < 16 || l[0] > 240, "GL_NEAREST gave %d, want black or white", l[0]);
+    CHECK_MSG(rt[0] >= 64 && rt[0] <= 192, "GL_LINEAR gave %d, want grey", rt[0]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindSampler(0, 0);
+    glDeleteSamplers(2, smp);
+    glDeleteTextures(1, &tex);
+    shadow_rig_free(&r);
+}
+
+GPU_TEST(tex_sampler_params, a_texture_deleted_and_name_reused_samples_the_new_one)
+{
+    static const unsigned char red[4] = { 255, 0, 0, 255 }, green[4] = { 0, 255, 0, 255 };
+    unsigned char c[4];
+    ShadowRig r;
+    GLuint a, b;
+
+    if (!shadow_rig(&r)) SKIP("no target");
+    a = shadow_solid(2, red);
+
+    shadow_draw_and_read(&r, c);
+    CHECK_MSG(c[0] > 200 && c[1] < 50, "texture A gave %d,%d,%d, want red", c[0], c[1], c[2]);
+
+    glDeleteTextures(1, &a);
+    b = shadow_solid(2, green);      // bound on unit 0 by shadow_solid
+
+    shadow_draw_and_read(&r, c);
+    CHECK_MSG(c[1] > 200 && c[0] < 50, "the new texture gave %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteTextures(1, &b);
+    shadow_rig_free(&r);
+}
+
+GPU_TEST(tex_sampler_params, a_texture_still_bound_reaches_the_next_pass)
+{
+    static const unsigned char red[4] = { 255, 0, 0, 255 };
+    unsigned char c[4];
+    ShadowRig r;
+    GLuint tex;
+
+    if (!shadow_rig(&r)) SKIP("no target");
+    tex = shadow_solid(2, red);
+
+    shadow_draw_and_read(&r, c);
+    CHECK_MSG(c[0] > 200 && c[2] < 50, "first pass gave %d,%d,%d, want red", c[0], c[1], c[2]);
+
+    // the readback ended the pass; the next one starts with no slots bound
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+
+    shadow_draw_and_read(&r, c);
+    CHECK_MSG(c[0] > 200 && c[2] < 50, "second pass gave %d,%d,%d, want red", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0, 0, 0, 0);
+    glDeleteTextures(1, &tex);
+    shadow_rig_free(&r);
+}
+
+// GL 4.6 §11.1.3.5: a sampler whose unit holds no texture, or an incomplete
+// one, reads (0,0,0,1)
+GPU_TEST(tex_sampler_params, every_kind_of_sampler_with_nothing_bound_reads_black)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "uniform sampler2D vs2;\n"
+        "out vec4 vc;\n"
+        "void main() { vc = textureLod(vs2, vec2(0.5), 0.0); gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "uniform sampler1D s1;\n"
+        "uniform sampler1DArray s1a;\n"
+        "uniform sampler2D s2;\n"
+        "uniform isampler2D is2;\n"
+        "uniform usampler3D us3;\n"
+        "uniform samplerCube sc;\n"
+        "uniform samplerCubeArray sca;\n"
+        "uniform sampler2DArray s2a;\n"
+        "uniform sampler2DRect sr;\n"
+        "uniform sampler2DMS sms;\n"
+        "uniform sampler2DMSArray smsa;\n"
+        "uniform sampler2DShadow sh;\n"
+        "in vec4 vc;\n"
+        "out vec4 o;\n"
+        "void main() {\n"
+        "    vec4 rgb = texture(s1, 0.5) + texture(s1a, vec2(0.5, 0.0)) + texture(s2, vec2(0.5)) +\n"
+        "               vec4(texture(is2, vec2(0.5))) + vec4(texture(us3, vec3(0.5))) +\n"
+        "               texture(sc, vec3(1.0, 0.0, 0.0)) + texture(sca, vec4(1.0, 0.0, 0.0, 0.0)) +\n"
+        "               texture(s2a, vec3(0.5, 0.5, 0.0)) + texture(sr, vec2(0.5)) +\n"
+        "               texelFetch(sms, ivec2(0), 0) + texelFetch(smsa, ivec3(0), 0) + vc;\n"
+        "    float shadow = texture(sh, vec3(0.5, 0.5, 0.5));\n"
+        "    o = vec4(rgb.r + rgb.g + rgb.b == 0.0 ? 0.0 : 1.0, 1.0, 0.0, 1.0) + 0.0 * shadow;\n"
+        "}\n";
+    static const unsigned char green[4] = { 0, 255, 0, 255 };
+    static const char *names[] = { "s1", "s1a", "s2", "is2", "us3", "sc", "sca", "s2a", "sr",
+                                   "sms", "smsa", "sh", "vs2" };
+    char log[4096] = "", why[512];
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log);
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    if (!prog) return;
+    // a unit each, none of them holding anything
+    glUseProgram(prog);
+    for (int i = 0; i < (int)(sizeof names / sizeof names[0]); i++)
+        glUniform1i(glGetUniformLocation(prog, names[i]), i + 1);
+    glUseProgram(0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_MSG(mgl_draw_three_ways(prog, green, why, sizeof why) == 0, "unbound samplers: %s", why);
+    glDeleteProgram(prog);
+}
+
+// Shadow samplers with nothing bound get a depth stand-in: Metal's validation
+// refuses a colour texture there. Runs under Metal's validation in a child.
+GPU_TEST(tex_sampler_params, every_kind_of_shadow_sampler_with_nothing_bound_draws_under_validation)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "uniform sampler1DShadow s1;\n"
+        "uniform sampler1DArrayShadow s1a;\n"
+        "uniform sampler2DShadow s2;\n"
+        "uniform sampler2DArrayShadow s2a;\n"
+        "uniform samplerCubeShadow sc;\n"
+        "uniform samplerCubeArrayShadow sca;\n"
+        "uniform sampler2DRectShadow sr;\n"
+        "out vec4 o;\n"
+        "void main() {\n"
+        "    float s = texture(s1, vec3(0.5, 0.0, 0.5)) + texture(s1a, vec3(0.5, 0.0, 0.5)) +\n"
+        "              texture(s2, vec3(0.5, 0.5, 0.5)) + texture(s2a, vec4(0.5, 0.5, 0.0, 0.5)) +\n"
+        "              texture(sc, vec4(1.0, 0.0, 0.0, 0.5)) + texture(sca, vec4(1.0, 0.0, 0.0, 0.0), 0.5) +\n"
+        "              texture(sr, vec3(0.5, 0.5, 0.5));\n"
+        "    o = vec4(s, 1.0, 0.0, 1.0);\n"
+        "}\n";
+    static const unsigned char green[4] = { 0, 255, 0, 255 };
+    static const char *names[] = { "s1", "s1a", "s2", "s2a", "sc", "sca", "sr" };
+    char log[4096] = "", why[512];
+    GLuint prog;
+
+    if (!mgl_run_in_child("tex_sampler_params.every_kind_of_shadow_sampler_with_nothing_bound_draws_under_validation",
+                          mgl_metal_validation_env))
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    if (!prog) return;
+    glUseProgram(prog);
+    for (int i = 0; i < (int)(sizeof names / sizeof names[0]); i++)
+        glUniform1i(glGetUniformLocation(prog, names[i]), i + 1);
+    glUseProgram(0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_MSG(mgl_draw_three_ways(prog, green, why, sizeof why) == 0, "unbound shadow samplers: %s", why);
+    glDeleteProgram(prog);
+}
+
+// The shader reads border mode, border colour and LOD bias from per-slot
+// parameters even for a stand-in, so defaults must be sent. MGLset fills the
+// bytes past them with 0xFF, which reads as a border on every axis.
+GPU_TEST(tex_sampler_params, a_stand_in_above_the_last_real_sampler_reads_black)
+{
+    static const char *VS =
+        "#version 410\n"
+        "layout(location = 0) in vec2 p;\n"
+        "uniform sampler2D v0, v1, v2;\n"
+        "out vec3 vc;\n"
+        "void main() {\n"
+        "    vec2 out_of_range = vec2(1.75, -0.75);\n"
+        "    vc = (textureLod(v0, vec2(0.5), 0.0) + textureLod(v1, out_of_range, 0.0) +\n"
+        "          textureLod(v2, out_of_range, 0.0)).rgb;\n"
+        "    gl_Position = vec4(p, 0.0, 1.0);\n"
+        "}\n";
+    static const char *FS =
+        "#version 410\n"
+        "uniform sampler2D s0, s1, s2, s3;\n"
+        "in vec3 vc;\n"
+        "out vec4 o;\n"
+        "void main() {\n"
+        "    vec2 out_of_range = vec2(1.75, -0.75);\n"
+        "    vec3 f = (texture(s0, vec2(0.5)) + texture(s1, out_of_range) + texture(s2, out_of_range) +\n"
+        "              texture(s3, vec2(0.5))).rgb;\n"
+        "    o = vec4(f.r + f.g + f.b == 0.0 ? 0.0 : 1.0, vc.r + vc.g + vc.b == 0.0 ? 0.0 : 1.0, 0.0, 1.0);\n"
+        "}\n";
+    static const char *names[] = { "s0", "s1", "s2", "s3", "v0", "v1", "v2" };
+    static const unsigned char black[4] = { 0, 0, 0, 255 };
+    MGLTestTarget target;
+    GLuint prog, tex, vbo, vao;
+    unsigned char *px, got[4];
+    char log[1024];
+
+    prog = mgl_build_program(VS, FS, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog || !mgl_target_create(&target, 8, 8, GL_RGBA8, 0)) return;
+
+    // one real black texture, on unit 0, which s0 and v0 read; every other
+    // sampler names an empty unit above it
+    glGenTextures(1, &tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    for (int i = 1; i < 8; i++)
+    {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    glActiveTexture(GL_TEXTURE0);
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    for (int i = 0; i < 7; i++)
+        glUniform1i(glGetUniformLocation(prog, names[i]), i == 0 || i == 4 ? 0 : i);
+
+    MGLset(NULL, MGL_TEST_POISON_TEX_PARAMS, 1);
+    mgl_target_bind(&target);
+    glClearColor(0.5f, 0.5f, 0.5f, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    px = mgl_read_rgba8(&target);
+    MGLset(NULL, MGL_TEST_POISON_TEX_PARAMS, 0);
+    mgl_pixel_at(px, &target, 4, 4, got);
+    free(px);
+
+    CHECK_MSG(got[0] == 0, "the fragment stage's stand-ins read something other than black (%d)", got[0]);
+    CHECK_MSG(got[1] == 0, "the vertex stage's stand-ins read something other than black (%d)", got[1]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&target);
+}
+
+/* ---------- the texture-parameter wrapper, chosen per draw ---------- */
+
+// A stage gets the wrapper (LOD bias, a border colour Metal cannot hold, the
+// per-face clamp of a non-seamless cube) only for draws whose slots need it.
+// Each test draws one program three times in one pass, each into its own 8x8
+// slot, and reads back once: a readback between draws would hide a missing
+// pipeline rebuild. Each runs plain-wrapped-plain and wrapped-plain-wrapped.
+
+enum { WRAP_BIAS, WRAP_DSA_BIAS, WRAP_BORDER, WRAP_SAMPLER, WRAP_SHARED_SAMPLER, WRAP_UNIFORM, WRAP_CUBE };
+enum { SHAPE_PLAIN, SHAPE_GEOMETRY, SHAPE_TESS, SHAPE_CULL, SHAPE_TESS_VERTEX, SHAPE_TESS_CONTROL };
+
+#define WRAP_VS_BODY \
+    "layout(location = 0) in vec2 p;\n" \
+    "uniform int slot;\n" \
+    "out vec2 uv;\n" \
+    "vec4 place(vec2 q) {\n" \
+    "    // a 4x4 quad two pixels into its 8x8 slot of a 24x8 target\n" \
+    "    vec2 px = vec2(float(slot) * 8.0 + 2.0, 2.0) + (q * 0.5 + 0.5) * 4.0;\n" \
+    "    return vec4(px / vec2(24.0, 8.0) * 2.0 - 1.0, 0.0, 1.0);\n" \
+    "}\n"
+
+static GLuint wrapLink(const char *const *srcs, const GLenum *kinds, int n)
+{
+    GLuint prog = glCreateProgram();
+    GLint ok = 0;
+    char log[4096] = "";
+
+    for (int i = 0; i < n; i++)
+    {
+        GLuint sh = glCreateShader(kinds[i]);
+
+        glShaderSource(sh, 1, &srcs[i], NULL);
+        glCompileShader(sh);
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        if (!ok)
+        {
+            glGetShaderInfoLog(sh, sizeof log, NULL, log);
+            CHECK_MSG(ok, "stage %d did not compile: %s", i, log);
+        }
+        glAttachShader(prog, sh);
+        glDeleteShader(sh);
+    }
+
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok)
+    {
+        glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        CHECK_MSG(ok, "did not link: %s", log);
+        glDeleteProgram(prog);
+        return 0;
+    }
+    return prog;
+}
+
+static GLuint wrapProgram(int kind, int shape)
+{
+    static const char *VS = "#version 450\n" WRAP_VS_BODY
+        "void main() { uv = p * 0.5 + 0.5; gl_Position = place(p); }\n";
+    static const char *VS_CULL = "#version 450\n" WRAP_VS_BODY
+        "out float gl_CullDistance[1];\n"
+        "void main() { uv = p * 0.5 + 0.5; gl_Position = place(p); gl_CullDistance[0] = 1.0; }\n";
+    static const char *FS = "#version 450\n"
+        "uniform sampler2D t;\nuniform vec2 shift;\nin vec2 uv;\nout vec4 o;\n"
+        "void main() { o = texture(t, uv + shift); }\n";
+    static const char *FS_CUBE = "#version 450\n"
+        "uniform samplerCube t;\nin vec2 uv;\nout vec4 o;\n"
+        "void main() { o = textureLod(t, normalize(vec3(1.0, uv)), 0.0); }\n";
+    // the geometry stage samples, at the middle of each triangle
+    static const char *GS = "#version 450\n"
+        "layout(triangles) in;\nlayout(triangle_strip, max_vertices = 3) out;\n"
+        "uniform sampler2D t;\nuniform vec2 shift;\nin vec2 uv[];\nout vec4 col;\n"
+        "void main() {\n"
+        "    vec4 c = textureLod(t, (uv[0] + uv[1] + uv[2]) / 3.0 + shift, 0.0);\n"
+        "    for (int i = 0; i < 3; i++) { col = c; gl_Position = gl_in[i].gl_Position; EmitVertex(); }\n"
+        "}\n";
+    static const char *FS_COL = "#version 450\nin vec4 col;\nout vec4 o;\nvoid main() { o = col; }\n";
+    static const char *VS_TESS = "#version 450\nlayout(location = 0) in vec2 p;\nout vec2 vp;\n"
+        "void main() { vp = p; }\n";
+    static const char *TCS = "#version 450\nlayout(vertices = 3) out;\nin vec2 vp[];\nout vec2 cp[];\n"
+        "void main() {\n"
+        "    cp[gl_InvocationID] = vp[gl_InvocationID];\n"
+        "    gl_TessLevelOuter[0] = 1.0; gl_TessLevelOuter[1] = 1.0; gl_TessLevelOuter[2] = 1.0;\n"
+        "    gl_TessLevelInner[0] = 1.0;\n"
+        "}\n";
+    // the evaluation stage samples, and is the vertex function of the draw
+    static const char *TES = "#version 450\nlayout(triangles) in;\n"
+        "uniform int slot;\nuniform sampler2D t;\nuniform vec2 shift;\nin vec2 cp[];\nout vec4 col;\n"
+        "vec4 place(vec2 q) {\n"
+        "    vec2 px = vec2(float(slot) * 8.0 + 2.0, 2.0) + (q * 0.5 + 0.5) * 4.0;\n"
+        "    return vec4(px / vec2(24.0, 8.0) * 2.0 - 1.0, 0.0, 1.0);\n"
+        "}\n"
+        "void main() {\n"
+        "    vec2 q = gl_TessCoord.x * cp[0] + gl_TessCoord.y * cp[1] + gl_TessCoord.z * cp[2];\n"
+        "    col = textureLod(t, q * 0.5 + 0.5 + shift, 0.0);\n"
+        "    gl_Position = place(q);\n"
+        "}\n";
+
+    // the vertex or the control stage of a tessellation program samples:
+    // both run in the tessellation kernels, keyed by their own pipeline key
+    static const char *VS_TESS_SAMPLE = "#version 450\nlayout(location = 0) in vec2 p;\n"
+        "uniform sampler2D t;\nuniform vec2 shift;\nout vec2 vp;\nout vec4 vc;\n"
+        "void main() { vp = p; vc = textureLod(t, p * 0.5 + 0.5 + shift, 0.0); }\n";
+    static const char *TCS_PASS = "#version 450\nlayout(vertices = 3) out;\n"
+        "in vec2 vp[];\nin vec4 vc[];\nout vec2 cp[];\nout vec4 cc[];\n"
+        "void main() {\n"
+        "    cp[gl_InvocationID] = vp[gl_InvocationID];\n"
+        "    cc[gl_InvocationID] = vc[gl_InvocationID];\n"
+        "    gl_TessLevelOuter[0] = 1.0; gl_TessLevelOuter[1] = 1.0; gl_TessLevelOuter[2] = 1.0;\n"
+        "    gl_TessLevelInner[0] = 1.0;\n"
+        "}\n";
+    static const char *TCS_SAMPLE = "#version 450\nlayout(vertices = 3) out;\n"
+        "uniform sampler2D t;\nuniform vec2 shift;\n"
+        "in vec2 vp[];\nout vec2 cp[];\nout vec4 cc[];\n"
+        "void main() {\n"
+        "    cp[gl_InvocationID] = vp[gl_InvocationID];\n"
+        "    cc[gl_InvocationID] = textureLod(t, vp[gl_InvocationID] * 0.5 + 0.5 + shift, 0.0);\n"
+        "    gl_TessLevelOuter[0] = 1.0; gl_TessLevelOuter[1] = 1.0; gl_TessLevelOuter[2] = 1.0;\n"
+        "    gl_TessLevelInner[0] = 1.0;\n"
+        "}\n";
+    static const char *TES_COL = "#version 450\nlayout(triangles) in;\n"
+        "uniform int slot;\nin vec2 cp[];\nin vec4 cc[];\nout vec4 col;\n"
+        "vec4 place(vec2 q) {\n"
+        "    vec2 px = vec2(float(slot) * 8.0 + 2.0, 2.0) + (q * 0.5 + 0.5) * 4.0;\n"
+        "    return vec4(px / vec2(24.0, 8.0) * 2.0 - 1.0, 0.0, 1.0);\n"
+        "}\n"
+        "void main() {\n"
+        "    col = gl_TessCoord.x * cc[0] + gl_TessCoord.y * cc[1] + gl_TessCoord.z * cc[2];\n"
+        "    gl_Position = place(gl_TessCoord.x * cp[0] + gl_TessCoord.y * cp[1] + gl_TessCoord.z * cp[2]);\n"
+        "}\n";
+
+    if (shape == SHAPE_TESS_VERTEX || shape == SHAPE_TESS_CONTROL)
+    {
+        const char *s[4] = { shape == SHAPE_TESS_VERTEX ? VS_TESS_SAMPLE : VS_TESS,
+                             shape == SHAPE_TESS_VERTEX ? TCS_PASS : TCS_SAMPLE, TES_COL, FS_COL };
+        const GLenum k[4] = { GL_VERTEX_SHADER, GL_TESS_CONTROL_SHADER, GL_TESS_EVALUATION_SHADER,
+                              GL_FRAGMENT_SHADER };
+
+        return wrapLink(s, k, 4);
+    }
+    if (shape == SHAPE_GEOMETRY)
+    {
+        const char *s[3] = { VS, GS, FS_COL };
+        const GLenum k[3] = { GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER };
+
+        return wrapLink(s, k, 3);
+    }
+    if (shape == SHAPE_TESS)
+    {
+        const char *s[4] = { VS_TESS, TCS, TES, FS_COL };
+        const GLenum k[4] = { GL_VERTEX_SHADER, GL_TESS_CONTROL_SHADER, GL_TESS_EVALUATION_SHADER,
+                              GL_FRAGMENT_SHADER };
+
+        return wrapLink(s, k, 4);
+    }
+
+    const char *s[2] = { shape == SHAPE_CULL ? VS_CULL : VS, kind == WRAP_CUBE ? FS_CUBE : FS };
+    const GLenum k[2] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+
+    return wrapLink(s, k, 2);
+}
+
+// 4x4 red, 2x2 green, 1x1 blue, read a texel a pixel: level 0 with no bias,
+// level 1 with a bias of one
+static GLuint wrapTexture(void)
+{
+    static GLubyte lv[3][16 * 4];
+    GLuint tex;
+
+    for (int l = 0; l < 3; l++)
+        for (int i = 0; i < 16; i++)
+        {
+            lv[l][i * 4 + l] = 255;
+            lv[l][i * 4 + 3] = 255;
+        }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 3, GL_RGBA8, 4, 4);
+    for (int l = 0; l < 3; l++)
+        glTexSubImage2D(GL_TEXTURE_2D, l, 0, 0, 4 >> l, 4 >> l, GL_RGBA, GL_UNSIGNED_BYTE, lv[l]);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return tex;
+}
+
+// each face a shade of red, f * 40
+static GLuint wrapCube(void)
+{
+    static GLubyte face[4 * 4 * 4];
+    GLuint tex;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, tex);
+    glTexStorage2D(GL_TEXTURE_CUBE_MAP, 1, GL_RGBA8, 4, 4);
+    for (int f = 0; f < 6; f++)
+    {
+        for (int i = 0; i < 16; i++) { face[i * 4] = (GLubyte)(f * 40); face[i * 4 + 3] = 255; }
+        glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, face);
+    }
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    return tex;
+}
+
+// puts the state that decides into its plain (0) or wrapped (1) setting
+static void wrapSet(int kind, int wrapped, GLuint prog, GLuint tex, GLuint smp)
+{
+    switch (kind)
+    {
+        case WRAP_BIAS:
+            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, wrapped ? 1.0f : 0.0f);
+            break;
+        case WRAP_DSA_BIAS:
+            glTextureParameterf(tex, GL_TEXTURE_LOD_BIAS, wrapped ? 1.0f : 0.0f);
+            break;
+        case WRAP_BORDER:
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapped ? GL_CLAMP_TO_BORDER : GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapped ? GL_CLAMP_TO_BORDER : GL_CLAMP_TO_EDGE);
+            break;
+        case WRAP_SAMPLER:
+            glBindSampler(0, wrapped ? smp : 0);
+            break;
+        case WRAP_SHARED_SAMPLER:
+            // the sampler is on units 0 and 1, and the program reads unit 1
+            glSamplerParameterf(smp, GL_TEXTURE_LOD_BIAS, wrapped ? 1.0f : 0.0f);
+            break;
+        case WRAP_UNIFORM:
+            // unit 1 has the sampler with a bias of one, unit 0 none
+            glUniform1i(glGetUniformLocation(prog, "t"), wrapped ? 1 : 0);
+            break;
+        case WRAP_CUBE:
+            if (wrapped)
+                glDisable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+            else
+                glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+            break;
+    }
+}
+
+static void wrapCase(const char *what, int kind, int shape, int first)
+{
+    MGLTestTarget target;
+    GLuint prog, tex, smp = 0, vbo, vao;
+    unsigned char *px, c[3][4];
+    static const GLfloat border[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+
+    prog = wrapProgram(kind, shape);
+    if (!prog || !mgl_target_create(&target, 24, 8, GL_RGBA8, 0))
+        return;
+
+    glActiveTexture(GL_TEXTURE0);
+    tex = kind == WRAP_CUBE ? wrapCube() : wrapTexture();
+    if (kind != WRAP_CUBE)
+        glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
+
+    if (kind == WRAP_SAMPLER || kind == WRAP_SHARED_SAMPLER || kind == WRAP_UNIFORM)
+    {
+        glGenSamplers(1, &smp);
+        glSamplerParameteri(smp, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+        glSamplerParameteri(smp, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glSamplerParameteri(smp, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glSamplerParameteri(smp, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glSamplerParameterf(smp, GL_TEXTURE_LOD_BIAS, 1.0f);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glActiveTexture(GL_TEXTURE0);
+        if (kind == WRAP_SHARED_SAMPLER)
+            glBindSampler(0, smp);
+        if (kind != WRAP_SAMPLER)
+            glBindSampler(1, smp);
+    }
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "t"), kind == WRAP_SHARED_SAMPLER ? 1 : 0);
+    // the border case reads two texture widths outside
+    glUniform2f(glGetUniformLocation(prog, "shift"), kind == WRAP_BORDER ? 2.0f : 0.0f,
+                kind == WRAP_BORDER ? 2.0f : 0.0f);
+    bool tess = shape == SHAPE_TESS || shape == SHAPE_TESS_VERTEX || shape == SHAPE_TESS_CONTROL;
+
+    if (tess)
+        glPatchParameteri(GL_PATCH_VERTICES, 3);
+
+    mgl_target_bind(&target);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    for (int i = 0; i < 3; i++)
+    {
+        wrapSet(kind, (i & 1) ^ first, prog, tex, smp);
+        glUniform1i(glGetUniformLocation(prog, "slot"), i);
+        glDrawArrays(tess ? GL_PATCHES : GL_TRIANGLES, 0, 6);
+    }
+    px = mgl_read_rgba8(&target);
+
+    for (int i = 0; i < 3; i++)
+    {
+        // the cube case looks at the top right corner, near the face's edges
+        if (kind == WRAP_CUBE)
+            mgl_pixel_at(px, &target, i * 8 + 5, 5, c[i]);
+        else
+            mgl_pixel_at(px, &target, i * 8 + 3, 3, c[i]);
+    }
+    free(px);
+
+    for (int i = 0; i < 3; i++)
+    {
+        int wrapped = (i & 1) ^ first;
+        const unsigned char *g = c[i];
+        bool ok;
+
+        if (kind == WRAP_CUBE)
+            ok = wrapped ? g[0] == 0 : g[0] > 20;
+        else if (kind == WRAP_BORDER)
+            ok = wrapped ? abs(g[0] - 64) <= 2 && abs(g[1] - 128) <= 2 && abs(g[2] - 191) <= 2
+                         : g[0] == 255 && g[1] == 0 && g[2] == 0;
+        else
+            ok = wrapped ? g[0] == 0 && g[1] == 255 : g[0] == 255 && g[1] == 0;
+        CHECK_MSG(ok, "%s, draw %d (%s) read %d %d %d %d", what, i, wrapped ? "needs the wrapper" : "plain",
+                  g[0], g[1], g[2], g[3]);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDisable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+    glBindSampler(0, 0);
+    glBindSampler(1, 0);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE0);
+    if (smp)
+        glDeleteSamplers(1, &smp);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&target);
+}
+
+GPU_TEST(tex_sampler_params, the_wrapper_follows_a_lod_bias_set_between_draws)
+{
+    wrapCase("bias, plain first", WRAP_BIAS, SHAPE_PLAIN, 0);
+    wrapCase("bias, wrapped first", WRAP_BIAS, SHAPE_PLAIN, 1);
+    wrapCase("bias through the DSA call, plain first", WRAP_DSA_BIAS, SHAPE_PLAIN, 0);
+    wrapCase("bias through the DSA call, wrapped first", WRAP_DSA_BIAS, SHAPE_PLAIN, 1);
+}
+
+GPU_TEST(tex_sampler_params, the_wrapper_follows_a_border_colour_metal_cannot_hold)
+{
+    wrapCase("border, plain first", WRAP_BORDER, SHAPE_PLAIN, 0);
+    wrapCase("border, wrapped first", WRAP_BORDER, SHAPE_PLAIN, 1);
+}
+
+GPU_TEST(tex_sampler_params, the_wrapper_follows_seamless_cube_maps)
+{
+    wrapCase("cube, plain (seamless) first", WRAP_CUBE, SHAPE_PLAIN, 0);
+    wrapCase("cube, wrapped (not seamless) first", WRAP_CUBE, SHAPE_PLAIN, 1);
+}
+
+GPU_TEST(tex_sampler_params, the_wrapper_follows_sampler_objects_and_sampler_uniforms)
+{
+    wrapCase("sampler bound and unbound, plain first", WRAP_SAMPLER, SHAPE_PLAIN, 0);
+    wrapCase("sampler bound and unbound, wrapped first", WRAP_SAMPLER, SHAPE_PLAIN, 1);
+    wrapCase("a sampler on two units changed, plain first", WRAP_SHARED_SAMPLER, SHAPE_PLAIN, 0);
+    wrapCase("a sampler on two units changed, wrapped first", WRAP_SHARED_SAMPLER, SHAPE_PLAIN, 1);
+    wrapCase("sampler uniform moved, plain first", WRAP_UNIFORM, SHAPE_PLAIN, 0);
+    wrapCase("sampler uniform moved, wrapped first", WRAP_UNIFORM, SHAPE_PLAIN, 1);
+}
+
+// the geometry kernel, the evaluation stage as the vertex function, the
+// vertex and control stages in the tessellation kernels, and the cull-distance
+// geometry twin
+GPU_TEST(tex_sampler_params, the_wrapper_follows_the_state_in_emulated_stages)
+{
+    wrapCase("geometry stage, plain first", WRAP_BORDER, SHAPE_GEOMETRY, 0);
+    wrapCase("geometry stage, wrapped first", WRAP_BORDER, SHAPE_GEOMETRY, 1);
+    wrapCase("evaluation stage, plain first", WRAP_BORDER, SHAPE_TESS, 0);
+    wrapCase("evaluation stage, wrapped first", WRAP_BORDER, SHAPE_TESS, 1);
+    wrapCase("vertex stage of a tessellation program, plain first", WRAP_BORDER, SHAPE_TESS_VERTEX, 0);
+    wrapCase("vertex stage of a tessellation program, wrapped first", WRAP_BORDER, SHAPE_TESS_VERTEX, 1);
+    wrapCase("control stage, plain first", WRAP_BORDER, SHAPE_TESS_CONTROL, 0);
+    wrapCase("control stage, wrapped first", WRAP_BORDER, SHAPE_TESS_CONTROL, 1);
+    wrapCase("cull-distance twin, plain first", WRAP_BIAS, SHAPE_CULL, 0);
+    wrapCase("cull-distance twin, wrapped first", WRAP_BIAS, SHAPE_CULL, 1);
+}
+
+// set the default-block values the name cases read, by name; a name the
+// program does not have is location -1, which glUniform ignores
+static bool wrapNamesValues;
+
+// An application shader with names like the wrapper's own, drawn plain (no
+// bias) then wrapped (bias of one). Blue and alpha come from the shader's own
+// values and must match in both forms.
+static void wrapNamesCase(const char *what, const char *fs, int want_b, int want_a)
+{
+    static const char *VS = "#version 450\n" WRAP_VS_BODY
+        "void main() { uv = p * 0.5 + 0.5; gl_Position = place(p); }\n";
+    const char *s[2] = { VS, fs };
+    const GLenum k[2] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+    MGLTestTarget target;
+    GLuint prog, tex, vbo, vao;
+    unsigned char *px, c[2][4];
+
+    prog = wrapLink(s, k, 2);
+    CHECK_MSG(prog != 0, "%s: did not link", what);
+    if (!prog || !mgl_target_create(&target, 24, 8, GL_RGBA8, 0))
+        return;
+
+    glActiveTexture(GL_TEXTURE0);
+    tex = wrapTexture();
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "t"), 0);
+    if (wrapNamesValues)
+    {
+        glUniform1f(glGetUniformLocation(prog, "uTexParams.lodBias"), 0.5f);
+        glUniform1f(glGetUniformLocation(prog, "myTexP.lodBias"), 0.25f);
+        glUniform1f(glGetUniformLocation(prog, "plain.lodBias"), 0.25f);
+        glUniform1f(glGetUniformLocation(prog, "MGL_TEX_WRAP"), 0.5f);
+        glUniform1f(glGetUniformLocation(prog, "MGL_LOD_BIAS"), 0.5f);
+    }
+
+    mgl_target_bind(&target);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    for (int i = 0; i < 2; i++)
+    {
+        wrapSet(WRAP_BIAS, i, prog, tex, 0);
+        glUniform1i(glGetUniformLocation(prog, "slot"), i);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    px = mgl_read_rgba8(&target);
+    for (int i = 0; i < 2; i++)
+        mgl_pixel_at(px, &target, i * 8 + 3, 3, c[i]);
+    free(px);
+
+    for (int i = 0; i < 2; i++)
+    {
+        const unsigned char *g = c[i];
+        bool level = i ? g[0] == 0 && g[1] == 255 : g[0] == 255 && g[1] == 0;
+
+        CHECK_MSG(level && abs(g[2] - want_b) <= 2 && abs(g[3] - want_a) <= 2,
+                  "%s, draw %d (%s) read %d %d %d %d, wanted %s level and %d %d", what, i,
+                  i ? "needs the wrapper" : "plain", g[0], g[1], g[2], g[3], i ? "the green" : "the red",
+                  want_b, want_a);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&target);
+}
+
+// the fence rewrites reads of a record's lodBias; the application's own
+// lodBias members must keep their values
+GPU_TEST(tex_sampler_params, an_application_lod_bias_member_keeps_its_value_in_both_forms)
+{
+        // any other .lodBias read would leave the shader unfenced and hide a wrong
+        // rewrite, so the plain name is a case of its own
+    static const char *FS_NAMES = "#version 450\n"
+        "struct P { float lodBias; };\n"
+        "uniform P uTexParams;\nuniform P myTexP;\n"
+        "uniform sampler2D t;\nin vec2 uv;\nout vec4 o;\n"
+        "void main() { o = vec4(texture(t, uv).rg, uTexParams.lodBias + myTexP.lodBias, 1.0); }\n";
+    static const char *FS_PLAIN = "#version 450\n"
+        "struct P { float lodBias; };\n"
+        "uniform P plain;\n"
+        "uniform sampler2D t;\nin vec2 uv;\nout vec4 o;\n"
+        "void main() { o = vec4(texture(t, uv).rg, 0.0, plain.lodBias); }\n";
+    static const char *FS_BLOCK = "#version 450\n"
+        "layout(std140, binding = 3) uniform TexP { float lodBias; } spvTexP;\n"
+        "uniform sampler2D t;\nin vec2 uv;\nout vec4 o;\n"
+        "void main() { o = vec4(texture(t, uv).rg, spvTexP.lodBias, 1.0); }\n";
+    GLuint ubo;
+    const float half[4] = { 0.5f, 0, 0, 0 };
+
+    glGenBuffers(1, &ubo);
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof half, half, GL_STATIC_DRAW);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 3, ubo);
+    wrapNamesCase("a uniform block instance named like a record", FS_BLOCK, 128, 255);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 3, 0);
+    glDeleteBuffers(1, &ubo);
+
+    wrapNamesValues = true;
+    wrapNamesCase("structs named like records", FS_NAMES, 191, 255);
+    wrapNamesCase("a struct with another name", FS_PLAIN, 0, 64);
+    wrapNamesValues = false;
+}
+
+// The wrapper macros start with gl_MGL, which no application can declare
+// (GLSL 4.60 3.7). The first spellings link and read their own values; the
+// gl_MGL ones are refused by the compiler.
+GPU_TEST(tex_sampler_params, application_names_do_not_collide_with_the_wrapper_macros)
+{
+    static const char *names[] = { "MGL_TEX_WRAP", "MGL_LOD_BIAS", "gl_MGLTexWrap", "gl_MGLLodBias" };
+    static const char *kinds[] = { "uniform", "function", "local" };
+    // each leaves b = 0.5
+    static const char *const decl[3] = { "uniform float %s;\n", "float %s(float v) { return v + 0.5; }\n", "" };
+    static const char *const use[3] = {
+        "    float b = %s;\n", "    float b = %s(0.0);\n", "    float %s = 0.5;\n    float b = %s;\n",
+    };
+    static const char *VS = "#version 450\n" WRAP_VS_BODY
+        "void main() { uv = p * 0.5 + 0.5; gl_Position = place(p); }\n";
+
+    for (int n = 0; n < 4; n++)
+        for (int k = 0; k < 3; k++)
+        {
+            char d[128], u[256], fs[1024], what[128], log[4096];
+            const char *id = names[n];
+
+            snprintf(d, sizeof d, decl[k], id);
+            snprintf(u, sizeof u, use[k], id, id);
+            snprintf(fs, sizeof fs,
+                     "#version 450\nuniform sampler2D t;\nin vec2 uv;\nout vec4 o;\n%s"
+                     "void main() {\n%s    o = vec4(texture(t, uv).rg, b, 1.0);\n}\n", d, u);
+            snprintf(what, sizeof what, "%s as a %s", id, kinds[k]);
+
+            if (n >= 2)
+            {
+                GLuint prog = mgl_build_program(VS, fs, log, sizeof log);
+
+                mgl_drain_errors();
+                CHECK_MSG(prog == 0, "%s: built, want a compile error (GLSL 4.60 3.7)", what);
+                if (prog)
+                    glDeleteProgram(prog);
+                continue;
+            }
+
+            wrapNamesValues = true;
+            wrapNamesCase(what, fs, 128, 255);
+            wrapNamesValues = false;
+        }
+}
+
+GPU_TEST(tex_sampler_params, the_wrapper_follows_the_state_in_a_dispatch)
+{
+    static const char *CS =
+        "#version 450\n"
+        "layout(local_size_x = 1) in;\n"
+        "uniform sampler2D t;\n"
+        "uniform int slot;\n"
+        "layout(std430, binding = 0) buffer Out { vec4 v[]; };\n"
+        "void main() { v[slot] = textureLod(t, vec2(2.5), 0.0); }\n";
+    static const GLfloat border[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+    const char *s[1] = { CS };
+    const GLenum k[1] = { GL_COMPUTE_SHADER };
+
+    for (int first = 0; first < 2; first++)
+    {
+        GLuint prog = wrapLink(s, k, 1), tex, buf;
+        GLfloat out[6][4] = { { 0 } };
+
+        if (!prog)
+            return;
+
+        glActiveTexture(GL_TEXTURE0);
+        tex = wrapTexture();
+        glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
+        glGenBuffers(1, &buf);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof out, out, GL_DYNAMIC_READ);
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "t"), 0);
+
+        for (int i = 0; i < 3; i++)
+        {
+            wrapSet(WRAP_BORDER, (i & 1) ^ first, prog, tex, 0);
+            glUniform1i(glGetUniformLocation(prog, "slot"), i);
+            glDispatchCompute(1, 1, 1);
+        }
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof out, out);
+
+        for (int i = 0; i < 3; i++)
+        {
+            int wrapped = (i & 1) ^ first;
+            bool ok = wrapped ? fabsf(out[i][0] - 0.25f) < 0.01f && fabsf(out[i][2] - 0.75f) < 0.01f
+                              : out[i][0] == 1.0f && out[i][1] == 0.0f;
+
+            CHECK_MSG(ok, "%s first, dispatch %d (%s) read %.3f %.3f %.3f %.3f", first ? "wrapped" : "plain", i,
+                      wrapped ? "needs the wrapper" : "plain", out[i][0], out[i][1], out[i][2], out[i][3]);
+        }
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        glDeleteBuffers(1, &buf);
+        glDeleteTextures(1, &tex);
+        glDeleteProgram(prog);
+    }
+}
+
+// After a draw left out for a failed wrapped form, later draws with nothing
+// changed (or only the viewport, or a flush) are left out too, and the plain
+// form draws again once the bias is gone. Both failure modes (1: a compiler
+// error, remembered; 2: an internal one, tried again), each with its own source.
+GPU_TEST(tex_sampler_params, draws_after_one_left_out_for_a_failed_wrapper_are_left_out_too)
+{
+    static const unsigned char grey[4] = { 100, 100, 100, 255 };
+    MGLTestTarget t;
+    GLuint tex, vao, vbo;
+    char fs[512], log[2048];
+
+    if (!mgl_target_create(&t, 16, 4, GL_RGBA8, 0)) { CHECK(0); return; }
+    mgl_target_bind(&t);
+    vao = mgl_fullscreen_quad(&vbo);
+    glGenTextures(1, &tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 3, GL_RGBA8, 4, 4);
+    for (int l = 0; l < 3; l++)
+    {
+        unsigned char px[16 * 4];
+
+        for (int i = 0; i < 16; i++)
+            memcpy(px + i * 4, grey, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, l, 0, 0, 4 >> l, 4 >> l, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+
+    for (int fail = 1; fail <= 2; fail++)
+    {
+        GLuint prog;
+        unsigned char *all, c[4];
+
+        snprintf(fs, sizeof fs,
+                 "#version 450 core\n"
+                 "uniform sampler2D s;\n"
+                 "out vec4 o;\n"
+                 "void main() { o = vec4(texture(s, vec2(0.5)).rgb, %d.0 / 255.0); }\n", 250 + fail);
+        prog = mgl_build_program(SH_VS, fs, log, sizeof log);
+        CHECK_MSG(prog != 0, "program did not build: %s", log);
+        if (!prog)
+            continue;
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "s"), 0);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        // plain, so its pipeline is bound when the failing state comes
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, 0.0f);
+        glViewport(0, 0, 4, 4);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+
+        MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, fail);
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, 1.0f);
+        glViewport(4, 0, 4, 4);
+        for (int i = 0; i < 3; i++)
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        glViewport(8, 0, 4, 4);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glFlush();
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, 0);
+
+        // the bias gone, the plain form draws
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, 0.0f);
+        glViewport(12, 0, 4, 4);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+
+        all = mgl_read_rgba8(&t);
+        for (int col = 0; col < 4 && all; col++)
+        {
+            bool drawn;
+
+            mgl_pixel_at(all, &t, col * 4 + 2, 2, c);
+            drawn = c[3] != 0;
+            if (col == 0 || col == 3)
+                CHECK_MSG(drawn && abs(c[0] - 100) <= 2, "failure mode %d, column %d: %d,%d,%d,%d, want the plain draw",
+                          fail, col, c[0], c[1], c[2], c[3]);
+            else
+                CHECK_MSG(!drawn, "failure mode %d, column %d drawn (%d,%d,%d,%d), want it left out", fail, col,
+                          c[0], c[1], c[2], c[3]);
+        }
+        free(all);
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, 0.0f);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteTextures(1, &tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
 }

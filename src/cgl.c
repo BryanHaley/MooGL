@@ -49,6 +49,9 @@ void MGLsetCurrentContext(GLMContext ctx);
 void MGLswapBuffers(GLMContext ctx);
 void MGLsetSwapInterval(GLMContext ctx, int interval);
 void mglSetPresentOnFlush(GLMContext ctx, bool on);
+void mglSetSurfaceOpaque(GLMContext ctx, bool opaque);
+bool mglSwapUndefinedFromEnvironment(void);
+void mglSetSwapUndefined(GLMContext ctx, bool on);
 void mglSetReportedVersion(GLMContext ctx, int major, int minor);
 void *CppCreateMGLRendererHeadless(void *glm_ctx);
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels);
@@ -77,6 +80,10 @@ void glDisable(GLenum cap);
 // Another of them: an IOSurface by id into the bound texture, { id, target, internal
 // format, width, height, format, type, plane }, for its IOSurface-backed images.
 #define CGLCP_IOSURFACE_TEXTURE 910
+void glGetIntegerv(GLenum pname, GLint *data);
+void glBindBuffer(GLenum target, GLuint buffer);
+void glPixelStorei(GLenum pname, GLint param);
+void glReadBuffer(GLenum mode);
 
 void mglCGLWatchViews(void);
 bool mglCGLAttachWindow(GLMContext glm, int window_number, void **view);
@@ -88,6 +95,24 @@ void mtlCaptureFrameTick(void);
 
 #define MGL_BGRA                        0x80E1
 #define MGL_UNSIGNED_INT_8_8_8_8_REV    0x8367
+#define MGL_FRONT                       0x0404
+#define MGL_BACK                        0x0405
+#define MGL_READ_BUFFER                 0x0C02
+#define MGL_PACK_SWAP_BYTES             0x0D00
+#define MGL_PACK_LSB_FIRST              0x0D01
+#define MGL_PACK_ROW_LENGTH             0x0D02
+#define MGL_PACK_SKIP_ROWS              0x0D03
+#define MGL_PACK_SKIP_PIXELS            0x0D04
+#define MGL_PACK_ALIGNMENT              0x0D05
+#define MGL_PACK_SKIP_IMAGES            0x806B
+#define MGL_PACK_IMAGE_HEIGHT           0x806C
+#define MGL_PIXEL_PACK_BUFFER           0x88EB
+#define MGL_PIXEL_PACK_BUFFER_BINDING   0x88ED
+#define MGL_READ_FRAMEBUFFER            0x8CA8
+#define MGL_READ_FRAMEBUFFER_BINDING    0x8CAA
+
+void glBindFramebuffer(GLenum target, GLuint framebuffer);
+#define mglBindFramebuffer glBindFramebuffer
 #define MGL_DEPTH_COMPONENT             0x1902
 #define MGL_FLOAT                       0x1406
 #define MGL_STENCIL_INDEX8              0x8D48
@@ -99,6 +124,7 @@ struct _CGLPixelFormatObject {
     GLuint refs;
     GLint depth, stencil, profile;
     GLboolean double_buffer;
+    GLboolean backing_store;    // kCGLPFABackingStore: BACK must keep its contents across a swap
 };
 
 struct _CGLContextObject {
@@ -188,6 +214,7 @@ CGLError CGLChoosePixelFormat(const CGLPixelFormatAttribute *attribs, CGLPixelFo
             case kCGLPFADepthSize: p->depth = value; break;
             case kCGLPFAStencilSize: p->stencil = value; break;
             case kCGLPFADoubleBuffer: p->double_buffer = 1; break;
+            case kCGLPFABackingStore: p->backing_store = 1; break;
             case kCGLPFAOpenGLProfile:
                 if (value != kCGLOGLPVersion_Legacy && value != kCGLOGLPVersion_GL3_Core &&
                     value != kCGLOGLPVersion_GL4_Core)
@@ -264,6 +291,9 @@ CGLError CGLDescribePixelFormat(CGLPixelFormatObj pix, GLint pix_num, CGLPixelFo
         case kCGLPFADepthSize: *value = pix->depth > 0 ? 32 : 0; break;
         case kCGLPFAStencilSize: *value = pix->stencil > 0 ? 8 : 0; break;
         case kCGLPFADoubleBuffer: *value = pix->double_buffer; break;
+        // BACK survives a swap unless MGL_SWAP_UNDEFINED is set and the format didn't
+        // ask for it
+        case kCGLPFABackingStore: *value = pix->backing_store || !mglSwapUndefinedFromEnvironment(); break;
         case kCGLPFAOpenGLProfile: *value = pix->profile; break;
         case kCGLPFAAccelerated: *value = 1; break;
         case kCGLPFAVirtualScreenCount: *value = 1; break;
@@ -327,6 +357,16 @@ CGLError CGLCreateContext(CGLPixelFormatObj pix, CGLContextObj share, CGLContext
     c->surface_order = 1;
     MGLsetSwapInterval(c->glm, 1);
     mglSetPresentOnFlush(c->glm, !pix->double_buffer);
+    // an explicit kCGLPFABackingStore request beats MGL_SWAP_UNDEFINED
+    if (pix->backing_store && mglSwapUndefinedFromEnvironment())
+    {
+        static bool said;
+
+        mglSetSwapUndefined(c->glm, false);
+        if (!said)
+            MGL_INFO("MGL: MGL_SWAP_UNDEFINED ignored for a context whose pixel format asks for kCGLPFABackingStore\n");
+        said = true;
+    }
     if (pix->profile == kCGLOGLPVersion_Legacy)
         mglSetReportedVersion(c->glm, 2, 1);
 
@@ -403,46 +443,67 @@ CGLContextObj CGLGetCurrentContext(void)
     return current;
 }
 
+// Copies the shown frame into the CGLSetOffScreen memory. Every bit of the
+// app's state it touches is put back, and it raises no GL error.
+static void copyOffScreen(CGLContextObj ctx)
+{
+    static const GLenum pack[] = {
+        MGL_PACK_SWAP_BYTES, MGL_PACK_LSB_FIRST, MGL_PACK_ROW_LENGTH, MGL_PACK_SKIP_ROWS,
+        MGL_PACK_SKIP_PIXELS, MGL_PACK_IMAGE_HEIGHT, MGL_PACK_SKIP_IMAGES
+    };
+    GLint saved[sizeof pack / sizeof pack[0]], align = 4, read_fbo = 0, pbo = 0, read_buffer = 0;
+    GLsizei w = ctx->off_width, h = ctx->off_height;
+
+    if (w <= 0 || h <= 0)
+        return;
+
+    glGetIntegerv(MGL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+    glGetIntegerv(MGL_PIXEL_PACK_BUFFER_BINDING, &pbo);
+    glGetIntegerv(MGL_PACK_ALIGNMENT, &align);
+    for (unsigned i = 0; i < sizeof pack / sizeof pack[0]; i++)
+        glGetIntegerv(pack[i], &saved[i]);
+
+    mglBindFramebuffer(MGL_READ_FRAMEBUFFER, 0);
+    glGetIntegerv(MGL_READ_BUFFER, &read_buffer);
+    glBindBuffer(MGL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(MGL_PACK_ALIGNMENT, 4);
+    for (unsigned i = 0; i < sizeof pack / sizeof pack[0]; i++)
+        glPixelStorei(pack[i], 0);
+    glReadBuffer(ctx->pix && ctx->pix->double_buffer ? MGL_BACK : MGL_FRONT);
+
+    // One read, then flip the rows here: each read waits for the GPU.
+    size_t rb = (size_t)ctx->off_rowbytes;
+    char *base = ctx->off_base, *tmp = malloc(rb);
+    glPixelStorei(MGL_PACK_ROW_LENGTH, (GLint)(rb / 4));
+    glReadPixels(0, 0, w, h, MGL_BGRA, MGL_UNSIGNED_INT_8_8_8_8_REV, base);
+    for (GLsizei y = 0; tmp && y < h / 2; y++) {
+        memcpy(tmp, base + (size_t)y * rb, rb);
+        memcpy(base + (size_t)y * rb, base + (size_t)(h - 1 - y) * rb, rb);
+        memcpy(base + (size_t)(h - 1 - y) * rb, tmp, rb);
+    }
+    free(tmp);
+
+    glReadBuffer((GLenum)read_buffer);
+    for (unsigned i = 0; i < sizeof pack / sizeof pack[0]; i++)
+        glPixelStorei(pack[i], saved[i]);
+    glPixelStorei(MGL_PACK_ALIGNMENT, align);
+    glBindBuffer(MGL_PIXEL_PACK_BUFFER, (GLuint)pbo);
+    mglBindFramebuffer(MGL_READ_FRAMEBUFFER, (GLuint)read_fbo);
+}
+
 CGLError CGLFlushDrawable(CGLContextObj ctx)
 {
     if (ctx == NULL)
         return kCGLBadContext;
     mtlCaptureFrameTick();
 
-    // offscreen, the frame goes to the application's memory, bottom row last:
-    // the default framebuffer's, whatever the application has bound to read
+    // offscreen, the frame goes to the app's memory bottom row last; on a
+    // double-buffered context the flush is a swap
     if (ctx->off_base && ctx->glm == MGLgetCurrentContext())
     {
-        static const GLenum pack[] = { 0x0D02 /* ROW_LENGTH */, 0x0D03 /* SKIP_ROWS */, 0x0D04 /* SKIP_PIXELS */,
-                                       0x0D05 /* ALIGNMENT */ };
-        GLint fbo = 0, buf = 0, pbo = 0, saved[4];
-
-        glGetIntegerv(0x8CAA /* READ_FRAMEBUFFER_BINDING */, &fbo);
-        glGetIntegerv(0x0C02 /* READ_BUFFER */, &buf);
-        glGetIntegerv(0x88ED /* PIXEL_PACK_BUFFER_BINDING */, &pbo);
-        for (int i = 0; i < 4; i++)
-            glGetIntegerv(pack[i], &saved[i]);
-        glBindFramebuffer(0x8CA8 /* READ_FRAMEBUFFER */, 0);
-        glReadBuffer(ctx->pix->double_buffer ? 0x0405 /* BACK */ : 0x0404 /* FRONT */);
-        glBindBuffer(0x88EB /* PIXEL_PACK_BUFFER */, 0);
-        for (int i = 0; i < 4; i++)
-            glPixelStorei(pack[i], i == 3 ? 4 : 0);
-        // One read, then flip the rows here: each read waits for the GPU.
-        size_t rb = (size_t)ctx->off_rowbytes, h = (size_t)ctx->off_height;
-        char *base = ctx->off_base, *tmp = malloc(rb);
-        glPixelStorei(0x0D02 /* ROW_LENGTH */, (GLint)(rb / 4));
-        glReadPixels(0, 0, ctx->off_width, ctx->off_height, MGL_BGRA, MGL_UNSIGNED_INT_8_8_8_8_REV, base);
-        for (size_t y = 0; tmp && y < h / 2; y++) {
-            memcpy(tmp, base + y * rb, rb);
-            memcpy(base + y * rb, base + (h - 1 - y) * rb, rb);
-            memcpy(base + (h - 1 - y) * rb, tmp, rb);
-        }
-        free(tmp);
-        for (int i = 0; i < 4; i++)
-            glPixelStorei(pack[i], saved[i]);
-        glBindBuffer(0x88EB, (GLuint)pbo);
-        glReadBuffer((GLenum)buf);
-        glBindFramebuffer(0x8CA8, (GLuint)fbo);
+        copyOffScreen(ctx);
+        if (ctx->pix && ctx->pix->double_buffer)
+            MGLswapBuffers(ctx->glm);
         return kCGLNoError;
     }
 
@@ -566,6 +627,8 @@ CGLError CGLSetParameter(CGLContextObj ctx, CGLContextParameter pname, const GLi
             return kCGLNoError;
         case kCGLCPSurfaceOpacity:
             ctx->surface_opacity = params[0];
+            // 0 lets what is behind the window show through where alpha is below 1
+            mglSetSurfaceOpaque(ctx->glm, params[0] != 0);
             return kCGLNoError;
         case kCGLCPSurfaceOrder:
             ctx->surface_order = params[0];

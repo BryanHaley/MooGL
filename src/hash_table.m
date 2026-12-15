@@ -288,6 +288,22 @@ void insertHashElement(HashTable *table, GLuint name, void *data)
     unlockTable(table);
 }
 
+void releaseHashName(HashTable *table, GLuint name)
+{
+    lockTable(table);
+    if (name >= table->size || table->keys[name].data == NULL)
+        releaseName(table, name);
+    unlockTable(table);
+}
+
+void removeHashElement(HashTable *table, GLuint name)
+{
+    lockTable(table);
+    if (name < table->size)
+        table->keys[name].data = NULL;
+    unlockTable(table);
+}
+
 void deleteHashElement(HashTable *table, GLuint name)
 {
     lockTable(table);

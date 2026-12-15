@@ -10,6 +10,7 @@
 
 #define GL_GLEXT_PROTOTYPES 1
 #include "glcorearb.h"
+#include "mgl_test_switches.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -50,8 +51,42 @@ GLuint mgl_build_compute_program(const char *cs_src, char *log, int log_size);
 // Drains and returns the first GL error, or GL_NO_ERROR.
 GLenum mgl_drain_errors(void);
 
+// MGL_TEST_STRESS=1 also runs the slow tests that can hang the GPU
+int mgl_stress_tests(void);
+
 // A VAO with one vec2 attribute at location 0 covering the viewport as 2 triangles.
 GLuint mgl_fullscreen_quad(GLuint *out_vbo);
+
+// work a game can leave open on the command buffer before its next call
+typedef enum {
+    MGL_OPEN_COMPUTE,
+    MGL_OPEN_DRAW,
+    MGL_OPEN_CLEAR,
+    MGL_OPEN_FENCE,
+    MGL_OPEN_WORK_KINDS
+} MGLOpenWork;
+
+extern const char *const mgl_open_work_names[MGL_OPEN_WORK_KINDS];
+
+// Clears the draw framebuffer red, then: a draw paints it green, the clear
+// makes its lower-left 2x2 blue, the dispatch writes i + 1 to a 16-uint SSBO
+// left at binding 7. Program, vertex array and clear state are restored.
+void mgl_leave_open(MGLOpenWork how);
+
+// What mgl_leave_open left at x,y of the framebuffer, as RGBA8
+void mgl_open_work_pixel(MGLOpenWork how, int x, int y, unsigned char rgba[4]);
+
+// NULL if px (RGBA8, bottom row first) matches; otherwise the first wrong pixel
+const char *mgl_open_work_check(MGLOpenWork how, const unsigned char *px, int w, int h);
+
+// Draws prog (vec2 position at location 0) with glDrawArrays, glDrawElements and
+// glMultiDrawElementsIndirect into three columns. Returns how many failed.
+int mgl_draw_three_ways(GLuint prog, const unsigned char want[4], char *why, int why_size);
+
+// Commits n command buffers that the driver is told failed with Metal error
+// code (0: GPU hang; 4: ignored), and waits for them. Returns how many were
+// committed, or -1 if its kernel did not build.
+int mgl_fail_command_buffers(int n, unsigned code);
 
 #ifdef __cplusplus
 }
