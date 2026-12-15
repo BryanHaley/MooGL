@@ -30,6 +30,10 @@
 #include "pixel_convert.h"
 
 #include "pixel_utils.h"
+
+#ifdef MGL_COMPAT_CONTEXTS
+void mglCompatClearAccum(GLMContext ctx);
+#endif
 #include "glm_context.h"
 #include "buffers.h"
 #include "mgl_log.h"
@@ -99,8 +103,7 @@ void mglClear(GLMContext ctx, GLbitfield mask)
     GLbitfield valid = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
 
 #ifdef MGL_COMPAT_CONTEXTS
-    // compatibility contexts accept the accumulation bit but have no accumulation
-    // buffer, so it clears nothing
+    // compatibility contexts accept the accumulation bit
 #ifdef MGL_OGL_ES
     if (ctx->compat && ctx->es == NULL)
 #else
@@ -115,6 +118,10 @@ void mglClear(GLMContext ctx, GLbitfield mask)
         ERROR_RETURN(GL_INVALID_VALUE);
     }
 
+#ifdef MGL_COMPAT_CONTEXTS
+    GLbitfield accum = mask & GL_ACCUM_BUFFER_BIT;
+#endif
+
     mask &= GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
 
     // the window's draw buffer GL_NONE: no colour buffer is cleared (17.4.3)
@@ -126,6 +133,11 @@ void mglClear(GLMContext ctx, GLbitfield mask)
 
     // under GL_LEFT or GL_FRONT_AND_BACK both window colour buffers are cleared
     clearMask(ctx, mask);
+
+#ifdef MGL_COMPAT_CONTEXTS
+    if (accum && ctx->compat && ctx->state.framebuffer == NULL)
+        mglCompatClearAccum(ctx);
+#endif
 }
 
 void mglClearColor(GLMContext ctx, GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha)

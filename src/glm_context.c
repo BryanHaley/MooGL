@@ -543,6 +543,9 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
         if (ctx->compat)
         {
             STATE_VAR(context_profile_mask) = GL_CONTEXT_COMPATIBILITY_PROFILE_BIT;
+            // made at its first use; a windowing layer sets MGL_ACCUM_BITS from its pixel format
+            if ((profile & MGL_CONTEXT_ES_PROFILE_BIT) == 0)
+                ctx->accum_bits = 16;
             // loaders that read this bit (LWJGL) leave out deprecated functions
             ctx->context_flags &= ~GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
             STATE_VAR(context_flags) &= ~GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
@@ -573,6 +576,23 @@ GLMContext MGLgetCurrentContext(void)
     return _ctx;
 }
 
+void mglSetPresentOnFlush(GLMContext ctx, bool on);
+
+// MGL_WINDOW_SAMPLES as Metal can have it: the next power of two up, at most
+// the device's most; 0 for a window with one sample
+GLuint mglWindowSampleCount(GLMContext ctx)
+{
+    GLuint want = ctx->window_samples, most = ctx->state.var.max_samples, n = 2;
+
+    if (want <= 1 || most <= 1)
+        return 0;
+
+    while (n < want && n < most)
+        n *= 2;
+
+    return n > most ? most : n;
+}
+
 void MGLset(GLMContext ctx, GLenum param, GLuint value)
 {
     if (ctx == NULL)
@@ -598,6 +618,11 @@ void MGLset(GLMContext ctx, GLenum param, GLuint value)
                 mtlTestAction(ctx->mtl_funcs.mtlObj, param, value);
             break;
         case MGL_SWAP_UNDEFINED: ctx->swap_undefined = value != 0; break;
+#ifdef MGL_COMPAT_CONTEXTS
+        case MGL_ACCUM_BITS: ctx->accum_bits = ctx->compat && value ? 16 : 0; break;
+#endif
+        case MGL_SINGLE_BUFFER: mglSetPresentOnFlush(ctx, value != 0); break;
+        case MGL_WINDOW_SAMPLES: ctx->window_samples = value > 1 ? value : 0; break;
     }
 }
 
@@ -731,6 +756,9 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_CONTEXT_FLAGS: *data = ctx->context_flags; break;
         case MGL_SWAP_INTERVAL: *data = ctx->swap_interval; break;
         case MGL_SWAP_UNDEFINED: *data = ctx->swap_undefined; break;
+        case MGL_ACCUM_BITS: *data = (GLuint)ctx->accum_bits; break;
+        case MGL_SINGLE_BUFFER: *data = ctx->present_on_flush; break;
+        case MGL_WINDOW_SAMPLES: *data = ctx->window_samples; break;
         case MGL_STAT_PIPELINES_BUILT: *data = ctx->stats.pipelines_built; break;
         case MGL_STAT_PIPELINE_LOOKUPS: *data = ctx->stats.pipeline_lookups; break;
         case MGL_STAT_GPU_WAITS: *data = ctx->stats.gpu_waits; break;
@@ -805,8 +833,14 @@ void MGLsetContextFlags(GLMContext ctx, GLuint flags)
         flags &= ~GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
 #endif
 
+    // a core context here is always forward compatible
+    flags |= (ctx->context_flags | ctx->state.var.context_flags) & GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
+
     ctx->context_flags = flags;
     ctx->state.var.context_flags = flags;
+
+    // GL 4.6 20.8: a debug context starts with GL_DEBUG_OUTPUT on
+    ctx->state.caps.debug_output = (flags & GL_CONTEXT_FLAG_DEBUG_BIT) != 0;
 }
 
 void MGLswapBuffers(GLMContext ctx)

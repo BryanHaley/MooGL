@@ -29,6 +29,8 @@
 #include "glm_context.h"
 #include "compat.h"
 #include "mgl_log.h"
+#include "pixel_utils.h"
+#include "pixel_convert.h"
 
 #ifdef MGL_COMPAT_CONTEXTS
 
@@ -392,10 +394,260 @@ static bool colorFormat(GLenum format)
     return false;
 }
 
+// --- pixel transfer ------------------------------------------------------------------
+
+void mglReadPixels(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type,
+                   void *pixels);
+void mglBufferSubData(GLMContext ctx, GLenum target, GLintptr offset, GLsizeiptr size, const void *data);
+
+static GLuint *mapSize(GLMContext ctx, GLenum map)
+{
+    switch (map)
+    {
+        case GL_PIXEL_MAP_I_TO_I: return &STATE(var.pixel_map_i_to_i_size);
+        case GL_PIXEL_MAP_S_TO_S: return &STATE(var.pixel_map_s_to_s_size);
+        case GL_PIXEL_MAP_I_TO_R: return &STATE(var.pixel_map_i_to_r_size);
+        case GL_PIXEL_MAP_I_TO_G: return &STATE(var.pixel_map_i_to_g_size);
+        case GL_PIXEL_MAP_I_TO_B: return &STATE(var.pixel_map_i_to_b_size);
+        case GL_PIXEL_MAP_I_TO_A: return &STATE(var.pixel_map_i_to_a_size);
+        case GL_PIXEL_MAP_R_TO_R: return &STATE(var.pixel_map_r_to_r_size);
+        case GL_PIXEL_MAP_G_TO_G: return &STATE(var.pixel_map_g_to_g_size);
+        case GL_PIXEL_MAP_B_TO_B: return &STATE(var.pixel_map_b_to_b_size);
+        case GL_PIXEL_MAP_A_TO_A: return &STATE(var.pixel_map_a_to_a_size);
+    }
+
+    return NULL;
+}
+
+// GL 4.6 compatibility 8.4.4: kind 0 floats, 1 uints, 2 ushorts. Index maps
+// keep integers; colour maps scale the integers to 0..1.
+static void pixelMap(GLMContext ctx, GLenum map, GLsizei size, const void *values, int kind)
+{
+    GLuint *n = mapSize(ctx, map);
+    bool index = map == GL_PIXEL_MAP_I_TO_I || map == GL_PIXEL_MAP_S_TO_S;
+    bool from_index = map <= GL_PIXEL_MAP_I_TO_A;
+    GLfloat *t;
+    const GLubyte *src = (const GLubyte *)values;
+    Buffer *pub = STATE(buffers[_PIXEL_UNPACK_BUFFER]);
+
+    ERROR_CHECK_RETURN(n != NULL, GL_INVALID_ENUM);
+    ERROR_CHECK_RETURN(size >= 1 && size <= MGL_COMPAT_PIXEL_MAP, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(!from_index || (size & (size - 1)) == 0, GL_INVALID_VALUE);
+
+    if (pub)
+    {
+        src = (const GLubyte *)mglBufferCPUData(ctx, pub);
+        ERROR_CHECK_RETURN(src != NULL, GL_INVALID_OPERATION);
+        src += (uintptr_t)values;
+    }
+
+    if (src == NULL)
+        return;
+
+    t = C->pixel_map[map - GL_PIXEL_MAP_I_TO_I];
+    for (GLsizei i = 0; i < size; i++)
+    {
+        if (kind == 0)
+            t[i] = ((const GLfloat *)src)[i];
+        else if (kind == 1)
+            t[i] = index ? (GLfloat)((const GLuint *)src)[i] : (GLfloat)((const GLuint *)src)[i] / 4294967295.0f;
+        else
+            t[i] = index ? (GLfloat)((const GLushort *)src)[i] : (GLfloat)((const GLushort *)src)[i] / 65535.0f;
+    }
+    *n = (GLuint)size;
+}
+
+static void cPixelMapfv(GLMContext ctx, GLenum map, GLsizei size, const GLfloat *v) { pixelMap(ctx, map, size, v, 0); }
+static void cPixelMapuiv(GLMContext ctx, GLenum map, GLsizei size, const GLuint *v) { pixelMap(ctx, map, size, v, 1); }
+static void cPixelMapusv(GLMContext ctx, GLenum map, GLsizei size, const GLushort *v) { pixelMap(ctx, map, size, v, 2); }
+
+static void getPixelMap(GLMContext ctx, GLenum map, GLsizei buf_size, void *values, int kind)
+{
+    GLuint *n = mapSize(ctx, map);
+    bool index = map == GL_PIXEL_MAP_I_TO_I || map == GL_PIXEL_MAP_S_TO_S;
+    size_t elem = kind == 2 ? 2 : 4;
+    GLubyte *dst = (GLubyte *)values;
+    Buffer *pb = STATE(buffers[_PIXEL_PACK_BUFFER]);
+    GLfloat *t;
+    GLubyte tmp[MGL_COMPAT_PIXEL_MAP * 4];
+
+    ERROR_CHECK_RETURN(n != NULL, GL_INVALID_ENUM);
+    ERROR_CHECK_RETURN(buf_size < 0 || (size_t)buf_size >= *n * elem, GL_INVALID_OPERATION);
+
+    t = C->pixel_map[map - GL_PIXEL_MAP_I_TO_I];
+    for (GLuint i = 0; i < *n; i++)
+    {
+        GLfloat v = t[i];
+
+        if (kind == 0)
+            ((GLfloat *)tmp)[i] = v;
+        else if (kind == 1)
+            ((GLuint *)tmp)[i] = index ? (GLuint)v : (GLuint)(fminf(fmaxf(v, 0.0f), 1.0f) * 4294967295.0);
+        else
+            ((GLushort *)tmp)[i] = index ? (GLushort)v : (GLushort)lrintf(fminf(fmaxf(v, 0.0f), 1.0f) * 65535.0f);
+    }
+
+    if (pb)
+        mglBufferSubData(ctx, GL_PIXEL_PACK_BUFFER, (GLintptr)values, (GLsizeiptr)(*n * elem), tmp);
+    else if (dst)
+        memcpy(dst, tmp, *n * elem);
+}
+
+static void cGetPixelMapfv(GLMContext ctx, GLenum map, GLfloat *v) { getPixelMap(ctx, map, -1, v, 0); }
+static void cGetPixelMapuiv(GLMContext ctx, GLenum map, GLuint *v) { getPixelMap(ctx, map, -1, v, 1); }
+static void cGetPixelMapusv(GLMContext ctx, GLenum map, GLushort *v) { getPixelMap(ctx, map, -1, v, 2); }
+static void cGetnPixelMapfv(GLMContext ctx, GLenum map, GLsizei n, GLfloat *v) { getPixelMap(ctx, map, n, v, 0); }
+static void cGetnPixelMapuiv(GLMContext ctx, GLenum map, GLsizei n, GLuint *v) { getPixelMap(ctx, map, n, v, 1); }
+static void cGetnPixelMapusv(GLMContext ctx, GLenum map, GLsizei n, GLushort *v) { getPixelMap(ctx, map, n, v, 2); }
+
+static bool transferIsPlain(GLMContext ctx)
+{
+    for (int i = 0; i < 4; i++)
+        if (C->pixel_scale[i] != 1.0f || C->pixel_bias[i] != 0.0f)
+            return false;
+
+    return !C->map_color;
+}
+
+// scale and bias, then the colour maps (GL 4.6 compatibility 8.4.4)
+static void transferPixels(GLMContext ctx, GLfloat *p, size_t count)
+{
+    for (size_t i = 0; i < count; i++, p += 4)
+        for (int c = 0; c < 4; c++)
+        {
+            GLfloat v = fminf(fmaxf(p[c] * C->pixel_scale[c] + C->pixel_bias[c], 0.0f), 1.0f);
+
+            if (C->map_color)
+            {
+                GLuint n = *mapSize(ctx, GL_PIXEL_MAP_R_TO_R + c);
+
+                v = C->pixel_map[GL_PIXEL_MAP_R_TO_R - GL_PIXEL_MAP_I_TO_I + c][lrintf(v * (GLfloat)(n - 1))];
+            }
+            p[c] = v;
+        }
+}
+
+// The colour maps on the scratch texture's w x h pixels, done here as they
+// are rare; the draw then takes no scale or bias.
+static bool mapScratch(GLMContext ctx, GLsizei w, GLsizei h)
+{
+    size_t count = (size_t)w * (size_t)h;
+    GLfloat *p = (GLfloat *)malloc(count * 4 * sizeof(GLfloat));
+    PixelStore pack = STATE(pack), unpack = STATE(unpack);
+    Buffer *pb = STATE(buffers[_PIXEL_PACK_BUFFER]), *ub = STATE(buffers[_PIXEL_UNPACK_BUFFER]);
+
+    if (p == NULL)
+        return false;
+
+    memset(&STATE(pack), 0, sizeof(PixelStore));
+    memset(&STATE(unpack), 0, sizeof(PixelStore));
+    STATE(pack.alignment) = STATE(unpack.alignment) = 1;
+    STATE(buffers[_PIXEL_PACK_BUFFER]) = STATE(buffers[_PIXEL_UNPACK_BUFFER]) = NULL;
+
+    mglGetTexImage(ctx, GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, p);
+    transferPixels(ctx, p, count);
+    mglTexImage2D(ctx, GL_TEXTURE_2D, 0, GL_RGBA32F, w, h, 0, GL_RGBA, GL_FLOAT, p);
+
+    STATE(pack) = pack;
+    STATE(unpack) = unpack;
+    STATE(buffers[_PIXEL_PACK_BUFFER]) = pb;
+    STATE(buffers[_PIXEL_UNPACK_BUFFER]) = ub;
+    free(p);
+    return true;
+}
+
+// the uniforms for a pixel draw: the scale and bias, or none once mapScratch did them
+static void setTransfer(GLMContext ctx, bool mapped)
+{
+    static const GLfloat one[4] = { 1, 1, 1, 1 }, zero[4] = { 0, 0, 0, 0 };
+
+    mglProgramUniform4fv(ctx, C->raster_prog, location(ctx, C->raster_prog, "scale"), 1,
+                         mapped ? one : C->pixel_scale);
+    mglProgramUniform4fv(ctx, C->raster_prog, location(ctx, C->raster_prog, "bias"), 1,
+                         mapped ? zero : C->pixel_bias);
+}
+
+static bool unsignedNormType(GLenum type)
+{
+    switch (type)
+    {
+        case GL_BYTE: case GL_SHORT: case GL_INT: case GL_FLOAT: case GL_HALF_FLOAT:
+        case GL_UNSIGNED_INT_10F_11F_11F_REV: case GL_UNSIGNED_INT_5_9_9_9_REV: case GL_BITMAP:
+            return false;
+    }
+
+    return true;
+}
+
+// GL 4.6 compatibility 18.2.8: a colour read goes through the transfer, and a
+// luminance read sums red, green and blue
+static void cReadPixels(GLMContext ctx, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type,
+                        void *pixels)
+{
+    bool lum = format == GL_LUMINANCE || format == GL_LUMINANCE_ALPHA;
+    bool color = lum || format == GL_RED || format == GL_GREEN || format == GL_BLUE || format == GL_ALPHA ||
+                 format == GL_RG || format == GL_RGB || format == GL_BGR || format == GL_RGBA || format == GL_BGRA;
+    PixelStore pack = STATE(pack);
+    Buffer *pb = STATE(buffers[_PIXEL_PACK_BUFFER]);
+    size_t count = (size_t)(w > 0 ? w : 0) * (size_t)(h > 0 ? h : 0);
+    GLfloat *p;
+
+    if (!color || (!lum && transferIsPlain(ctx)) || count == 0 || !unsignedNormType(type) ||
+        C->render_mode != GL_RENDER || mglPackedPixelSize(format, type) == 0)
+    {
+        C->next.read_pixels(ctx, x, y, w, h, format, type, pixels);
+        return;
+    }
+
+    p = (GLfloat *)malloc(count * 4 * sizeof(GLfloat));
+    if (p == NULL)
+    {
+        C->next.read_pixels(ctx, x, y, w, h, format, type, pixels);
+        return;
+    }
+
+    memset(&STATE(pack), 0, sizeof(PixelStore));
+    STATE(pack.alignment) = 1;
+    STATE(buffers[_PIXEL_PACK_BUFFER]) = NULL;
+    C->next.read_pixels(ctx, x, y, w, h, GL_RGBA, GL_FLOAT, p);
+    STATE(pack) = pack;
+    STATE(buffers[_PIXEL_PACK_BUFFER]) = pb;
+
+    if (STATE(error) == GL_NO_ERROR)
+    {
+        GLuint bpp = mglPackedPixelSize(format, type);
+        size_t pitch = mglPixelStoreRowPitch(&pack, w, bpp);
+        size_t skip = mglPixelStoreSkipBytes2D(&pack, bpp, pitch);
+        GLubyte *row = (GLubyte *)malloc(pitch);
+
+        transferPixels(ctx, p, count);
+        if (lum)
+            for (size_t i = 0; i < count; i++)
+            {
+                p[i * 4] = fminf(p[i * 4] + p[i * 4 + 1] + p[i * 4 + 2], 1.0f);
+                p[i * 4 + 1] = p[i * 4 + 2] = 0.0f;
+            }
+
+        for (GLsizei r = 0; row && r < h; r++)
+        {
+            GLubyte *out = pb ? row : (GLubyte *)pixels + skip + (size_t)r * pitch;
+
+            mglConvertPixels(p + (size_t)r * (size_t)w * 4, (size_t)w * 4 * sizeof(GLfloat), MGL_NF_RGBA32_FLOAT,
+                             out, pitch, format, type, w, 1, GL_FALSE);
+            if (pb)
+                mglBufferSubData(ctx, GL_PIXEL_PACK_BUFFER, (GLintptr)pixels + (GLintptr)(skip + (size_t)r * pitch),
+                                 (GLsizeiptr)((size_t)w * bpp), row);
+        }
+        free(row);
+    }
+
+    free(p);
+}
+
 static void drawPixels(GLMContext ctx, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *pixels, bool packed)
 {
     TexSave save;
-    GLfloat rect[4], scale[4], bias[4];
+    GLfloat rect[4];
 
     if (!programs(ctx))
         return;
@@ -436,12 +688,9 @@ static void drawPixels(GLMContext ctx, GLsizei w, GLsizei h, GLenum format, GLen
     rect[1] = C->raster_pos[1];
     rect[2] = C->zoom_x;
     rect[3] = C->zoom_y;
-    memcpy(scale, C->pixel_scale, sizeof(scale));
-    memcpy(bias, C->pixel_bias, sizeof(bias));
 
     mglProgramUniform4fv(ctx, C->raster_prog, location(ctx, C->raster_prog, "rect"), 1, rect);
-    mglProgramUniform4fv(ctx, C->raster_prog, location(ctx, C->raster_prog, "scale"), 1, scale);
-    mglProgramUniform4fv(ctx, C->raster_prog, location(ctx, C->raster_prog, "bias"), 1, bias);
+    setTransfer(ctx, C->map_color && mapScratch(ctx, w, h));
     mglProgramUniform1f(ctx, C->raster_prog, location(ctx, C->raster_prog, "depth"), C->raster_pos[2]);
 
     drawRect(ctx, C->raster_prog, rect[0], rect[1], rect[0] + w * C->zoom_x, rect[1] + h * C->zoom_y);
@@ -456,10 +705,10 @@ static void cDrawPixels(GLMContext ctx, GLsizei w, GLsizei h, GLenum format, GLe
 
     if (!mglCompatRecording(ctx))
     {
-        if (C->render_mode == GL_SELECT)
+        if (C->render_mode != GL_RENDER)
         {
             if (C->raster_valid)
-                mglCompatSelectRaster(ctx);
+                mglCompatRasterPrimitive(ctx, GL_DRAW_PIXEL_TOKEN);
             return;
         }
 
@@ -480,10 +729,10 @@ static void cDrawPixels(GLMContext ctx, GLsizei w, GLsizei h, GLenum format, GLe
 
 void mglCompatDrawPixelsPacked(GLMContext ctx, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *pixels)
 {
-    if (C->render_mode == GL_SELECT)
+    if (C->render_mode != GL_RENDER)
     {
         if (C->raster_valid)
-            mglCompatSelectRaster(ctx);
+            mglCompatRasterPrimitive(ctx, GL_DRAW_PIXEL_TOKEN);
         return;
     }
 
@@ -555,9 +804,9 @@ void mglCompatBitmapPacked(GLMContext ctx, GLsizei w, GLsizei h, GLfloat xo, GLf
     if (!C->raster_valid)
         return;
 
-    if (C->render_mode == GL_SELECT)
+    if (C->render_mode != GL_RENDER)
     {
-        mglCompatSelectRaster(ctx);
+        mglCompatRasterPrimitive(ctx, GL_BITMAP_TOKEN);
     }
     else if (w > 0 && h > 0 && bits && C->render_mode == GL_RENDER && programs(ctx))
     {
@@ -617,17 +866,17 @@ static void cBitmap(GLMContext ctx, GLsizei w, GLsizei h, GLfloat xo, GLfloat yo
 static void cCopyPixels(GLMContext ctx, GLint x, GLint y, GLsizei w, GLsizei h, GLenum type)
 {
     TexSave save;
-    GLfloat rect[4], scale[4], bias[4];
+    GLfloat rect[4];
 
     ERROR_CHECK_RETURN(w >= 0 && h >= 0, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(type == GL_COLOR || type == GL_DEPTH || type == GL_STENCIL || type == GL_DEPTH_STENCIL,
                        GL_INVALID_ENUM);
     ERROR_CHECK_RETURN(!C->in_begin, GL_INVALID_OPERATION);
 
-    if (C->render_mode == GL_SELECT)
+    if (C->render_mode != GL_RENDER)
     {
         if (C->raster_valid)
-            mglCompatSelectRaster(ctx);
+            mglCompatRasterPrimitive(ctx, GL_COPY_PIXEL_TOKEN);
         return;
     }
 
@@ -642,16 +891,250 @@ static void cCopyPixels(GLMContext ctx, GLint x, GLint y, GLsizei w, GLsizei h, 
     rect[1] = C->raster_pos[1];
     rect[2] = C->zoom_x;
     rect[3] = C->zoom_y;
-    memcpy(scale, C->pixel_scale, sizeof(scale));
-    memcpy(bias, C->pixel_bias, sizeof(bias));
 
     mglProgramUniform4fv(ctx, C->raster_prog, location(ctx, C->raster_prog, "rect"), 1, rect);
-    mglProgramUniform4fv(ctx, C->raster_prog, location(ctx, C->raster_prog, "scale"), 1, scale);
-    mglProgramUniform4fv(ctx, C->raster_prog, location(ctx, C->raster_prog, "bias"), 1, bias);
+    setTransfer(ctx, C->map_color && mapScratch(ctx, w, h));
     mglProgramUniform1f(ctx, C->raster_prog, location(ctx, C->raster_prog, "depth"), C->raster_pos[2]);
 
     drawRect(ctx, C->raster_prog, rect[0], rect[1], rect[0] + w * C->zoom_x, rect[1] + h * C->zoom_y);
     giveUnit(ctx, &save);
+}
+
+// --- the accumulation buffer ----------------------------------------------------------
+
+void mglGenFramebuffers(GLMContext ctx, GLsizei n, GLuint *framebuffers);
+void mglDeleteFramebuffers(GLMContext ctx, GLsizei n, const GLuint *framebuffers);
+void mglProgramUniform2fv(GLMContext ctx, GLuint program, GLint location, GLsizei count, const GLfloat *value);
+void mglBindFramebuffer(GLMContext ctx, GLenum target, GLuint framebuffer);
+void mglFramebufferTexture2D(GLMContext ctx, GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                             GLint level);
+void mglEnable(GLMContext ctx, GLenum cap);
+void mglDisable(GLMContext ctx, GLenum cap);
+void mglBlendFunc(GLMContext ctx, GLenum sfactor, GLenum dfactor);
+void mglBlendEquation(GLMContext ctx, GLenum mode);
+void mglColorMask(GLMContext ctx, GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha);
+void mglViewport(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei height);
+
+// GL_LOAD and GL_ACCUM read the colour copied from the read buffer
+static const char *accum_load_fs =
+    "#version 410 core\n"
+    "uniform sampler2D t;\n"
+    "uniform vec2 origin;\n"
+    "uniform float value;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() { o = texelFetch(t, ivec2(gl_FragCoord.xy - origin), 0) * value; }\n";
+
+static const char *accum_value_fs =
+    "#version 410 core\n"
+    "uniform vec4 value;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() { o = value; }\n";
+
+static const char *accum_return_fs =
+    "#version 410 core\n"
+    "uniform sampler2D t;\n"
+    "uniform float value;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() { o = texelFetch(t, ivec2(gl_FragCoord.xy), 0) * value; }\n";
+
+typedef struct {
+    GLMCaps caps;
+    GLMParams *var;
+    ViewportRect viewport;
+    GLuint draw, read;
+    TexSave unit;
+} AccumSave;
+
+// The passes draw window rectangles with their own state: nothing but the
+// scissor, and the colour mask for GL_RETURN, applies (GL 4.6 compatibility 17.4.5).
+static bool accumEnter(GLMContext ctx, AccumSave *a, GLsizei *w, GLsizei *h)
+{
+    GLsizei fw = 0, fh = 0;
+
+    if (!programs(ctx))
+        return false;
+
+    if (C->accum_load_prog == 0)
+    {
+        C->accum_load_prog = buildProgram(ctx, accum_load_fs);
+        C->accum_value_prog = buildProgram(ctx, accum_value_fs);
+        C->accum_return_prog = buildProgram(ctx, accum_return_fs);
+        if (C->accum_load_prog == 0 || C->accum_value_prog == 0 || C->accum_return_prog == 0)
+            return false;
+        mglProgramUniform1i(ctx, C->accum_load_prog, location(ctx, C->accum_load_prog, "t"), 0);
+        mglProgramUniform1i(ctx, C->accum_return_prog, location(ctx, C->accum_return_prog, "t"), 0);
+    }
+
+    if (ctx->mtl_funcs.mtlDefaultFramebufferSize)
+        ctx->mtl_funcs.mtlDefaultFramebufferSize(ctx, &fw, &fh);
+    if (fw <= 0 || fh <= 0 || (a->var = (GLMParams *)malloc(sizeof(GLMParams))) == NULL)
+        return false;
+
+    a->caps = STATE(caps);
+    memcpy(a->var, &STATE(var), sizeof(GLMParams));
+    a->viewport = STATE(viewport[0]);
+    a->draw = STATE(framebuffer) ? STATE(framebuffer)->name : 0;
+    a->read = STATE(readbuffer) ? STATE(readbuffer)->name : 0;
+    takeUnit(ctx, &a->unit, true);
+
+    // made at its first use, and again when the window changes size
+    if (C->accum_tex == 0)
+        mglGenTextures(ctx, 1, &C->accum_tex);
+    if (C->accum_fbo == 0)
+        mglGenFramebuffers(ctx, 1, &C->accum_fbo);
+
+    if (C->accum_width != fw || C->accum_height != fh)
+    {
+        mglBindTexture(ctx, GL_TEXTURE_2D, C->accum_tex);
+        mglTexImage2D(ctx, GL_TEXTURE_2D, 0, GL_RGBA16F, fw, fh, 0, GL_RGBA, GL_FLOAT, NULL);
+        mglTexParameteri(ctx, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        mglTexParameteri(ctx, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        mglBindFramebuffer(ctx, GL_DRAW_FRAMEBUFFER, C->accum_fbo);
+        mglFramebufferTexture2D(ctx, GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, C->accum_tex, 0);
+        mglBindFramebuffer(ctx, GL_DRAW_FRAMEBUFFER, a->draw);
+        C->accum_width = fw;
+        C->accum_height = fh;
+    }
+
+    mglViewport(ctx, 0, 0, fw, fh);
+    mglDisable(ctx, GL_BLEND);
+    mglDisable(ctx, GL_DEPTH_TEST);
+    mglDisable(ctx, GL_STENCIL_TEST);
+    mglDisable(ctx, GL_ALPHA_TEST);
+    mglDisable(ctx, GL_COLOR_LOGIC_OP);
+    mglDisable(ctx, GL_SAMPLE_ALPHA_TO_COVERAGE);
+    mglDisable(ctx, GL_SAMPLE_COVERAGE);
+    mglDisable(ctx, GL_RASTERIZER_DISCARD);
+    mglBlendEquation(ctx, GL_FUNC_ADD);
+    *w = fw;
+    *h = fh;
+    return true;
+}
+
+static void accumLeave(GLMContext ctx, AccumSave *a)
+{
+    mglBindFramebuffer(ctx, GL_DRAW_FRAMEBUFFER, a->draw);
+    mglBindFramebuffer(ctx, GL_READ_FRAMEBUFFER, a->read);
+    giveUnit(ctx, &a->unit);
+    STATE(caps) = a->caps;
+    memcpy(&STATE(var), a->var, sizeof(GLMParams));
+    STATE(viewport[0]) = a->viewport;
+    STATE(dirty_bits) |= DIRTY_ALL;
+    free(a->var);
+}
+
+// the scissor box, or the whole window
+static void accumRegion(GLMContext ctx, GLsizei w, GLsizei h, GLint r[4])
+{
+    r[0] = 0;
+    r[1] = 0;
+    r[2] = w;
+    r[3] = h;
+
+    if (STATE(caps.scissor_test))
+    {
+        GLint b[4] = { STATE(scissor[0].x), STATE(scissor[0].y), STATE(scissor[0].width),
+                       STATE(scissor[0].height) };
+
+        r[0] = b[0] > 0 ? b[0] : 0;
+        r[1] = b[1] > 0 ? b[1] : 0;
+        r[2] = b[0] + b[2] < w ? b[0] + b[2] : w;
+        r[3] = b[1] + b[3] < h ? b[1] + b[3] : h;
+    }
+}
+
+// a pass into the accumulation buffer, each channel kept whole
+static void accumDraw(GLMContext ctx, GLuint prog, const GLint r[4])
+{
+    mglBindFramebuffer(ctx, GL_DRAW_FRAMEBUFFER, C->accum_fbo);
+    mglColorMask(ctx, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    drawRect(ctx, prog, (GLfloat)r[0], (GLfloat)r[1], (GLfloat)r[2], (GLfloat)r[3]);
+}
+
+static void cAccum(GLMContext ctx, GLenum op, GLfloat value)
+{
+    AccumSave a;
+    GLsizei w, h;
+    GLint r[4];
+
+    ERROR_CHECK_RETURN(op == GL_ACCUM || op == GL_LOAD || op == GL_RETURN || op == GL_MULT || op == GL_ADD,
+                       GL_INVALID_ENUM);
+    ERROR_CHECK_RETURN(!C->in_begin, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(ctx->accum_bits && STATE(framebuffer) == NULL, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN((op != GL_LOAD && op != GL_ACCUM) || STATE(readbuffer) == NULL, GL_INVALID_OPERATION);
+
+    if (C->render_mode != GL_RENDER || !accumEnter(ctx, &a, &w, &h))
+        return;
+
+    accumRegion(ctx, w, h, r);
+    if (r[2] > r[0] && r[3] > r[1])
+    {
+        GLfloat v4[4] = { value, value, value, value };
+
+        switch (op)
+        {
+            case GL_LOAD:
+            case GL_ACCUM:
+            {
+                GLfloat origin[2] = { (GLfloat)r[0], (GLfloat)r[1] };
+
+                mglBindTexture(ctx, GL_TEXTURE_2D, C->raster_tex_name);
+                mglCopyTexImage2D(ctx, GL_TEXTURE_2D, 0, GL_RGBA8, r[0], r[1], r[2] - r[0], r[3] - r[1], 0);
+                mglProgramUniform2fv(ctx, C->accum_load_prog, location(ctx, C->accum_load_prog, "origin"), 1, origin);
+                mglProgramUniform1f(ctx, C->accum_load_prog, location(ctx, C->accum_load_prog, "value"), value);
+                if (op == GL_ACCUM)
+                {
+                    mglEnable(ctx, GL_BLEND);
+                    mglBlendFunc(ctx, GL_ONE, GL_ONE);
+                }
+                accumDraw(ctx, C->accum_load_prog, r);
+                break;
+            }
+
+            case GL_ADD:
+            case GL_MULT:
+                mglProgramUniform4fv(ctx, C->accum_value_prog, location(ctx, C->accum_value_prog, "value"), 1, v4);
+                mglEnable(ctx, GL_BLEND);
+                if (op == GL_ADD)
+                    mglBlendFunc(ctx, GL_ONE, GL_ONE);
+                else
+                    mglBlendFunc(ctx, GL_ZERO, GL_SRC_COLOR);
+                accumDraw(ctx, C->accum_value_prog, r);
+                break;
+
+            case GL_RETURN:
+                mglBindTexture(ctx, GL_TEXTURE_2D, C->accum_tex);
+                mglProgramUniform1f(ctx, C->accum_return_prog, location(ctx, C->accum_return_prog, "value"), value);
+                drawRect(ctx, C->accum_return_prog, (GLfloat)r[0], (GLfloat)r[1], (GLfloat)r[2], (GLfloat)r[3]);
+                break;
+        }
+    }
+
+    accumLeave(ctx, &a);
+}
+
+// glClear's GL_ACCUM_BUFFER_BIT, on the window
+void mglCompatClearAccum(GLMContext ctx)
+{
+    AccumSave a;
+    GLsizei w, h;
+    GLint r[4];
+    GLfloat v[4];
+
+    if (!ctx->accum_bits || !accumEnter(ctx, &a, &w, &h))
+        return;
+
+    for (int i = 0; i < 4; i++)
+        v[i] = fminf(fmaxf(C->accum_clear[i], -1.0f), 1.0f);
+
+    accumRegion(ctx, w, h, r);
+    if (r[2] > r[0] && r[3] > r[1])
+    {
+        mglProgramUniform4fv(ctx, C->accum_value_prog, location(ctx, C->accum_value_prog, "value"), 1, v);
+        accumDraw(ctx, C->accum_value_prog, r);
+    }
+
+    accumLeave(ctx, &a);
 }
 
 #define SET(field, fn) ctx->dispatch.field = fn
@@ -670,6 +1153,17 @@ void mglCompatInstallRaster(GLMContext ctx)
     SET(draw_pixels, cDrawPixels);
     SET(bitmap, cBitmap);
     SET(copy_pixels, cCopyPixels);
+    SET(read_pixels, cReadPixels);
+    SET(accum, cAccum);
+    SET(pixel_mapfv, cPixelMapfv);
+    SET(pixel_mapuiv, cPixelMapuiv);
+    SET(pixel_mapusv, cPixelMapusv);
+    SET(get_pixel_mapfv, cGetPixelMapfv);
+    SET(get_pixel_mapuiv, cGetPixelMapuiv);
+    SET(get_pixel_mapusv, cGetPixelMapusv);
+    SET(getn_pixel_mapfv, cGetnPixelMapfv);
+    SET(getn_pixel_mapuiv, cGetnPixelMapuiv);
+    SET(getn_pixel_mapusv, cGetnPixelMapusv);
 }
 
 void mglCompatFreeRaster(GLMContext ctx)
@@ -680,8 +1174,20 @@ void mglCompatFreeRaster(GLMContext ctx)
         mglDeleteProgram(ctx, C->bitmap_prog);
     if (C->raster_tex_name)
         mglDeleteTextures(ctx, 1, &C->raster_tex_name);
+    if (C->accum_tex)
+        mglDeleteTextures(ctx, 1, &C->accum_tex);
+    if (C->accum_fbo)
+        mglDeleteFramebuffers(ctx, 1, &C->accum_fbo);
+    if (C->accum_load_prog)
+    {
+        mglDeleteProgram(ctx, C->accum_load_prog);
+        mglDeleteProgram(ctx, C->accum_value_prog);
+        mglDeleteProgram(ctx, C->accum_return_prog);
+    }
 
     C->raster_prog = C->bitmap_prog = C->raster_tex_name = 0;
+    C->accum_tex = C->accum_fbo = C->accum_load_prog = C->accum_value_prog = C->accum_return_prog = 0;
+    C->accum_width = C->accum_height = 0;
 }
 
 #endif /* MGL_COMPAT_CONTEXTS */

@@ -12,6 +12,7 @@
 
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
@@ -1226,4 +1227,80 @@ GPU_TEST(multisample, sample_coverage_limits_the_samples)
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     glDeleteProgram(prog);
+}
+
+/* ---------- a multisampled window ---------- */
+
+extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
+
+// MGL_WINDOW_SAMPLES gives the default framebuffer samples: an edge drawn
+// there resolves to partial coverage, and a blit into it is kept by a later draw
+GPU_TEST(multisample, window_samples_multisample_the_default_framebuffer)
+{
+    static const GLfloat tri[6] = { -1,-1, 1,-1, -1,1 }, small[6] = { 0.5f,0.5f, 1,0.5f, 1,1 };
+    GLMContext was = MGLgetCurrentContext(), c;
+    GLint n = 0, bufs = 0, partial = 0;
+    GLuint prog, vao, vbo;
+    MGLTestTarget red;
+    GLubyte row[64 * 4], p[4];
+
+    c = createGLMContextProfile(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT, 0, 0, NULL,
+                                GL_CONTEXT_CORE_PROFILE_BIT);
+    if (c == NULL)
+    {
+        CHECK(0);
+        return;
+    }
+    MGLset(c, MGL_WINDOW_SAMPLES, 4);
+    MGLsetCurrentContext(c);
+    CppCreateMGLRendererHeadless(c);
+
+    glGetIntegerv(GL_SAMPLES, &n);
+    glGetIntegerv(GL_SAMPLE_BUFFERS, &bufs);
+    CHECK_MSG(n >= 4 && bufs == 1, "GL_SAMPLES %d, GL_SAMPLE_BUFFERS %d", n, bufs);
+
+    prog = buildFor("#version 420\nout vec4 o;\nvoid main(){ o = vec4(0,1,0,1); }\n");
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof tri, tri, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+
+    glUseProgram(prog);
+    glViewport(0, 0, 64, 64);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    for (int y = 0; y < 64; y++)
+    {
+        glReadPixels(0, y, 64, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
+        for (int x = 0; x < 64; x++)
+            partial += row[x * 4 + 1] > 20 && row[x * 4 + 1] < 235;
+    }
+    CHECK_MSG(partial > 8, "the window's edge had %d partly covered pixels", partial);
+
+    // red blitted in, then a small triangle drawn over it without a clear
+    if (mgl_target_create(&red, 64, 64, GL_RGBA8, 0))
+    {
+        mgl_target_bind(&red);
+        glClearColor(1, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, red.fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBlitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBufferData(GL_ARRAY_BUFFER, sizeof small, small, GL_STATIC_DRAW);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+        CHECK_MSG(p[0] == 255 && p[1] == 0, "the blitted red under a later draw: %d %d %d", p[0], p[1], p[2]);
+        glReadPixels(60, 56, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+        CHECK_MSG(p[0] == 0 && p[1] == 255, "the later draw: %d %d %d", p[0], p[1], p[2]);
+        mgl_target_destroy(&red);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    MGLsetCurrentContext(was);
+    destroyGLMContext(c);
 }

@@ -950,6 +950,83 @@ Buffer *mglCompatEdgeMasks(GLMContext ctx, GLintptr *offset)
     return C->hide_buf;
 }
 
+// GL 4.6 compatibility 14.5: a stippled or smooth line drawn by fixed
+// function goes as separate segments, each carrying where it starts in the
+// window (attribute 7), where it ends (6), and how far along the pattern its
+// strip had got; a smooth one is drawn wider for the coverage at its edges.
+static bool drawSegments(GLMContext ctx, GLenum mode, GLint first, GLsizei count, GLenum type,
+                         const void *indices, GLsizei instances, GLint basevertex)
+{
+    GLuint what = (C->line_stipple ? 1u : 0u) | (STATE(caps.line_smooth) ? 2u : 0u);
+    bool strip = mode == GL_LINE_STRIP || mode == GL_LINE_LOOP;
+    ViewportRect *vp = &STATE(viewport[0]);
+    GLsizei n, segs, out = 0;
+    GLfloat *v, *recs, *win, mvp[16], s = 0.0f, width = STATE_VAR(line_width);
+
+    if (what == 0 || C->line_segments || instances != 1 || (mode != GL_LINES && !strip) ||
+        STATE(program) || STATE(program_pipeline) || mglCompatArbProgram(ctx))
+        return false;
+
+    v = mglCompatFetchVertices(ctx, first, count, type, indices, basevertex, &n);
+    if (v == NULL)
+        return false;
+
+    segs = mode == GL_LINES ? n / 2 : mode == GL_LINE_STRIP ? n - 1 : (n > 1 ? n : 0);
+    recs = (GLfloat *)malloc((size_t)(segs > 0 ? segs : 1) * 2 * MAX_ATTRIBS * 4 * sizeof(GLfloat));
+    win = (GLfloat *)malloc((size_t)(n > 0 ? n : 1) * 2 * sizeof(GLfloat));
+    if (recs == NULL || win == NULL)
+    {
+        free(v);
+        free(recs);
+        free(win);
+        return false;
+    }
+
+    mglMatMul(mvp, mglCompatProjection(ctx), mglCompatModelview(ctx));
+    for (GLsizei i = 0; i < n; i++)
+    {
+        GLfloat c[4];
+
+        mglMatTransform(mvp, v + (size_t)i * MAX_ATTRIBS * 4, c);
+        if (c[3] == 0.0f)
+            c[3] = 1e-6f;
+        win[i * 2] = vp->x + (c[0] / c[3] + 1.0f) * vp->w * 0.5f;
+        win[i * 2 + 1] = vp->y + (c[1] / c[3] + 1.0f) * vp->h * 0.5f;
+    }
+
+    for (GLsizei i = 0; i < segs; i++)
+    {
+        GLsizei a = mode == GL_LINES ? i * 2 : i, b = mode == GL_LINES ? i * 2 + 1 : (i + 1) % n;
+        GLfloat dx = win[b * 2] - win[a * 2], dy = win[b * 2 + 1] - win[a * 2 + 1];
+        GLfloat seg_a[4] = { win[a * 2], win[a * 2 + 1], strip ? s : 0.0f, fabsf(dy) > fabsf(dx) ? 1.0f : 0.0f };
+        GLfloat seg_b[4] = { win[b * 2], win[b * 2 + 1], 0.0f, 0.0f };
+
+        for (int e = 0; e < 2; e++)
+        {
+            GLfloat *r = recs + (size_t)out++ * MAX_ATTRIBS * 4;
+
+            memcpy(r, v + (size_t)(e ? b : a) * MAX_ATTRIBS * 4, MAX_ATTRIBS * 4 * sizeof(GLfloat));
+            memcpy(r + 6 * 4, seg_b, sizeof(seg_b));
+            memcpy(r + 7 * 4, seg_a, sizeof(seg_a));
+        }
+        s += fmaxf(fabsf(dx), fabsf(dy));
+    }
+
+    C->line_segments = what;
+    C->line_segments_width = width;
+    if (what & 2)
+        STATE_VAR(line_width) = roundf(fmaxf(width, 1.0f)) + 2.0f;
+
+    mglCompatDrawRecords(ctx, GL_LINES, recs, NULL, out);
+
+    STATE_VAR(line_width) = width;
+    C->line_segments = 0;
+    free(v);
+    free(recs);
+    free(win);
+    return true;
+}
+
 void mglCompatDrawFull(GLMContext ctx, GLenum mode, GLint first, GLsizei count, GLenum type,
                        const void *indices, GLsizei instances, GLint basevertex, GLuint baseinstance)
 {
@@ -987,9 +1064,6 @@ void mglCompatDrawFull(GLMContext ctx, GLenum mode, GLint first, GLsizei count, 
         GLsizei n;
         GLfloat *verts;
 
-        if (C->render_mode == GL_FEEDBACK)
-            return;
-
         verts = mglCompatFetchVertices(ctx, first, count, type, indices, basevertex, &n);
         if (verts)
         {
@@ -998,6 +1072,9 @@ void mglCompatDrawFull(GLMContext ctx, GLenum mode, GLint first, GLsizei count, 
         }
         return;
     }
+
+    if (drawSegments(ctx, mode, first, count, type, indices, instances, basevertex))
+        return;
 
     if (C->polygon_mode[0] != C->polygon_mode[1] && isPolygonMode(mode))
     {

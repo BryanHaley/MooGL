@@ -662,7 +662,9 @@ static void fitStandIns(GLMContext ctx, Program *p)
     int missing = has[_VERTEX_SHADER] ? _FRAGMENT_SHADER : _VERTEX_SHADER;
 
     GLenum type = missing == _VERTEX_SHADER ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER;
-    char *src = fit ? mglCompatStandInSource(type, mglShaderPreprocessed(p->shader_slots[_FRAGMENT_SHADER])) : NULL;
+    char *src = fit ? mglCompatStandInSource(type, mglShaderPreprocessed(p->shader_slots[has[_VERTEX_SHADER] ?
+                                                                                      _VERTEX_SHADER : _FRAGMENT_SHADER]))
+                    : NULL;
 
     // the one there already stays if it was made from the same source
     for (int s = 0; s < _MAX_SHADER_TYPES; s++)
@@ -3015,6 +3017,9 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
                                        own_slot ? MGL_TEX_PARAM_MSL_SLOT : MGL_VERTEX_TEX_PARAM_MSL_SLOT);
         spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_MSL_SPARSE_IMAGE_GUARDS, SPVC_TRUE);
     }
+
+    if (stage == _VERTEX_SHADER || stage == _TESS_EVALUATION_SHADER || stage == _FRAGMENT_SHADER)
+        spvc_compiler_options_set_uint(options, SPVC_COMPILER_OPTION_MSL_RASTER_STATE_BUFFER_INDEX, MGL_RASTER_STATE_MSL_SLOT);
 
     if (stage == _FRAGMENT_SHADER)
     {
@@ -5654,8 +5659,20 @@ static void scanMsl(Spirv *sp)
         sp->msl_flags |= MGL_MSL_TEX_PARAMS;
     if (strstr(m, "[[depth("))
         sp->msl_flags |= MGL_MSL_WRITES_DEPTH;
-    if (strstr(m, "[[point_size]]"))
+    // GL's point size is read only under gl_MGLPoints, and a point size
+    // output the shader doesn't write is there only then too
+    if (strstr(m, "#if gl_MGLPoints\n"))
+        sp->msl_flags |= MGL_MSL_POINTS;
+    if (strstr(m, "[[point_size]]") && !strstr(m, "#if gl_MGLPoints\n    float gl_PointSize [[point_size]]"))
         sp->msl_flags |= MGL_MSL_POINT_SIZE;
+    if (strstr(m, "spvRasterState [[buffer("))
+    {
+        sp->msl_flags |= MGL_MSL_RASTER_STATE;
+        if ((sp->msl_flags & MGL_MSL_POINTS) && !strstr(m, "spvClip"))
+            sp->msl_flags |= MGL_MSL_RASTER_POINTS;
+    }
+    if (strstr(m, "spvFragHeight [[buffer("))
+        sp->msl_flags |= MGL_MSL_FRAG_HEIGHT;
     if (strstr(m, "render_target_array_index") || strstr(m, "viewport_array_index"))
         sp->msl_flags |= MGL_MSL_LAYER_VIEWPORT;
     if (strstr(m, "#if gl_MGLPageChecks\n"))

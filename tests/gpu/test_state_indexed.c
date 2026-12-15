@@ -291,6 +291,8 @@ GPU_TEST(state_indexed, point_parameteriv_sets_origin)
     glPointParameteriv(0x9999, (const GLint[]){ 0 });
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
 
+    glPointParameteri(GL_POINT_SPRITE_COORD_ORIGIN, GL_UPPER_LEFT);
+
     // null pointer
     glPointParameteriv(GL_POINT_FADE_THRESHOLD_SIZE, NULL);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);

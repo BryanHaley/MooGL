@@ -67,7 +67,10 @@ enum {
 
     // context options, for MGLset and MGLget. Fixed values, never renumbered:
     // give a new option the next value explicitly
-    MGL_SWAP_UNDEFINED = 0x10000    // nonzero: the back buffer is undefined after a swap (initially the MGL_SWAP_UNDEFINED environment variable)
+    MGL_SWAP_UNDEFINED = 0x10000,   // nonzero: the back buffer is undefined after a swap (initially the MGL_SWAP_UNDEFINED environment variable)
+    MGL_ACCUM_BITS = 0x10001,       // bits per channel of the window's accumulation buffer, 0 for none (initially 16 in a compatibility context)
+    MGL_SINGLE_BUFFER = 0x10002,    // nonzero: the window has a front buffer only, shown at glFlush and glFinish
+    MGL_WINDOW_SAMPLES = 0x10003    // samples per pixel of the window's framebuffer, 0 or 1 for one; set before the first draw
 };
 
 #ifdef __cplusplus

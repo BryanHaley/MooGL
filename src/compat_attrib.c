@@ -72,6 +72,7 @@ struct MGLAttribFrame_t {
     GLboolean polygon_stipple;
     GLubyte polygon_stipple_mask[128];
     GLfloat zoom_x, zoom_y, pixel_scale[4], pixel_bias[4];
+    GLboolean map_color;
 
     GLboolean lighting;
     GLbitfield lights_on;
@@ -147,7 +148,7 @@ static void cPushAttrib(GLMContext ctx, GLbitfield mask)
     SAVE(point_smooth); SAVE(point_sprite); SAVE(sprite_origin);
     SAVE(line_stipple); SAVE(stipple_factor); SAVE(stipple_pattern);
     SAVE(polygon_mode); SAVE(polygon_stipple); SAVE(polygon_stipple_mask);
-    SAVE(zoom_x); SAVE(zoom_y); SAVE(pixel_scale); SAVE(pixel_bias);
+    SAVE(zoom_x); SAVE(zoom_y); SAVE(pixel_scale); SAVE(pixel_bias); SAVE(map_color);
     SAVE(lighting); SAVE(lights_on); SAVE(lights); SAVE(material); SAVE(model_ambient);
     SAVE(local_viewer); SAVE(two_side); SAVE(color_control); SAVE(color_material);
     SAVE(color_material_face); SAVE(color_material_mode); SAVE(shade_model);
@@ -240,7 +241,7 @@ static void cPopAttrib(GLMContext ctx)
 
     if (m & GL_PIXEL_MODE_BIT)
     {
-        LOAD(zoom_x); LOAD(zoom_y); LOAD(pixel_scale); LOAD(pixel_bias);
+        LOAD(zoom_x); LOAD(zoom_y); LOAD(pixel_scale); LOAD(pixel_bias); LOAD(map_color);
     }
 
     if (m & GL_LIGHTING_BIT)

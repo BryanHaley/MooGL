@@ -642,6 +642,9 @@ typedef struct Texture_t {
     // GL 1.4's GL_GENERATE_MIPMAP: an upload to the base level remakes the rest
     GLboolean generate_mipmap;
 
+    // GL_DEPTH_TEXTURE_MODE, for fixed-function texturing; 0 is GL_LUMINANCE
+    GLenum depth_texture_mode;
+
     // On an original: atomic_ctx's gpu_epoch after the last image atomics on
     // it or a view. A Metal blit from it must be ordered after them
     // (settleAtomicsOf:, MGLRenderer.m), which clears atomic_ctx.
@@ -816,6 +819,11 @@ int mglTessellate(int domain, int spacing, bool point_mode, bool cw,
 #define MGL_DRAW_ID_MSL_SLOT 19
 // fragment stage only: whether gl_PointCoord is turned over
 #define MGL_POINT_COORD_FLIP_MSL_SLOT 19
+// a rasterising vertex stage only: glPointSize (negative when the shader's own
+// gl_PointSize wins) and a bit per enabled clip distance; the tessellation
+// control kernel's slot. A fragment stage counting gl_FragCoord from the top
+// reads the target height there.
+#define MGL_RASTER_STATE_MSL_SLOT 26
 // fragment stage only: the GL sample mask
 #define MGL_SAMPLE_MASK_MSL_SLOT 18
 // where a fragment, or a vertex stage that is a real vertex function, reads
@@ -1154,6 +1162,9 @@ typedef struct Shader_t {
 #define MGL_MSL_WRITES_DEPTH    0x2
 #define MGL_MSL_POINT_SIZE      0x4
 #define MGL_MSL_LAYER_VIEWPORT  0x8     // writes render_target_array_index or viewport_array_index
+#define MGL_MSL_RASTER_STATE    0x100   // reads point size and clip enables from MGL_RASTER_STATE_MSL_SLOT
+#define MGL_MSL_FRAG_HEIGHT     0x200   // reads the target height from MGL_RASTER_STATE_MSL_SLOT
+#define MGL_MSL_RASTER_POINTS   0x400   // reads MGL_RASTER_STATE_MSL_SLOT only under gl_MGLPoints
 
 // A macro set: a bit per macro a stage's MSL can be compiled with, each
 // switching on code fenced under it (functionFor:macros:, MGLRenderer.m).
@@ -1165,11 +1176,11 @@ typedef struct Shader_t {
 #define MGL_FN_PAGE_CHECKS       0x1    // gl_MGLPageChecks: storage images' sparse-page checks (mglFenceMsl)
 #define MGL_FN_CLIP_ZERO_TO_ONE  0x2    // gl_MGLClipZeroToOne: SPIRV-Cross's depth fix-up left out (glClipControl)
 #define MGL_FN_TEX_WRAP          0x4    // gl_MGLTexWrap: the texture-parameter wrapper around sampling (mglFenceTexWrap)
-// Reserved: 0x8 MGL_FN_COVERAGE  gl_MGLCoverageVariant  alpha-test coverage
+#define MGL_FN_POINTS            0x8    // gl_MGLPoints: the point size a vertex stage doesn't write, for point draws
 // A fifth macro needs MGL_MSL_FENCES widened first.
-#define MGL_FN_MACRO_COUNT       3      // at most 4: the MGL_MSL_FENCES flags take 4 bits
+#define MGL_FN_MACRO_COUNT       4      // at most 4: the MGL_MSL_FENCES flags take 4 bits
 #define MGL_FN_MACROS            ((1u << MGL_FN_MACRO_COUNT) - 1)
-#define MGL_FN_MACRO_NAMES       { "gl_MGLPageChecks", "gl_MGLClipZeroToOne", "gl_MGLTexWrap" }
+#define MGL_FN_MACRO_NAMES       { "gl_MGLPageChecks", "gl_MGLClipZeroToOne", "gl_MGLTexWrap", "gl_MGLPoints" }
 #define MGL_FN_MACRO_PREFIX      "gl_MGL"   // every fence macro's, see above
 // KHR_debug id for a variant that failed to compile, reported once per
 // function and macro set
@@ -1188,6 +1199,7 @@ void mglDebugEmit(struct GLMContextRec_t *ctx, GLenum source, GLenum type, GLuin
 #define MGL_MSL_PAGE_CHECKS      MGL_MSL_FENCES(MGL_FN_PAGE_CHECKS)        // 0x10
 #define MGL_MSL_CLIP_ZERO_TO_ONE MGL_MSL_FENCES(MGL_FN_CLIP_ZERO_TO_ONE)   // 0x20
 #define MGL_MSL_TEX_WRAP         MGL_MSL_FENCES(MGL_FN_TEX_WRAP)           // 0x40
+#define MGL_MSL_POINTS           MGL_MSL_FENCES(MGL_FN_POINTS)             // 0x80
 
 typedef struct Spirv_t {
     GLuint stage;
@@ -1552,6 +1564,8 @@ typedef struct Program_t {
     struct Program_t *replaced_next;  // @struct
     // transform feedback objects in any context between Begin and End with
     // this struct (mglHoldFeedbackProgram); while any, no relink (GL 4.6 13.3.2)
+    // MGL's fixed-function programs work out their own point size
+    GLboolean own_point_size;  // @struct
     GLuint xfb_users;  // @struct
 } Program;
 
@@ -2268,6 +2282,7 @@ struct GLMMetalFuncs {
     
     void (*mtlClearBuffer)(GLMContext glm_ctx, GLuint type, GLbitfield mask);
     void (*mtlBlitFramebuffer)(GLMContext ctx, GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter);
+    void (*mtlDefaultFramebufferSize)(GLMContext ctx, GLsizei *width, GLsizei *height);
 
 
     void (*mtlBufferSubData)(GLMContext glm_ctx, Buffer *buf, size_t offset, size_t size, const void *ptr);
@@ -2381,6 +2396,12 @@ typedef struct GLMContextRec_t {
     // MGL_SWAP_UNDEFINED (environment or MGLset): the back buffer is undefined
     // after a swap, so no frame is copied back into it
     bool swap_undefined;
+    // MGL_ACCUM_BITS: the window has an accumulation buffer (compat_raster.c)
+    GLint accum_bits;
+    // MGL_WINDOW_SAMPLES: the window's colour, depth and stencil are multisampled
+    GLuint window_samples;
+    // the draw rasterises points: vertex stages take gl_MGLPoints
+    GLboolean draw_points;
 
     // MGL_SWAP_WAIT_SHOWN: after a vsync swap, the next frame's GPU work
     // waits until this one is shown
@@ -2545,6 +2566,7 @@ static inline GLuint64 mglBoundAt(const GLuint64 *bound_at)
 }
 
 
+GLuint mglWindowSampleCount(GLMContext ctx);
 GLMContext createGLMContext(GLenum format, GLenum type,
                             GLenum depth_format, GLenum depth_type,
                             GLenum stencil_format, GLenum stencil_type);
@@ -2627,7 +2649,10 @@ enum {
 
     // context options, for MGLset and MGLget. Fixed values, never renumbered:
     // give a new option the next value explicitly
-    MGL_SWAP_UNDEFINED = 0x10000    // nonzero: the back buffer is undefined after a swap (initially the MGL_SWAP_UNDEFINED environment variable)
+    MGL_SWAP_UNDEFINED = 0x10000,   // nonzero: the back buffer is undefined after a swap (initially the MGL_SWAP_UNDEFINED environment variable)
+    MGL_ACCUM_BITS = 0x10001,       // bits per channel of the window's accumulation buffer, 0 for none (initially 16 in a compatibility context)
+    MGL_SINGLE_BUFFER = 0x10002,    // nonzero: the window has a front buffer only, shown at glFlush and glFinish
+    MGL_WINDOW_SAMPLES = 0x10003    // samples per pixel of the window's framebuffer, 0 or 1 for one; set before the first draw
 };
 
 // n window pixels scaled to the default framebuffer (MGL_RENDER_SCALE)

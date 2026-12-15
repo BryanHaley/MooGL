@@ -383,11 +383,13 @@ bool primitive_gs_wants_provoking_order(GLMContext ctx)
     Program *p = ctx->state.program;
     TransformFeedback *tf = ctx->state.transform_feedback;
 
-    // feedback records the stand-in's output in the order it is written
-    if (p == NULL || !p->geom.strip_provoking_first || (tf && tf->active))
+    // feedback records the geometry stage's output in the order it is written
+    if (p == NULL || !mglProgramHasGeometry(p) || (tf && tf->active))
         return false;
 
-    return provoking_last(ctx) && program_has_flat_inputs(p);
+    // an application's geometry stage always leads with the last vertex: a
+    // flat member of an input block isn't in the flat check
+    return provoking_last(ctx) && (!p->geom.strip_provoking_first || program_has_flat_inputs(p));
 }
 
 bool primitive_list_holds_restart(GLMContext ctx, GLsizei count, GLenum type, size_t offset)

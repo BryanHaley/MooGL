@@ -69,6 +69,7 @@ typedef struct {
     uint8_t coord_replace;
     uint8_t gen;            // S T R Q enabled
     uint8_t gen_mode[4];
+    uint8_t depth;          // a depth texture: 1, or 2 with its compare on
 } UnitKey;
 
 typedef struct {
@@ -78,11 +79,15 @@ typedef struct {
     uint8_t normalize, flat, fog, fog_mode, fog_coord, color_sum;
     uint8_t points, sprite;
     uint8_t clip;
+    uint8_t point_smooth, line_segments, line_width, poly_stipple;
+    uint16_t stipple_pattern, stipple_factor;
+    uint32_t stipple_hash;  // the polygon stipple; the program keeps the mask itself
     UnitKey unit[MGL_COMPAT_UNITS];
 } FFKey;
 
 struct MGLFFProgram_t {
     FFKey key;
+    uint8_t stipple_mask[128];
     GLuint name;
     Program *prog;
     GLint loc_matrix, loc_normal, loc_vec, loc_frag;
@@ -137,6 +142,17 @@ static Texture *unitTexture(GLMContext ctx, GLuint u, int target)
     return STATE(texture_units[u].textures[index]);
 }
 
+static bool isDepthFormat(GLenum f)
+{
+    switch (f)
+    {
+        case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32:
+        case GL_DEPTH_COMPONENT32F: case GL_DEPTH_STENCIL: case GL_DEPTH24_STENCIL8: case GL_DEPTH32F_STENCIL8:
+            return true;
+    }
+    return false;
+}
+
 static void buildKey(GLMContext ctx, GLenum mode, FFKey *k)
 {
     memset(k, 0, sizeof(*k));
@@ -182,6 +198,28 @@ static void buildKey(GLMContext ctx, GLenum mode, FFKey *k)
 
     k->color_sum = C->color_sum;
     k->points = mode == GL_POINTS;
+    k->point_smooth = k->points && C->point_smooth;
+
+    k->line_segments = (uint8_t)C->line_segments;
+    if (C->line_segments & 1)
+    {
+        k->stipple_pattern = C->stipple_pattern;
+        k->stipple_factor = (uint16_t)C->stipple_factor;
+    }
+    if (C->line_segments & 2)
+        k->line_width = (uint8_t)fminf(fmaxf(roundf(C->line_segments_width), 1.0f), 255.0f);
+
+    // GL 4.6 compatibility 14.6.4: filled polygons only
+    k->poly_stipple = C->polygon_stipple && STATE_VAR(polygon_mode) == GL_FILL && mode != GL_POINTS &&
+                      mode != GL_LINES && mode != GL_LINE_STRIP && mode != GL_LINE_LOOP;
+    if (k->poly_stipple)
+    {
+        uint32_t h = 2166136261u;
+
+        for (int i = 0; i < 128; i++)
+            h = (h ^ C->polygon_stipple_mask[i]) * 16777619u;
+        k->stipple_hash = h | 1;
+    }
     k->sprite = k->points && C->point_sprite;
 
     for (int i = 0; i < MGL_COMPAT_PLANES; i++)
@@ -214,6 +252,17 @@ static void buildKey(GLMContext ctx, GLenum mode, FFKey *k)
         }
 
         uk->format = (uint8_t)mglLegacyFormatClass(tex ? tex->internalformat : GL_RGBA);
+
+        // GL 4.6 compatibility 8.23: depth reads as luminance, intensity, alpha
+        // or red, after the compare when that is on
+        if (isDepthFormat(tex->internalformat))
+        {
+            TextureParameter *tp = STATE(texture_samplers[u]) ? &STATE(texture_samplers[u])->params : &tex->params;
+            GLenum m = tex->depth_texture_mode ? tex->depth_texture_mode : GL_LUMINANCE;
+
+            uk->format = m == GL_INTENSITY ? 5 : m == GL_ALPHA ? 2 : m == GL_RED ? 1 : 3;
+            uk->depth = uk->target != T_CUBE && uk->target != T_3D && tp->compare_mode != GL_NONE ? 2 : 1;
+        }
         uk->mode = code(e->mode);
 
         if (e->mode == GL_COMBINE)
@@ -459,6 +508,9 @@ static char *vertexShader(const FFKey *k)
     add(&b, "layout(location = 3) in vec4 mgl_Color;\n");
     add(&b, "layout(location = 4) in vec4 mgl_SecondaryColor;\n");
     add(&b, "layout(location = 5) in float mgl_FogCoord;\n");
+    if (k->line_segments)
+        add(&b, "layout(location = 6) in vec4 mgl_SegB;\nlayout(location = 7) in vec4 mgl_SegA;\n"
+                "flat out vec4 v_sega;\nflat out vec4 v_segb;\n");
 
     for (int u = 0; u < MGL_COMPAT_UNITS; u++)
         if (k->unit[u].target)
@@ -497,6 +549,8 @@ static char *vertexShader(const FFKey *k)
     }
 
     add(&b, "void main() {\n");
+    if (k->line_segments)
+        add(&b, "    v_sega = mgl_SegA;\n    v_segb = mgl_SegB;\n");
     add(&b, "    vec4 eye4 = mgl_FFMatrix[0] * mgl_Vertex;\n");
     add(&b, "    vec3 eye = eye4.xyz / eye4.w;\n");
     add(&b, "    gl_Position = mgl_FFMatrix[1] * mgl_Vertex;\n");
@@ -668,7 +722,7 @@ static void envMode(Str *b, const UnitKey *uk, int u)
     add(b, "    prev = clamp(prev, 0.0, 1.0);\n");
 }
 
-static char *fragmentShader(const FFKey *k)
+static char *fragmentShader(const FFKey *k, const uint8_t *stipple)
 {
     Str b = { 0 };
     const char *q = k->flat ? "flat " : "";
@@ -685,11 +739,25 @@ static char *fragmentShader(const FFKey *k)
         if (!k->unit[u].target)
             continue;
         add(&b, "in vec4 v_tc%d;\n", u);
-        add(&b, "uniform %s mgl_Texture%d;\n", samplerType(k->unit[u].target), u);
+        add(&b, "uniform %s%s mgl_Texture%d;\n", samplerType(k->unit[u].target),
+            k->unit[u].depth == 2 ? "Shadow" : "", u);
     }
 
     add(&b, "uniform vec4 mgl_FFFrag[%d];\n", FG_COUNT);
     add(&b, "layout(location = 0) out vec4 mgl_FragColor;\n");
+    if (k->line_segments)
+        add(&b, "flat in vec4 v_sega;\nflat in vec4 v_segb;\n");
+    if (k->poly_stipple)
+    {
+        add(&b, "const uint mgl_Stipple[32] = uint[](");
+        for (int y = 0; y < 32; y++)
+        {
+            const uint8_t *m = &stipple[y * 4];
+
+            add(&b, "%s%uu", y ? ", " : "", (unsigned)m[0] << 24 | (unsigned)m[1] << 16 | (unsigned)m[2] << 8 | m[3]);
+        }
+        add(&b, ");\n");
+    }
     add(&b, "void main() {\n");
 
     if (k->two_side)
@@ -716,6 +784,17 @@ static char *fragmentShader(const FFKey *k)
             add(&b, "    vec4 c%d = vec4(gl_PointCoord, 0.0, 1.0);\n", u);
         else
             add(&b, "    vec4 c%d = v_tc%d;\n", u, u);
+
+        if (uk->depth)
+        {
+            // red takes (d, 0, 0, 1); the format class picks the rest
+            add(&b, "    float d%d = textureProj(mgl_Texture%d, c%d)%s;\n", u, u, u, uk->depth == 2 ? "" : ".r");
+            if (uk->format == 1)
+                add(&b, "    vec4 t%d = vec4(d%d, 0.0, 0.0, 1.0);\n", u, u);
+            else
+                add(&b, "    vec4 t%d = vec4(d%d);\n", u, u);
+            continue;
+        }
 
         switch (uk->target)
         {
@@ -752,6 +831,32 @@ static char *fragmentShader(const FFKey *k)
         add(&b, "    prev.rgb = mix(mgl_FFFrag[%d].rgb, prev.rgb, clamp(f, 0.0, 1.0));\n", FG_FOG_COLOR);
     }
 
+    // the window-aligned mask, the line pattern counted along the major axis
+    // from where the strip began, and the coverage of smooth points and lines
+    if (k->poly_stipple)
+        add(&b, "    ivec2 sp = ivec2(gl_FragCoord.xy) & 31;\n"
+                "    if (((mgl_Stipple[sp.y] >> uint(31 - sp.x)) & 1u) == 0u) discard;\n");
+    if (k->line_segments & 1)
+        add(&b, "    {\n"
+                "    vec2 d = gl_FragCoord.xy - v_sega.xy;\n"
+                "    int i = (int(floor(v_sega.z + (v_sega.w > 0.5 ? abs(d.y) : abs(d.x)))) / %u) %% 16;\n"
+                "    if (((%uu >> uint(i)) & 1u) == 0u) discard;\n"
+                "    }\n", (unsigned)k->stipple_factor, (unsigned)k->stipple_pattern);
+    if (k->line_segments & 2)
+        add(&b, "    {\n"
+                "    vec2 ab = v_segb.xy - v_sega.xy, d = gl_FragCoord.xy - v_sega.xy;\n"
+                "    float len = length(ab);\n"
+                "    vec2 dir = len > 0.0 ? ab / len : vec2(1.0, 0.0);\n"
+                "    float along = dot(d, dir), across = abs(dir.x * d.y - dir.y * d.x);\n"
+                "    prev.a *= clamp(%.1f - across, 0.0, 1.0) * clamp(along + 0.5, 0.0, 1.0) *\n"
+                "              clamp(len - along + 0.5, 0.0, 1.0);\n"
+                "    }\n", k->line_width * 0.5 + 0.5);
+    if (k->point_smooth)
+        add(&b, "    {\n"
+                "    float size = 1.0 / max(abs(dFdx(gl_PointCoord.x)), 1e-6);\n"
+                "    prev.a *= clamp(size * 0.5 + 0.5 - length(gl_PointCoord - 0.5) * size, 0.0, 1.0);\n"
+                "    }\n");
+
     add(&b, "    mgl_FragColor = prev;\n}\n");
 
     return b.s;
@@ -770,7 +875,7 @@ static GLuint compile(GLMContext ctx, GLenum type, const char *src)
 
 static MGLFFProgram *buildProgram(GLMContext ctx, const FFKey *k)
 {
-    char *vs = vertexShader(k), *fs = fragmentShader(k);
+    char *vs = vertexShader(k), *fs = fragmentShader(k, C->polygon_stipple_mask);
     MGLFFProgram *ff = NULL;
     GLuint v, f, p;
     Program *prog;
@@ -812,8 +917,11 @@ static MGLFFProgram *buildProgram(GLMContext ctx, const FFKey *k)
         mglDeleteProgram(ctx, p);
         goto out;
     }
+    prog->own_point_size = GL_TRUE;
 
     ff->key = *k;
+    if (k->poly_stipple)
+        memcpy(ff->stipple_mask, C->polygon_stipple_mask, sizeof(ff->stipple_mask));
     ff->name = p;
     ff->prog = prog;
     ff->loc_matrix = mglGetUniformLocation(ctx, p, "mgl_FFMatrix");
@@ -921,9 +1029,11 @@ static void standInOutputs(Str *b, Str *writes, const char *fs)
 // GL 4.6 compatibility 7.3: a program with no vertex or no fragment shader
 // runs that stage as fixed function. These stand in for it, roughly: no
 // lighting or texture coordinate generation, and only 2D textures modulated.
-// fs is the fragment shader's preprocessed text, for a vertex stand-in.
-char *mglCompatStandInSource(GLenum type, const char *fs)
+// other is the other stage's preprocessed text: what a fragment stand-in may
+// read is what the vertex shader writes.
+char *mglCompatStandInSource(GLenum type, const char *other)
 {
+    const char *fs = other;
     Str b = { 0 };
 
     if (type == GL_VERTEX_SHADER)
@@ -945,15 +1055,29 @@ char *mglCompatStandInSource(GLenum type, const char *fs)
         return b.s;
     }
 
+    const char *vs = other ? other : "";
+
     add(&b, "#version 120\n"
             "#extension GL_ARB_shading_language_420pack : require\n"
-            "uniform float mgl_TexOn[4];\n");
+            "uniform float mgl_TexOn[4];\n"
+            "uniform float mgl_FogMode;\n"
+            "uniform float mgl_ColorSum;\n");
     for (int u = 0; u < 4; u++)
         add(&b, "layout(binding = %d) uniform sampler2D mgl_StandIn%d;\n", u, u);
-    add(&b, "void main() {\n    vec4 c = gl_Color;\n");
-    for (int u = 0; u < 4; u++)
-        add(&b, "    if (mgl_TexOn[%d] > 0.5) c *= texture2D(mgl_StandIn%d, gl_TexCoord[%d].xy);\n", u, u, u);
-    add(&b, "    gl_FragColor = c;\n}\n");
+    add(&b, "void main() {\n    vec4 c = %s;\n", strstr(vs, "gl_FrontColor") ? "gl_Color" : "vec4(1.0)");
+    if (strstr(vs, "gl_TexCoord"))
+        for (int u = 0; u < 4; u++)
+            add(&b, "    if (mgl_TexOn[%d] > 0.5) c *= texture2D(mgl_StandIn%d, gl_TexCoord[%d].xy);\n", u, u, u);
+    if (strstr(vs, "gl_FrontSecondaryColor"))
+        add(&b, "    if (mgl_ColorSum > 0.5) c.rgb += gl_SecondaryColor.rgb;\n");
+    add(&b, "    if (mgl_FogMode > 0.5) {\n"
+            "        float z = %s;\n"
+            "        float f = mgl_FogMode < 1.5 ? (gl_Fog.end - z) * gl_Fog.scale :\n"
+            "                  mgl_FogMode < 2.5 ? exp(-gl_Fog.density * z) : exp(-pow(gl_Fog.density * z, 2.0));\n"
+            "        c.rgb = mix(gl_Fog.color.rgb, c.rgb, clamp(f, 0.0, 1.0));\n"
+            "    }\n"
+            "    gl_FragColor = c;\n}\n",
+        strstr(vs, "gl_FogFragCoord") ? "gl_FogFragCoord" : "1.0 / gl_FragCoord.w");
     return b.s;
 }
 
@@ -965,7 +1089,8 @@ Program *mglCompatFFProgram(GLMContext ctx, GLenum mode)
     buildKey(ctx, mode, &k);
 
     for (ff = C->ff_programs; ff; ff = ff->next)
-        if (!memcmp(&ff->key, &k, sizeof(k)))
+        if (!memcmp(&ff->key, &k, sizeof(k)) &&
+            (!k.poly_stipple || !memcmp(ff->stipple_mask, C->polygon_stipple_mask, sizeof(ff->stipple_mask))))
             return ff->prog;
 
     ff = buildProgram(ctx, &k);
@@ -1009,7 +1134,7 @@ enum {
     W_MODEL_AMB, W_FM_EMI, W_FM_AMB, W_FM_DIF, W_FM_SPC, W_FM_SHIN, W_BM_EMI, W_BM_AMB, W_BM_DIF, W_BM_SPC, W_BM_SHIN,
     W_F_SCENE, W_B_SCENE, W_FP_AMB, W_FP_DIF, W_FP_SPC, W_BP_AMB, W_BP_DIF, W_BP_SPC,
     W_ENV_COLOR, W_TEX_ON, W_LOD_BIAS, W_TEX_SCALE, W_EYE_S, W_EYE_T, W_EYE_R, W_EYE_Q, W_OBJ_S, W_OBJ_T, W_OBJ_R, W_OBJ_Q,
-    W_FOG_COLOR, W_FOG_DENSITY, W_FOG_START, W_FOG_END, W_FOG_SCALE,
+    W_FOG_COLOR, W_FOG_DENSITY, W_FOG_START, W_FOG_END, W_FOG_SCALE, W_FOG_MODE, W_COLOR_SUM,
     W_PT_SIZE, W_PT_MIN, W_PT_MAX, W_PT_FADE, W_PT_A, W_PT_B, W_PT_C,
 };
 
@@ -1084,6 +1209,9 @@ static const Builtin builtins[] = {
     { "mgl_Fog.start", 0, K_FLOAT, W_FOG_START },
     { "mgl_Fog.end", 0, K_FLOAT, W_FOG_END },
     { "mgl_Fog.scale", 0, K_FLOAT, W_FOG_SCALE },
+    // fog off (0), linear, exp or exp2, and the colour sum, for the fragment stand-in
+    { "mgl_FogMode", 0, K_FLOAT, W_FOG_MODE },
+    { "mgl_ColorSum", 0, K_FLOAT, W_COLOR_SUM },
     { "mgl_Point.size", 0, K_FLOAT, W_PT_SIZE },
     { "mgl_Point.sizeMin", 0, K_FLOAT, W_PT_MIN },
     { "mgl_Point.sizeMax", 0, K_FLOAT, W_PT_MAX },
@@ -1258,6 +1386,10 @@ static int value(GLMContext ctx, int what, int i, GLfloat *out)
         case W_FOG_START: out[0] = C->fog_start; return 1;
         case W_FOG_END: out[0] = C->fog_end; return 1;
         case W_FOG_SCALE: out[0] = C->fog_end != C->fog_start ? 1.0f / (C->fog_end - C->fog_start) : 0.0f; return 1;
+        case W_FOG_MODE:
+            out[0] = !C->fog ? 0.0f : C->fog_mode == GL_LINEAR ? 1.0f : C->fog_mode == GL_EXP ? 2.0f : 3.0f;
+            return 1;
+        case W_COLOR_SUM: out[0] = C->color_sum; return 1;
         case W_PT_SIZE: out[0] = ps > 0.0f ? ps : 1.0f; return 1;
         case W_PT_MIN: out[0] = 0.0f; return 1;
         case W_PT_MAX: out[0] = 64.0f; return 1;

@@ -241,6 +241,8 @@ GPU_TEST(state, point_parameter_validates)
 
     glPointParameteri(0x9999, 0);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
+
+    glPointParameteri(GL_POINT_SPRITE_COORD_ORIGIN, GL_UPPER_LEFT);
 }
 
 GPU_TEST(state, enable_disable_roundtrip)

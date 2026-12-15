@@ -166,6 +166,10 @@ struct MGLCompat_t {
     // --- polygons ---
     GLenum polygon_mode[2];      // front, back
     GLboolean line_stipple, polygon_stipple, line_smooth, polygon_smooth;
+    // while a stippled or smooth line draw runs as separate segments: bit 0
+    // stipple, bit 1 smooth, and the width asked for
+    GLuint line_segments;
+    GLfloat line_segments_width;
     GLint stipple_factor;
     GLushort stipple_pattern;
     GLubyte polygon_stipple_mask[128];
@@ -200,7 +204,12 @@ struct MGLCompat_t {
     GLfloat raster_distance;
     GLfloat zoom_x, zoom_y;
     GLfloat pixel_scale[4], pixel_bias[4];
+    GLboolean map_color;
+    // glPixelMap tables, I_TO_I through A_TO_A; sizes are in state.var
+    GLfloat pixel_map[10][MGL_COMPAT_PIXEL_MAP];
     GLuint raster_tex_name;
+    GLuint accum_tex, accum_fbo, accum_load_prog, accum_value_prog, accum_return_prog;
+    GLsizei accum_width, accum_height;
     GLuint raster_prog, bitmap_prog;
     GLint raster_loc_rect, raster_loc_depth, raster_loc_color;
     GLint bitmap_loc_rect, bitmap_loc_depth, bitmap_loc_color;
@@ -220,6 +229,8 @@ struct MGLCompat_t {
     GLfloat *feedback_buffer;
     GLsizei feedback_size;
     GLenum feedback_type;
+    GLuint feedback_used;      // values written, past the size too
+    GLboolean line_reset;      // the next line segment starts a strip
 
     // --- display lists ---
     // the table as it was when glNewList swapped the recorders in
@@ -371,6 +382,8 @@ void mglCompatInstallApple(GLMContext ctx);
 // drawing it
 void mglCompatSelectVertices(GLMContext ctx, GLenum mode, const GLfloat *verts, GLsizei count);
 void mglCompatSelectRaster(GLMContext ctx);
+void mglCompatRasterPrimitive(GLMContext ctx, GLfloat token);
+void mglCompatClearAccum(GLMContext ctx);
 
 #endif
 

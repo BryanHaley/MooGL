@@ -78,3 +78,6 @@
 	path = submodules/OpenGLESDemo
 	url = https://github.com/BryanHaley/OpenGLESDemo.git
 	branch = mgl
+[submodule "submodules/glm"]
+	path = submodules/glm
+	url = https://github.com/g-truc/glm

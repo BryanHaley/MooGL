@@ -234,8 +234,13 @@ void mglGenFramebuffers(GLMContext ctx, GLsizei n, GLuint *framebuffers)
 // framebuffer is single-sampled.
 GLsizei mglFramebufferSamples(Framebuffer *fbo);
 
+GLuint mglWindowSampleCount(GLMContext ctx);
+
 GLsizei mglDrawFramebufferSamples(GLMContext ctx)
 {
+    if (ctx->state.framebuffer == NULL)
+        return (GLsizei)mglWindowSampleCount(ctx);
+
     return mglFramebufferSamples(ctx->state.framebuffer);
 }
 

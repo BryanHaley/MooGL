@@ -160,6 +160,20 @@ static void autoMipmaps(GLMContext ctx, GLenum target, GLint level)
         C->next.generate_mipmap(ctx, target);
 }
 
+static bool depthModeParam(GLMContext ctx, GLenum target, GLint value)
+{
+    Texture *tex = bound(ctx, target);
+
+    if (tex == NULL || (value != GL_LUMINANCE && value != GL_INTENSITY && value != GL_ALPHA && value != GL_RED))
+    {
+        ctx->error_func(ctx, __FUNCTION__, GL_INVALID_ENUM);
+        return true;
+    }
+
+    tex->depth_texture_mode = (GLenum)value;
+    return true;
+}
+
 static bool generateMipmapParam(GLMContext ctx, GLenum target, GLint value)
 {
     Texture *tex = bound(ctx, target);
@@ -292,6 +306,9 @@ static void cTexParameteri(GLMContext ctx, GLenum target, GLenum pname, GLint pa
     if (pname == MGL_GENERATE_MIPMAP && generateMipmapParam(ctx, target, param))
         return;
 
+    if (pname == GL_DEPTH_TEXTURE_MODE && depthModeParam(ctx, target, param))
+        return;
+
     C->next.tex_parameteri(ctx, target, pname, param);
 }
 
@@ -302,6 +319,9 @@ static void cTexParameterf(GLMContext ctx, GLenum target, GLenum pname, GLfloat 
     if (pname == GL_TEXTURE_STORAGE_HINT_APPLE && storageHint(ctx, target, (GLint)param))
         return;
     if (pname == MGL_GENERATE_MIPMAP && generateMipmapParam(ctx, target, (GLint)param))
+        return;
+
+    if (pname == GL_DEPTH_TEXTURE_MODE && depthModeParam(ctx, target, (GLint)param))
         return;
 
     C->next.tex_parameterf(ctx, target, pname, param);
@@ -316,6 +336,9 @@ static void cTexParameteriv(GLMContext ctx, GLenum target, GLenum pname, const G
     if (pname == MGL_GENERATE_MIPMAP && params && generateMipmapParam(ctx, target, params[0]))
         return;
 
+    if (pname == GL_DEPTH_TEXTURE_MODE && params && depthModeParam(ctx, target, params[0]))
+        return;
+
     C->next.tex_parameteriv(ctx, target, pname, params);
 }
 
@@ -328,6 +351,9 @@ static void cTexParameterfv(GLMContext ctx, GLenum target, GLenum pname, const G
     if (pname == MGL_GENERATE_MIPMAP && params && generateMipmapParam(ctx, target, (GLint)params[0]))
         return;
 
+    if (pname == GL_DEPTH_TEXTURE_MODE && params && depthModeParam(ctx, target, (GLint)params[0]))
+        return;
+
     C->next.tex_parameterfv(ctx, target, pname, params);
 }
 
@@ -335,7 +361,7 @@ static void cTexParameterfv(GLMContext ctx, GLenum target, GLenum pname, const G
 static bool rangeParam(GLMContext ctx, GLenum target, GLenum pname, GLint *out)
 {
     if (pname != GL_TEXTURE_STORAGE_HINT_APPLE && pname != GL_TEXTURE_RANGE_LENGTH_APPLE &&
-        pname != MGL_GENERATE_MIPMAP)
+        pname != MGL_GENERATE_MIPMAP && pname != GL_DEPTH_TEXTURE_MODE)
         return false;
 
     Texture *tex = bound(ctx, target);
@@ -348,6 +374,8 @@ static bool rangeParam(GLMContext ctx, GLenum target, GLenum pname, GLint *out)
 
     if (pname == MGL_GENERATE_MIPMAP)
         *out = tex->generate_mipmap;
+    else if (pname == GL_DEPTH_TEXTURE_MODE)
+        *out = tex->depth_texture_mode ? (GLint)tex->depth_texture_mode : GL_LUMINANCE;
     else if (pname == GL_TEXTURE_RANGE_LENGTH_APPLE)
         *out = tex->apple_range_length;
     else

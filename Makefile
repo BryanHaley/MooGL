@@ -437,9 +437,11 @@ test_dir := tests
 gears_dir := $(test_dir)/gears
 test_build_dir := $(build_dir)/tests
 test_srcs := $(wildcard $(test_dir)/*.c) $(wildcard $(test_dir)/unit/*.c) $(wildcard $(test_dir)/gpu/*.c)
+test_cpp_srcs := $(wildcard $(test_dir)/gpu/*.cpp)
 # gears_common is shared with the suite; the two demos have their own main()
 test_srcs += $(gears_dir)/gears_common.c
 test_objs := $(patsubst $(test_dir)/%.c,$(test_build_dir)/%.o,$(test_srcs))
+test_objs += $(patsubst $(test_dir)/%.cpp,$(test_build_dir)/%.o,$(test_cpp_srcs))
 test_exe  := $(build_dir)/mgl_tests
 deps += $(test_objs:.o=.d)
 $(test_objs): $(flags_stamp)
@@ -458,6 +460,11 @@ $(test_build_dir)/%.o: $(test_dir)/%.c | $(generated)
 	@mkdir -p $(dir $@)
 	$(CC) -MMD $(TEST_CFLAGS) -c $< -o $@
 
+# C++ tests, which may use GLM
+$(test_build_dir)/%.o: $(test_dir)/%.cpp | $(generated)
+	@mkdir -p $(dir $@)
+	$(CXX) -MMD $(filter-out -std=c11,$(TEST_CFLAGS)) -std=c++17 -Isubmodules/glm -c $< -o $@
+
 $(test_build_dir)/gpu/test_fsr2.o: TEST_CFLAGS += -DFFX_GCC -I$(fsr2_api_dir)
 
 # The bundle id gives the suite a Metal shader cache of its own. Without one it
@@ -466,7 +473,7 @@ $(test_build_dir)/gpu/test_fsr2.o: TEST_CFLAGS += -DFFX_GCC -I$(fsr2_api_dir)
 $(test_exe): $(test_objs) $(mgl_lib) $(fsr2_lib) $(test_dir)/Info.plist
 	@mkdir -p $(dir $@)
 	$(CC) -arch $(shell uname -m) -o $@ $(test_objs) -Wl,-sectcreate,__TEXT,__info_plist,$(test_dir)/Info.plist \
-	  -L$(build_dir) -lmoogl -lffx_fsr2_api -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/$(build_dir) \
+	  -L$(build_dir) -lmoogl -lffx_fsr2_api $(if $(test_cpp_srcs),-lc++) -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/$(build_dir) \
 	  -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore
 
 # --- headless frame benchmark (tests/bench) ---
@@ -597,7 +604,13 @@ $(build_dir)/dropin/test_dropin: tests/window/test_dropin.m $(fw_bin) tools/moog
 	rm -f $@
 	tools/moogl-dropin --framework $(fw_dir) $@.apple -o $@
 
-window-test: $(build_dir)/dropin/test_dropin $(build_dir)/test_window $(build_dir)/test_sdl_share $(build_dir)/test_sdl3 $(build_dir)/test_sfml3 $(build_dir)/test_sfml2 $(build_dir)/test_raylib $(build_dir)/test_sdl_renderer $(build_dir)/test_glut $(build_dir)/test_glu $(build_dir)/test_cgl $(build_dir)/test_imgui_viewports $(build_dir)/test_imgui_viewports_sdl2 $(build_dir)/triangle $(build_dir)/sdl2_triangle $(build_dir)/sdl3_triangle $(build_dir)/sfml_shapes $(build_dir)/raylib_shapes
+$(build_dir)/test_gui_legacy: tests/window/test_gui_legacy.c $(mgl_lib) $(glu_lib) $(glut_lib)
+	$(CC) -o $@ $< -I$(glut_dir)/include -L$(build_dir) -lGLU -lglut -framework Cocoa $(window_libs)
+
+$(build_dir)/test_gui_core: tests/window/test_gui_core.c $(mgl_lib) $(build_dir)/libglfw.dylib
+	$(CC) -o $@ $< -Iinclude -I$(glfw_dir)/include -L$(build_dir) -lglfw -lobjc $(window_libs)
+
+window-test: $(build_dir)/dropin/test_dropin $(build_dir)/test_window $(build_dir)/test_sdl_share $(build_dir)/test_sdl3 $(build_dir)/test_sfml3 $(build_dir)/test_sfml2 $(build_dir)/test_raylib $(build_dir)/test_sdl_renderer $(build_dir)/test_glut $(build_dir)/test_glu $(build_dir)/test_gui_legacy $(build_dir)/test_gui_core $(build_dir)/test_cgl $(build_dir)/test_imgui_viewports $(build_dir)/test_imgui_viewports_sdl2 $(build_dir)/triangle $(build_dir)/sdl2_triangle $(build_dir)/sdl3_triangle $(build_dir)/sfml_shapes $(build_dir)/raylib_shapes
 	$(build_dir)/test_window
 	$(build_dir)/test_sdl_share
 	$(build_dir)/test_sdl_renderer
@@ -608,6 +621,8 @@ window-test: $(build_dir)/dropin/test_dropin $(build_dir)/test_window $(build_di
 	$(build_dir)/test_raylib
 	$(build_dir)/test_glut
 	$(build_dir)/test_glu
+	$(build_dir)/test_gui_legacy
+	$(build_dir)/test_gui_core
 	$(build_dir)/test_cgl
 	$(build_dir)/dropin/test_dropin
 	$(build_dir)/test_imgui_viewports

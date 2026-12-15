@@ -48,6 +48,7 @@ void MGLsetCurrentContext(GLMContext ctx);
 void MGLswapBuffers(GLMContext ctx);
 void MGLsetSwapInterval(GLMContext ctx, int interval);
 void mglSetPresentOnFlush(GLMContext ctx, bool on);
+void MGLset(GLMContext ctx, GLenum param, GLuint value);
 void mglSetSurfaceOpaque(GLMContext ctx, bool opaque);
 bool mglSwapUndefinedFromEnvironment(void);
 void mglSetSwapUndefined(GLMContext ctx, bool on);
@@ -66,6 +67,10 @@ void mtlSetHeadlessSize(GLMContext glm_ctx, int width, int height);
 bool mglCGLTexImageIOSurface(GLMContext ctx, GLenum target, GLenum internal_format, GLsizei width,
                              GLsizei height, GLenum format, GLenum type, IOSurfaceRef surface, GLuint plane);
 void mglCGLDeviceInfo(uint64_t *registry_id, uint64_t *memory);
+
+// MGLset's options, as MGLContext.h has them
+#define MGL_ACCUM_BITS                  0x10001
+#define MGL_WINDOW_SAMPLES              0x10003
 
 #define MGL_BGRA                        0x80E1
 #define MGL_UNSIGNED_INT_8_8_8_8_REV    0x8367
@@ -96,7 +101,7 @@ void glBindFramebuffer(GLenum target, GLuint framebuffer);
 
 struct _CGLPixelFormatObject {
     GLuint refs;
-    GLint depth, stencil, profile;
+    GLint depth, stencil, profile, accum, samples;
     GLboolean double_buffer;
     GLboolean backing_store;    // kCGLPFABackingStore: BACK must keep its contents across a swap
 };
@@ -175,6 +180,7 @@ CGLError CGLChoosePixelFormat(const CGLPixelFormatAttribute *attribs, CGLPixelFo
 
     p->refs = 1;
     p->profile = kCGLOGLPVersion_Legacy;
+    GLint sample_buffers = -1;
 
     for (const CGLPixelFormatAttribute *a = attribs; a && *a; a++)
     {
@@ -183,6 +189,9 @@ CGLError CGLChoosePixelFormat(const CGLPixelFormatAttribute *attribs, CGLPixelFo
         switch (*a)
         {
             case kCGLPFADepthSize: p->depth = value; break;
+            case kCGLPFAAccumSize: p->accum = value; break;
+            case kCGLPFASamples: p->samples = value; break;
+            case kCGLPFASampleBuffers: sample_buffers = value; break;
             case kCGLPFAStencilSize: p->stencil = value; break;
             case kCGLPFADoubleBuffer: p->double_buffer = 1; break;
             case kCGLPFABackingStore: p->backing_store = 1; break;
@@ -213,6 +222,10 @@ CGLError CGLChoosePixelFormat(const CGLPixelFormatAttribute *attribs, CGLPixelFo
         if (takesValue(*a))
             a++;
     }
+
+    // samples count only with a sample buffer, or when none was named
+    if (sample_buffers == 0 || p->samples < 2)
+        p->samples = 0;
 
     *pix = p;
     if (npix)
@@ -262,6 +275,10 @@ CGLError CGLDescribePixelFormat(CGLPixelFormatObj pix, GLint pix_num, CGLPixelFo
         case kCGLPFADepthSize: *value = pix->depth > 0 ? 32 : 0; break;
         case kCGLPFAStencilSize: *value = pix->stencil > 0 ? 8 : 0; break;
         case kCGLPFADoubleBuffer: *value = pix->double_buffer; break;
+        case kCGLPFAAccumSize: *value = pix->accum > 0 && pix->profile == kCGLOGLPVersion_Legacy ? 64 : 0; break;
+        case kCGLPFASamples: *value = pix->samples; break;
+        case kCGLPFASampleBuffers: *value = pix->samples > 1; break;
+        case kCGLPFAMultisample: *value = pix->samples > 1; break;
         // BACK survives a swap unless MGL_SWAP_UNDEFINED is set and the format didn't
         // ask for it
         case kCGLPFABackingStore: *value = pix->backing_store || !mglSwapUndefinedFromEnvironment(); break;
@@ -310,6 +327,9 @@ CGLError CGLCreateContext(CGLPixelFormatObj pix, CGLContextObj share, CGLContext
         free(c);
         return kCGLBadAlloc;
     }
+
+    MGLset(c->glm, MGL_ACCUM_BITS, pix->accum > 0);
+    MGLset(c->glm, MGL_WINDOW_SAMPLES, (GLuint)pix->samples);
 
     MGLsetCurrentContext(c->glm);
     CppCreateMGLRendererHeadless(c->glm);

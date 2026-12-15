@@ -55,6 +55,7 @@
 #define MGL_ATTR_TEXCOORD0  8
 
 #define MGL_COMPAT_UNITS    8
+#define MGL_COMPAT_PIXEL_MAP 256
 #define MGL_COMPAT_LIGHTS   8
 #define MGL_COMPAT_PLANES   8
 #define MGL_ARB_PARAMS      256   // local and environment parameters per ARB program target

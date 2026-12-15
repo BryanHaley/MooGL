@@ -77,8 +77,8 @@ static int takesValue(GLint a)
 
 AGLPixelFormat aglCreatePixelFormat(const GLint *attribs)
 {
-    CGLPixelFormatAttribute cgl[16];
-    int n = 0;
+    CGLPixelFormatAttribute cgl[20];
+    int n = 0, accum = 0;
     CGLPixelFormatObj pix = NULL;
     GLint npix = 0;
     struct __AGLPixelFormatRec *p;
@@ -97,6 +97,17 @@ AGLPixelFormat aglCreatePixelFormat(const GLint *attribs)
                 break;
             case AGL_STENCIL_SIZE:
                 cgl[n++] = kCGLPFAStencilSize;
+                cgl[n++] = (CGLPixelFormatAttribute)value;
+                break;
+            case AGL_ACCUM_RED_SIZE: case AGL_ACCUM_GREEN_SIZE: case AGL_ACCUM_BLUE_SIZE: case AGL_ACCUM_ALPHA_SIZE:
+                accum += value;
+                break;
+            case AGL_SAMPLE_BUFFERS_ARB:
+                cgl[n++] = kCGLPFASampleBuffers;
+                cgl[n++] = (CGLPixelFormatAttribute)value;
+                break;
+            case AGL_SAMPLES_ARB:
+                cgl[n++] = kCGLPFASamples;
                 cgl[n++] = (CGLPixelFormatAttribute)value;
                 break;
             // a level other than the main plane, stereo, and the drawables
@@ -122,6 +133,11 @@ AGLPixelFormat aglCreatePixelFormat(const GLint *attribs)
             break;
     }
 
+    if (accum > 0)
+    {
+        cgl[n++] = kCGLPFAAccumSize;
+        cgl[n++] = (CGLPixelFormatAttribute)accum;
+    }
     cgl[n] = (CGLPixelFormatAttribute)0;
 
     CGLError e = CGLChoosePixelFormat(cgl, &pix, &npix);
@@ -189,6 +205,16 @@ GLboolean aglDescribePixelFormat(AGLPixelFormat pix, GLint attrib, GLint *value)
             return GL_TRUE;
         case AGL_STENCIL_SIZE:
             CGLDescribePixelFormat(pix->cgl, 0, kCGLPFAStencilSize, value);
+            return GL_TRUE;
+        case AGL_ACCUM_RED_SIZE: case AGL_ACCUM_GREEN_SIZE: case AGL_ACCUM_BLUE_SIZE: case AGL_ACCUM_ALPHA_SIZE:
+            CGLDescribePixelFormat(pix->cgl, 0, kCGLPFAAccumSize, value);
+            *value /= 4;
+            return GL_TRUE;
+        case AGL_SAMPLE_BUFFERS_ARB:
+            CGLDescribePixelFormat(pix->cgl, 0, kCGLPFASampleBuffers, value);
+            return GL_TRUE;
+        case AGL_SAMPLES_ARB:
+            CGLDescribePixelFormat(pix->cgl, 0, kCGLPFASamples, value);
             return GL_TRUE;
         case AGL_ACCELERATED: *value = 1; return GL_TRUE;
         default: *value = 0; return GL_TRUE;

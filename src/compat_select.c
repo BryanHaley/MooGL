@@ -19,8 +19,8 @@
  * Selection mode. Nothing is drawn: each primitive's vertices go through the
  * matrices on the CPU and are clipped to the view volume and the user clip
  * planes, as a draw would be, and whatever survives makes a hit for the
- * names on the stack, with the depth range it covers. Feedback mode is
- * accepted and returns nothing.
+ * names on the stack, with the depth range it covers. Feedback mode clips
+ * the same way and writes what survives, in window coordinates.
  */
 
 #include <math.h>
@@ -37,6 +37,8 @@
 typedef struct {
     GLfloat clip[4];
     GLfloat eye[4];
+    GLfloat color[4];
+    GLfloat tex[4];
 } SelVert;
 
 #define MAX_POLY 24
@@ -137,6 +139,8 @@ static SelVert lerp(const SelVert *a, const SelVert *b, GLfloat t)
     {
         r.clip[i] = a->clip[i] + (b->clip[i] - a->clip[i]) * t;
         r.eye[i] = a->eye[i] + (b->eye[i] - a->eye[i]) * t;
+        r.color[i] = a->color[i] + (b->color[i] - a->color[i]) * t;
+        r.tex[i] = a->tex[i] + (b->tex[i] - a->tex[i]) * t;
     }
 
     return r;
@@ -179,9 +183,86 @@ static GLfloat windowZ(GLMContext ctx, const SelVert *v)
     return (GLfloat)(n + (v->clip[2] / v->clip[3] + 1.0) * (f - n) * 0.5);
 }
 
+// --- feedback -------------------------------------------------------------------
+
+static void putValue(GLMContext ctx, GLfloat v)
+{
+    if (C->feedback_used < (GLuint)C->feedback_size)
+        C->feedback_buffer[C->feedback_used] = v;
+
+    C->feedback_used++;
+}
+
+// GL 4.6 compatibility 20.3: a vertex as the feedback type asks
+static void putVertex(GLMContext ctx, const GLfloat win[4], const GLfloat color[4], const GLfloat tex[4])
+{
+    GLenum t = C->feedback_type;
+
+    putValue(ctx, win[0]);
+    putValue(ctx, win[1]);
+    if (t != GL_2D)
+        putValue(ctx, win[2]);
+    if (t == GL_4D_COLOR_TEXTURE)
+        putValue(ctx, win[3]);
+    if (t == GL_3D_COLOR || t == GL_3D_COLOR_TEXTURE || t == GL_4D_COLOR_TEXTURE)
+        for (int i = 0; i < 4; i++)
+            putValue(ctx, color[i]);
+    if (t == GL_3D_COLOR_TEXTURE || t == GL_4D_COLOR_TEXTURE)
+        for (int i = 0; i < 4; i++)
+            putValue(ctx, tex[i]);
+}
+
+static void putSelVert(GLMContext ctx, const SelVert *v)
+{
+    ViewportRect *vp = &STATE(viewport[0]);
+    GLfloat win[4];
+
+    win[0] = vp->x + (v->clip[0] / v->clip[3] + 1.0f) * vp->w * 0.5f;
+    win[1] = vp->y + (v->clip[1] / v->clip[3] + 1.0f) * vp->h * 0.5f;
+    win[2] = windowZ(ctx, v);
+    win[3] = v->clip[3];
+    putVertex(ctx, win, v->color, v->tex);
+}
+
+void mglCompatRasterPrimitive(GLMContext ctx, GLfloat token)
+{
+    if (C->render_mode == GL_SELECT)
+    {
+        mglCompatSelectRaster(ctx);
+    }
+    else if (C->render_mode == GL_FEEDBACK)
+    {
+        putValue(ctx, token);
+        putVertex(ctx, C->raster_pos, C->raster_color, C->raster_tex);
+    }
+}
+
 static void hitPolygon(GLMContext ctx, SelVert *poly, int n)
 {
+    bool is_line = n == 2;
+
     n = clipPolygon(ctx, poly, n);
+
+    if (C->render_mode == GL_FEEDBACK)
+    {
+        if (n < (is_line ? 2 : 3))
+            return;
+
+        if (is_line)
+        {
+            putValue(ctx, C->line_reset ? GL_LINE_RESET_TOKEN : GL_LINE_TOKEN);
+            C->line_reset = GL_FALSE;
+        }
+        else
+        {
+            putValue(ctx, GL_POLYGON_TOKEN);
+            putValue(ctx, (GLfloat)n);
+        }
+
+        for (int i = 0; i < n; i++)
+            putSelVert(ctx, &poly[i]);
+        return;
+    }
 
     for (int i = 0; i < n; i++)
         hitAt(ctx, windowZ(ctx, &poly[i]));
@@ -234,6 +315,13 @@ static void point(GLMContext ctx, const SelVert *a)
         if (planeOn(ctx, p) && planeDistance(ctx, a, p) < 0)
             return;
 
+    if (C->render_mode == GL_FEEDBACK)
+    {
+        putValue(ctx, GL_POINT_TOKEN);
+        putSelVert(ctx, a);
+        return;
+    }
+
     hitAt(ctx, windowZ(ctx, a));
 }
 
@@ -242,7 +330,7 @@ void mglCompatSelectVertices(GLMContext ctx, GLenum mode, const GLfloat *verts, 
     SelVert *v;
     GLfloat mvp[16];
 
-    if (C->render_mode != GL_SELECT || count <= 0)
+    if (C->render_mode == GL_RENDER || count <= 0)
         return;
 
     v = (SelVert *)malloc((size_t)count * sizeof(SelVert));
@@ -257,6 +345,8 @@ void mglCompatSelectVertices(GLMContext ctx, GLenum mode, const GLfloat *verts, 
 
         mglMatTransform(mglCompatModelview(ctx), p, v[i].eye);
         mglMatTransform(mvp, p, v[i].clip);
+        memcpy(v[i].color, p + MGL_ATTR_COLOR * 4, sizeof(v[i].color));
+        mglMatTransform(mglCompatTextureMatrix(ctx, 0), p + MGL_ATTR_TEXCOORD0 * 4, v[i].tex);
     }
 
     switch (mode)
@@ -268,11 +358,15 @@ void mglCompatSelectVertices(GLMContext ctx, GLenum mode, const GLfloat *verts, 
 
         case GL_LINES:
             for (GLsizei i = 0; i + 1 < count; i += 2)
+            {
+                C->line_reset = GL_TRUE;
                 line(ctx, &v[i], &v[i + 1]);
+            }
             break;
 
         case GL_LINE_STRIP:
         case GL_LINE_LOOP:
+            C->line_reset = GL_TRUE;
             for (GLsizei i = 0; i + 1 < count; i++)
                 line(ctx, &v[i], &v[i + 1]);
             if (mode == GL_LINE_LOOP && count > 2)
@@ -357,8 +451,13 @@ static GLint cRenderMode(GLMContext ctx, GLenum mode)
         writeHit(ctx);
         result = C->select_overflow ? -1 : (GLint)C->select_hits;
     }
+    else if (C->render_mode == GL_FEEDBACK)
+    {
+        result = C->feedback_used > (GLuint)C->feedback_size ? -1 : (GLint)C->feedback_used;
+    }
 
     C->render_mode = mode;
+    C->feedback_used = 0;
     C->select_used = 0;
     C->select_hits = 0;
     C->select_overflow = GL_FALSE;
@@ -420,8 +519,13 @@ static void cLoadName(GLMContext ctx, GLuint name)
 
 static void cPassThrough(GLMContext ctx, GLfloat token)
 {
-    (void)token;
     ERROR_CHECK_RETURN(!C->in_begin, GL_INVALID_OPERATION);
+
+    if (C->render_mode == GL_FEEDBACK)
+    {
+        putValue(ctx, GL_PASS_THROUGH_TOKEN);
+        putValue(ctx, token);
+    }
 }
 
 #define SET(field, fn) ctx->dispatch.field = fn

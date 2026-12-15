@@ -1232,7 +1232,8 @@ static void pixelTransfer(GLMContext ctx, GLenum pname, GLfloat v)
         case GL_GREEN_BIAS: C->pixel_bias[1] = v; break;
         case GL_BLUE_BIAS: C->pixel_bias[2] = v; break;
         case GL_ALPHA_BIAS: C->pixel_bias[3] = v; break;
-        case GL_MAP_COLOR: case GL_MAP_STENCIL: case GL_INDEX_SHIFT: case GL_INDEX_OFFSET:
+        case GL_MAP_COLOR: C->map_color = v != 0.0f; break;
+        case GL_MAP_STENCIL: case GL_INDEX_SHIFT: case GL_INDEX_OFFSET:
         case GL_DEPTH_SCALE: case GL_DEPTH_BIAS:
             break;
         default:
@@ -1252,15 +1253,6 @@ static void cClearAccum(GLMContext ctx, GLfloat r, GLfloat g, GLfloat b, GLfloat
     C->accum_clear[1] = g;
     C->accum_clear[2] = b;
     C->accum_clear[3] = a;
-}
-
-// there is no accumulation buffer: GL_ACCUM_*_BITS answer 0
-static void cAccum(GLMContext ctx, GLenum op, GLfloat value)
-{
-    (void)value;
-    ERROR_CHECK_RETURN(op == GL_ACCUM || op == GL_LOAD || op == GL_RETURN || op == GL_MULT || op == GL_ADD,
-                       GL_INVALID_ENUM);
-    ERROR_RETURN(GL_INVALID_OPERATION);
 }
 
 static void cPointParameterfv(GLMContext ctx, GLenum pname, const GLfloat *params)
@@ -1385,6 +1377,9 @@ static bool setLegacyCap(GLMContext ctx, GLenum cap, GLboolean on)
 
     if (flag)
     {
+        // fog and the colour sum are read by mgl_FogMode and mgl_ColorSum
+        if (*flag != on && (cap == GL_FOG || cap == GL_COLOR_SUM))
+            C->enables_serial++;
         *flag = on;
         return true;
     }
@@ -1565,6 +1560,7 @@ static int legacyGet(GLMContext ctx, GLenum pname, GLdouble *out)
         case GL_LINE_STIPPLE_REPEAT: out[0] = C->stipple_factor; return 1;
         case GL_ZOOM_X: out[0] = C->zoom_x; return 1;
         case GL_ZOOM_Y: out[0] = C->zoom_y; return 1;
+        case GL_MAP_COLOR: out[0] = C->map_color; return 1;
         case GL_RED_SCALE: out[0] = C->pixel_scale[0]; return 1;
         case GL_GREEN_SCALE: out[0] = C->pixel_scale[1]; return 1;
         case GL_BLUE_SCALE: out[0] = C->pixel_scale[2]; return 1;
@@ -1613,6 +1609,7 @@ static int legacyGet(GLMContext ctx, GLenum pname, GLdouble *out)
         case GL_DEPTH_BITS: case GL_STENCIL_BITS:
             out[0] = mglFramebufferBits(ctx, pname); return 1;
         case GL_ACCUM_RED_BITS: case GL_ACCUM_GREEN_BITS: case GL_ACCUM_BLUE_BITS: case GL_ACCUM_ALPHA_BITS:
+            out[0] = STATE(framebuffer) == NULL ? ctx->accum_bits : 0; return 1;
         case GL_INDEX_BITS: case GL_AUX_BUFFERS:
             out[0] = 0; return 1;
         case GL_RGBA_MODE: out[0] = 1; return 1;
@@ -1951,6 +1948,14 @@ static void setDefaults(GLMContext ctx)
     for (int i = 0; i < 4; i++)
         C->pixel_scale[i] = 1.0f;
 
+    // each map starts as one entry of 0
+    STATE(var.max_pixel_map_table) = MGL_COMPAT_PIXEL_MAP;
+    STATE(var.pixel_map_i_to_i_size) = STATE(var.pixel_map_s_to_s_size) = 1;
+    STATE(var.pixel_map_i_to_r_size) = STATE(var.pixel_map_i_to_g_size) = 1;
+    STATE(var.pixel_map_i_to_b_size) = STATE(var.pixel_map_i_to_a_size) = 1;
+    STATE(var.pixel_map_r_to_r_size) = STATE(var.pixel_map_g_to_g_size) = 1;
+    STATE(var.pixel_map_b_to_b_size) = STATE(var.pixel_map_a_to_a_size) = 1;
+
     C->render_mode = GL_RENDER;
     C->sprite_origin = GL_UPPER_LEFT;
 }
@@ -2034,7 +2039,6 @@ static void installState(GLMContext ctx)
     SET(clear_index, cClearIndex);
     SET(index_mask, cIndexMask);
     SET(clear_accum, cClearAccum);
-    SET(accum, cAccum);
     SET(point_parameterfv, cPointParameterfv);
     SET(point_parameterf, cPointParameterf);
     SET(hint, cHint);

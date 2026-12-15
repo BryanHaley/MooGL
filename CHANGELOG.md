@@ -131,6 +131,26 @@
   - `MGL_CAPTURE_FRAME=<n>` writes a GPU capture of the frame after swap n, for Xcode, without
     Xcode attached (with `MTL_CAPTURE_ENABLED=1`). `MGL_CAPTURE_FILE` names the file.
 
+- An accumulation buffer in compatibility contexts. `glAccum` does `GL_LOAD`, `GL_ACCUM`,
+  `GL_ADD`, `GL_MULT` and `GL_RETURN`, inside the scissor box, and `GL_RETURN` writes through the
+  colour mask. `glClearAccum` and `GL_ACCUM_BUFFER_BIT` clear it, and `GL_ACCUM_*_BITS` give 16.
+  It is made at its first use. CGL, AGL, GLUT and GLFW give one when the pixel format asks.
+- Multisampled windows: `GLFW_SAMPLES`, `GLUT_MULTISAMPLE`, `kCGLPFASamples` and
+  `AGL_SAMPLES_ARB` give the window's framebuffer that many samples, rounded up to what the GPU
+  has. They were ignored.
+- `MGLset` options for windowing layers: `MGL_ACCUM_BITS`, `MGL_SINGLE_BUFFER` and
+  `MGL_WINDOW_SAMPLES`.
+- Feedback mode: `glRenderMode(GL_FEEDBACK)` fills the buffer with points, lines and polygons in
+  window coordinates, with colour and texture coordinates for the types that have them, and
+  with `glPassThrough`, `glBitmap`, `glDrawPixels` and `glCopyPixels` markers. `glRenderMode`
+  returns how many values were written. It returned 0 and wrote nothing.
+- `glPixelMap` and `GL_MAP_COLOR`, for `glDrawPixels`, `glCopyPixels` and `glReadPixels`.
+  `glPixelMap` raised `GL_INVALID_OPERATION`.
+- Fixed-function line and polygon stipple, and smooth points and lines. Stippling was ignored,
+  and smooth points and lines had hard edges.
+- Fixed-function shadow maps: `GL_TEXTURE_COMPARE_MODE` works without a shader, and
+  `GL_DEPTH_TEXTURE_MODE` is taken (`GL_LUMINANCE` by default, `GL_INTENSITY`, `GL_ALPHA` or
+  `GL_RED`).
 ### Faster
 - `glReadPixels` keeps its staging buffer; making one could stall for over 100 ms.
 - 8-bit RGBA or BGRA pixels into 8-bit RGBA or BGRA textures only move or swap bytes. Each
@@ -486,6 +506,24 @@
 - `GL_LUMINANCE16` had the value of `GL_LUMINANCE16_ALPHA16`.
 - Proxy textures (`GL_PROXY_TEXTURE_2D` and the rest) gave `GL_INVALID_ENUM`. They now report the size a
   texture would have, or zero when it would not fit.
+
+- `glReadPixels` applies the pixel-transfer scale and bias, and a `GL_LUMINANCE` read adds red,
+  green and blue. It gave red alone.
+- `GL_POINT_SIZE_GRANULARITY` and `GL_LINE_WIDTH_GRANULARITY` read 0.125. They read 0.
+- `glPointSize` sets the size of points a shader draws while `GL_PROGRAM_POINT_SIZE` is off, and a
+  shader that leaves `gl_PointSize` unwritten gets it too. The shader's size won either way.
+- `GL_CLIP_DISTANCEi` enables are honoured by core programs. Every distance a shader wrote clipped.
+- `GL_PRIMITIVES_GENERATED` counts what the last stage before the rasteriser makes: the
+  triangles of GPU tessellation and the primitives of a geometry shader, with or without
+  transform feedback. It counted the draw's input.
+- Flat outputs of geometry-shader triangles take the last vertex as the provoking vertex.
+  They took the first.
+- `layout(origin_upper_left)` and `layout(pixel_center_integer)` on `gl_FragCoord` are honoured.
+- A compatibility program with only a vertex shader links when the shader writes no
+  `gl_TexCoord`, and its fixed-function fragment stage applies fog and the secondary colour.
+- `GLUT_SINGLE` windows are single-buffered.
+- A GLFW stereo request is refused, since MooGL has no stereo.
+- A GLFW debug context starts with `GL_DEBUG_OUTPUT` on, and keeps the forward-compatible bit.
 
 ## MooGL 0.1.1
 
