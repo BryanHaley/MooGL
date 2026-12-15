@@ -37,6 +37,7 @@
 
 // Used to recover from a corrupted context pointer (e.g. small non-NULL values like 0x2f)
 extern void mgl_lazy_init(void);
+extern GLMContext mgl_current(void);
 extern __thread GLMContext _ctx;
 
 #pragma mark Utility Functions
@@ -458,10 +459,10 @@ static inline GLMContext mgl_sanitize_ctx(GLMContext ctx, const char *func)
 
     MGL_ERR("MGL ERROR: %s received invalid ctx=%p; attempting to recover\n", func, (void *)ctx);
 
-    mgl_lazy_init();
+    ctx = mgl_current();
 
-    if (_ctx != NULL && (uintptr_t)_ctx >= 0x10000u)
-        return _ctx;
+    if (ctx != NULL && (uintptr_t)ctx >= 0x10000u)
+        return ctx;
 
     MGL_ERR("MGL ERROR: %s recovery failed; dropping call\n", func);
     return NULL;
@@ -3551,14 +3552,12 @@ extern void mgl_lazy_init(void);
 
 void glBufferPageCommitmentARB(GLenum target, GLintptr offset, GLsizeiptr size, GLboolean commit)
 {
-    mgl_lazy_init();
-    mglBufferPageCommitment((mgl_lazy_init(), _ctx), target, offset, size, commit);
+    mglBufferPageCommitment(mgl_current(), target, offset, size, commit);
 }
 
 void glNamedBufferPageCommitmentARB(GLuint buffer, GLintptr offset, GLsizeiptr size, GLboolean commit)
 {
-    mgl_lazy_init();
-    mglNamedBufferPageCommitment((mgl_lazy_init(), _ctx), buffer, offset, size, commit);
+    mglNamedBufferPageCommitment(mgl_current(), buffer, offset, size, commit);
 }
 
 void glNamedBufferPageCommitmentEXT(GLuint buffer, GLintptr offset, GLsizeiptr size, GLboolean commit)

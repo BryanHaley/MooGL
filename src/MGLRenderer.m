@@ -18216,9 +18216,6 @@ void mtlSetSublayerView(GLMContext glm_ctx, void *view)
     }
 }
 
-// CGLSetOffScreen: a headless default framebuffer the size of the client's
-// memory. GL sizes the viewport and scissor box to it the first time, as when a
-// context is first attached to a window.
 // MGL_CAPTURE=file.gputrace: a Metal capture of MGL_CAPTURE_FRAMES frames (default 1)
 // from frame MGL_CAPTURE_AT (default 1), counted by CGLFlushDrawable. Metal also
 // needs MTL_CAPTURE_ENABLED=1 outside Xcode. Read it with gpudebug.
@@ -18250,6 +18247,10 @@ void mtlCaptureFrameTick(void)
     }
 }
 
+
+// CGLSetOffScreen: a headless default framebuffer the size of the client's
+// memory. GL sizes the viewport and scissor box to it the first time, as when a
+// context is first attached to a window.
 void mtlSetHeadlessSize(GLMContext glm_ctx, int width, int height)
 {
     @autoreleasepool {

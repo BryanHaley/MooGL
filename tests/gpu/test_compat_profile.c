@@ -4950,4 +4950,113 @@ GPU_TEST(compat_profile, vertex_only_program_runs_fixed_function_fragments)
     closeCompat(c, &t);
 }
 
+
+// Small things old Mac programs ask of the compatibility profile
+GPU_TEST(compat_profile, old_queries_hints_and_extensions_are_answered)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    GLint v = -1;
+    GLuint tex;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    CHECK(ext && strstr(ext, "GL_APPLE_fence"));
+    CHECK(ext && strstr(ext, "GL_ARB_vertex_program") && strstr(ext, "GL_ARB_fragment_program"));
+
+    // GL_MAP_COLOR, GL_MAP_STENCIL, GL_INDEX_SHIFT, GL_INDEX_OFFSET
+    for (GLenum p = 0x0D10; p <= 0x0D13; p++)
+    {
+        glGetIntegerv(p, &v);
+        CHECK_MSG(v == 0, "query 0x%x gives %d, want 0", p, v);
+    }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, 0x85B6, GL_TRUE);    // GL_TEXTURE_MINIMIZE_STORAGE_APPLE
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+// Binding 0 to one target leaves the unit's texture on another in use, as
+// Core Animation does with a rectangle texture
+GPU_TEST(compat_profile, a_unit_keeps_a_texture_on_another_target)
+{
+    static const GLubyte red[4] = { 255, 0, 0, 255 };
+    static const char *vs =
+        "#version 120\n"
+        "void main() { gl_Position = gl_Vertex; }\n";
+    static const char *fs =
+        "#version 120\n"
+        "#extension GL_ARB_texture_rectangle : require\n"
+        "uniform sampler2DRect s;\n"
+        "void main() { gl_FragColor = texture2DRect(s, vec2(0.5)); }\n";
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    unsigned char px[4];
+    char log[512] = "";
+    GLuint tex, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_RECTANGLE_EXT, tex);
+    glTexImage2D(GL_TEXTURE_RECTANGLE_EXT, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (prog)
+    {
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "s"), 0);
+        texturedQuad();
+        pixel(&t, 16, 16, px);
+        CHECK_MSG(IS(px, 255, 0, 0), "drew %d %d %d, want the rectangle texture's red", px[0], px[1], px[2]);
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+// A fragment shader naming both, as Core Image's header makes some: one output
+GPU_TEST(compat_profile, frag_color_and_frag_data_in_one_shader)
+{
+    static const char *vs =
+        "#version 120\n"
+        "void main() { gl_Position = gl_Vertex; }\n";
+    static const char *fs =
+        "#version 120\n"
+        "void main() { gl_FragData[0] = vec4(1, 0, 0, 1); gl_FragColor = vec4(0, 1, 0, 1); }\n";
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    unsigned char px[4];
+    char log[512] = "";
+    GLuint prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (prog)
+    {
+        glUseProgram(prog);
+        texturedQuad();
+        pixel(&t, 16, 16, px);
+        CHECK_MSG(IS(px, 0, 255, 0), "drew %d %d %d, want the last write's green", px[0], px[1], px[2]);
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+    closeCompat(c, &t);
+}
+
 #endif /* MGL_NO_COMPAT_PROFILE */

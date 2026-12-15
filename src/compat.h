@@ -250,6 +250,8 @@ struct MGLCompat_t {
     char *arb_error;
     struct MGLArbLink_t *arb_links;
     GLuint arb_serial;                         // bumped when a string or parameter changes
+    // texture and clip plane enables (mgl_TexOn, mgl_ClipUse)
+    GLuint enables_serial;
 
     // --- the generated fixed-function programs ---
     MGLFFProgram *ff_programs;

@@ -2570,6 +2570,7 @@ void mtlServerWaitSync(GLMContext ctx, Sync *sync);
 void mtlSyncRelease(Sync *sync);
 
 void mgl_lazy_init(void);
+GLMContext mgl_current(void);
 
 void MGLsetCurrentContext(GLMContext ctx);
 

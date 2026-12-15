@@ -386,7 +386,7 @@ static void cGetTexParameterfv(GLMContext ctx, GLenum target, GLenum pname, GLfl
 
 void glTextureRangeAPPLE(GLenum target, GLsizei length, const void *pointer)
 {
-    GLMContext ctx = (mgl_lazy_init(), _ctx);
+    GLMContext ctx = mgl_current();
     Texture *tex;
 
     if (ctx->compat == NULL)
@@ -413,7 +413,7 @@ void glTextureRangeAPPLE(GLenum target, GLsizei length, const void *pointer)
 
 void glGetTexParameterPointervAPPLE(GLenum target, GLenum pname, void **params)
 {
-    GLMContext ctx = (mgl_lazy_init(), _ctx);
+    GLMContext ctx = mgl_current();
     Texture *tex;
 
     if (ctx->compat == NULL)

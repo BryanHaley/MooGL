@@ -326,7 +326,11 @@ void getMacOSDefaults(GLMContext glm_ctx)
     glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&glm_ctx->state.var.pixel_unpack_buffer_binding);
     glGetIntegerv(GL_MAX_CLIP_DISTANCES,&glm_ctx->state.var.max_clip_distances);
 
-    mglReportedVersion(&glm_ctx->state.var.major_version, &glm_ctx->state.var.minor_version);
+    int major, minor;
+
+    mglReportedVersion(&major, &minor);
+    glm_ctx->state.var.major_version = (GLuint)major;
+    glm_ctx->state.var.minor_version = (GLuint)minor;
     glm_ctx->state.var.num_extensions = mglNumExtensions();
 
     glGetIntegerv(GL_CONTEXT_FLAGS,&glm_ctx->state.var.context_flags);

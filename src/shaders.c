@@ -3511,8 +3511,7 @@ extern void mgl_lazy_init(void);
 
 void glMaxShaderCompilerThreadsKHR(GLuint count)
 {
-    mgl_lazy_init();
-    (mgl_lazy_init(), _ctx)->max_shader_compiler_threads = (GLint)count;
+    mgl_current()->max_shader_compiler_threads = (GLint)count;
 }
 
 void glMaxShaderCompilerThreadsARB(GLuint count)

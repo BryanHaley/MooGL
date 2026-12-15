@@ -36,7 +36,7 @@ extern void mgl_lazy_init(void);
 Texture *findTexture(GLMContext ctx, GLuint texture);
 Sampler *findSampler(GLMContext ctx, GLuint sampler);
 
-#define GET_CONTEXT()   (mgl_lazy_init(), _ctx)
+#define GET_CONTEXT()   mgl_current()
 #define HANDLE_TAG      0x4D470000u
 
 static void bindlessError(GLMContext ctx, const char *func, GLenum error)

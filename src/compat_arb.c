@@ -1746,7 +1746,7 @@ static void dropLinks(GLMContext ctx, MGLArbProgram *p)
 }
 
 #define CTX_OR_RETURN(...) \
-    GLMContext ctx = (mgl_lazy_init(), _ctx); \
+    GLMContext ctx = mgl_current(); \
     if (ctx == NULL) return __VA_ARGS__; \
     if (ctx->compat == NULL) { ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION); return __VA_ARGS__; }
 

@@ -43,7 +43,7 @@ typedef char GLcharARB;
 
 static void unsupported(const char *func)
 {
-    GLMContext ctx = (mgl_lazy_init(), _ctx);
+    GLMContext ctx = mgl_current();
 
     if (ctx)
         ctx->error_func(ctx, func, GL_INVALID_OPERATION);

@@ -55,12 +55,8 @@ void mglSetSwapUndefined(GLMContext ctx, bool on);
 void mglSetReportedVersion(GLMContext ctx, int major, int minor);
 void *CppCreateMGLRendererHeadless(void *glm_ctx);
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels);
-void glBindFramebuffer(GLenum target, GLuint framebuffer);
-void glBindBuffer(GLenum target, GLuint buffer);
-void glGetIntegerv(GLenum pname, GLint *data);
-void glReadBuffer(GLenum src);
-void glPixelStorei(GLenum pname, GLint param);
 void glFinish(void);
+void glBindFramebuffer(GLenum target, GLuint framebuffer);
 void glBindTexture(GLenum target, GLuint texture);
 void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border,
                   GLenum format, GLenum type, const void *pixels);
@@ -87,11 +83,11 @@ void glReadBuffer(GLenum mode);
 
 void mglCGLWatchViews(void);
 bool mglCGLAttachWindow(GLMContext glm, int window_number, void **view);
+void mtlSetHeadlessSize(GLMContext glm_ctx, int width, int height);
+void mtlCaptureFrameTick(void);
 bool mglCGLTexImageIOSurface(GLMContext ctx, GLenum target, GLenum internal_format, GLsizei width,
                              GLsizei height, GLenum format, GLenum type, IOSurfaceRef surface, GLuint plane);
 void mglCGLDeviceInfo(uint64_t *registry_id, uint64_t *memory);
-void mtlSetHeadlessSize(GLMContext glm_ctx, int width, int height);
-void mtlCaptureFrameTick(void);
 
 #define MGL_BGRA                        0x80E1
 #define MGL_UNSIGNED_INT_8_8_8_8_REV    0x8367
@@ -294,12 +290,12 @@ CGLError CGLDescribePixelFormat(CGLPixelFormatObj pix, GLint pix_num, CGLPixelFo
         // BACK survives a swap unless MGL_SWAP_UNDEFINED is set and the format didn't
         // ask for it
         case kCGLPFABackingStore: *value = pix->backing_store || !mglSwapUndefinedFromEnvironment(); break;
-        case kCGLPFAOpenGLProfile: *value = pix->profile; break;
-        case kCGLPFAAccelerated: *value = 1; break;
-        case kCGLPFAVirtualScreenCount: *value = 1; break;
         case kCGLPFARendererID: *value = MGL_RENDERER_ID; break;
         case kCGLPFADisplayMask: *value = 0x1f; break;
         case kCGLPFANoRecovery: *value = 1; break;
+        case kCGLPFAOpenGLProfile: *value = pix->profile; break;
+        case kCGLPFAAccelerated: *value = 1; break;
+        case kCGLPFAVirtualScreenCount: *value = 1; break;
         default: *value = 0; break;
     }
     return kCGLNoError;
@@ -471,12 +467,14 @@ static void copyOffScreen(CGLContextObj ctx)
         glPixelStorei(pack[i], 0);
     glReadBuffer(ctx->pix && ctx->pix->double_buffer ? MGL_BACK : MGL_FRONT);
 
-    // One read, then flip the rows here: each read waits for the GPU.
+    // one read, then the rows flipped here: each read waits for the GPU
     size_t rb = (size_t)ctx->off_rowbytes;
     char *base = ctx->off_base, *tmp = malloc(rb);
+
     glPixelStorei(MGL_PACK_ROW_LENGTH, (GLint)(rb / 4));
     glReadPixels(0, 0, w, h, MGL_BGRA, MGL_UNSIGNED_INT_8_8_8_8_REV, base);
-    for (GLsizei y = 0; tmp && y < h / 2; y++) {
+    for (GLsizei y = 0; tmp && y < h / 2; y++)
+    {
         memcpy(tmp, base + (size_t)y * rb, rb);
         memcpy(base + (size_t)y * rb, base + (size_t)(h - 1 - y) * rb, rb);
         memcpy(base + (size_t)(h - 1 - y) * rb, tmp, rb);

@@ -1129,10 +1129,8 @@ typedef struct {
 
 typedef struct {
     // what every value() input was, and a count moved on when one changes
-    GLuint compat_id, matrix_serial, values_serial, epoch;
+    GLuint compat_id, matrix_serial, values_serial, enables_serial, epoch;
     GLfloat point_size;
-    GLuint clip_on; // which clip planes are enabled (mgl_ClipUse)
-    GLuint tex_on[MGL_COMPAT_UNITS]; // which textures are enabled (mgl_TexOn)
     // programs (by link_serial) whose entries all matched value() at that epoch
     GLuint settled_link[MGL_SETTLED_PROGRAMS], settled_epoch[MGL_SETTLED_PROGRAMS];
     WrittenBuiltin slot[];
@@ -1562,32 +1560,22 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
     bool own = cache->all_own;
 
     // value() reads only the matrices (matrix_serial), the fixed-function state
-    // (values_serial), the point size and which clip planes are enabled
+    // (values_serial), the texture and clip plane enables (enables_serial) and the point size
     {
         GLfloat ps = STATE_VAR(point_size);
-        GLuint clip_on = 0;
-
-        for (int i = 0; i < MGL_COMPAT_PLANES; i++)
-            clip_on |= (GLuint)ctx->state.caps.clip_distances[i] << i;
-
-        GLuint tex_on[MGL_COMPAT_UNITS];
-
-        for (int u = 0; u < MGL_COMPAT_UNITS; u++)
-            tex_on[u] = C->tex[u].enabled;
 
         GLuint h = prog->link_serial % MGL_SETTLED_PROGRAMS;
 
         if (w->epoch == 0 || w->compat_id != C->id || w->matrix_serial != C->matrix_serial ||
-            w->values_serial != C->values_serial || memcmp(&w->point_size, &ps, sizeof ps) ||
-            w->clip_on != clip_on || memcmp(w->tex_on, tex_on, sizeof tex_on))
+            w->values_serial != C->values_serial || w->enables_serial != C->enables_serial ||
+            memcmp(&w->point_size, &ps, sizeof ps))
         {
             w->epoch++;
             w->compat_id = C->id;
             w->matrix_serial = C->matrix_serial;
             w->values_serial = C->values_serial;
+            w->enables_serial = C->enables_serial;
             w->point_size = ps;
-            w->clip_on = clip_on;
-            memcpy(w->tex_on, tex_on, sizeof tex_on);
         }
         else if (own && w->settled_link[h] == prog->link_serial && w->settled_epoch[h] == w->epoch)
             return;

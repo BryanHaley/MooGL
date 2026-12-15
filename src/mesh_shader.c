@@ -257,49 +257,41 @@ extern void mgl_lazy_init(void);
 
 void glDrawMeshTasksEXT(GLuint num_groups_x, GLuint num_groups_y, GLuint num_groups_z)
 {
-    mgl_lazy_init();
-    mglDrawMeshTasks((mgl_lazy_init(), _ctx), num_groups_x, num_groups_y, num_groups_z);
+    mglDrawMeshTasks(mgl_current(), num_groups_x, num_groups_y, num_groups_z);
 }
 
 void glDrawMeshTasksIndirectEXT(GLintptr indirect)
 {
-    mgl_lazy_init();
-    mglDrawMeshTasksIndirect((mgl_lazy_init(), _ctx), indirect);
+    mglDrawMeshTasksIndirect(mgl_current(), indirect);
 }
 
 void glMultiDrawMeshTasksIndirectEXT(GLintptr indirect, GLsizei drawcount, GLsizei stride)
 {
-    mgl_lazy_init();
-    mglMultiDrawMeshTasksIndirect((mgl_lazy_init(), _ctx), indirect, drawcount, stride);
+    mglMultiDrawMeshTasksIndirect(mgl_current(), indirect, drawcount, stride);
 }
 
 void glMultiDrawMeshTasksIndirectCountEXT(GLintptr indirect, GLintptr drawcount, GLsizei maxdrawcount, GLsizei stride)
 {
-    mgl_lazy_init();
-    mglMultiDrawMeshTasksIndirectCount((mgl_lazy_init(), _ctx), indirect, drawcount, maxdrawcount, stride);
+    mglMultiDrawMeshTasksIndirectCount(mgl_current(), indirect, drawcount, maxdrawcount, stride);
 }
 
 void glDrawMeshTasksNV(GLuint first, GLuint count)
 {
-    mgl_lazy_init();
-    mglDrawMeshTasksNV((mgl_lazy_init(), _ctx), first, count);
+    mglDrawMeshTasksNV(mgl_current(), first, count);
 }
 
 void glDrawMeshTasksIndirectNV(GLintptr indirect)
 {
-    mgl_lazy_init();
-    mglDrawMeshTasksIndirectNV((mgl_lazy_init(), _ctx), indirect);
+    mglDrawMeshTasksIndirectNV(mgl_current(), indirect);
 }
 
 void glMultiDrawMeshTasksIndirectNV(GLintptr indirect, GLsizei drawcount, GLsizei stride)
 {
-    mgl_lazy_init();
-    mglMultiDrawMeshTasksIndirectNV((mgl_lazy_init(), _ctx), indirect, drawcount, stride);
+    mglMultiDrawMeshTasksIndirectNV(mgl_current(), indirect, drawcount, stride);
 }
 
 void glMultiDrawMeshTasksIndirectCountNV(GLintptr indirect, GLintptr drawcount, GLsizei maxdrawcount, GLsizei stride)
 {
-    mgl_lazy_init();
-    mglMultiDrawMeshTasksIndirectCountNV((mgl_lazy_init(), _ctx), indirect, drawcount, maxdrawcount, stride);
+    mglMultiDrawMeshTasksIndirectCountNV(mgl_current(), indirect, drawcount, maxdrawcount, stride);
 }
 #endif

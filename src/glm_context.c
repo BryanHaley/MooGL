@@ -46,9 +46,6 @@ extern void init_dispatch(GLMContext ctx);
 // gets the last one made current anywhere, as when this was one global.
 __thread GLMContext _ctx = NULL;
 static GLMContext _last_ctx = NULL;
-// _ctx was only borrowed from _last_ctx; look again each call, since another
-// thread may destroy that context
-static __thread bool _ctx_borrowed = false;
 
 uint32_t mgl_fn_variants_live;
 
@@ -78,14 +75,21 @@ void mgl_lazy_init(void) {
         _ctx = NULL;
     }
 
-    if (_ctx == NULL || _ctx_borrowed) {
-        _ctx = _last_ctx;
-        _ctx_borrowed = _ctx != NULL;
-    }
-
-    if (_ctx == NULL) {
+    if (_ctx == NULL && _last_ctx == NULL)
         mgl_auto_init();
-    }
+}
+
+// A thread with none current uses the last one made current anywhere, looked
+// up on each call and never kept: another thread may destroy it.
+GLMContext mgl_current(void)
+{
+    GLMContext c = _ctx;
+
+    if (__builtin_expect(c != NULL && (uintptr_t)c >= 0x10000u, 1))
+        return c;
+
+    mgl_lazy_init();
+    return _ctx ? _ctx : _last_ctx;
 }
 
 GLMContext mglGetContext(void)
@@ -559,7 +563,6 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
 void MGLsetCurrentContext(GLMContext ctx)
 {
     _ctx = ctx;
-    _ctx_borrowed = false;
 
     if (ctx)
         _last_ctx = ctx;

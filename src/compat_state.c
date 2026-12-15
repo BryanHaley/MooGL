@@ -1391,10 +1391,15 @@ static bool setLegacyCap(GLMContext ctx, GLenum cap, GLboolean on)
 
     if (bits)
     {
+        GLbitfield was = *bits;
+
         if (on)
             *bits |= bit;
         else
             *bits &= ~bit;
+        // a texture enable is read by mgl_TexOn
+        if (*bits != was)
+            C->enables_serial++;
         return true;
     }
 
@@ -1412,6 +1417,10 @@ static void cEnable(GLMContext ctx, GLenum cap)
         return;
     }
 
+    // a clip plane's enable is read by mgl_ClipUse
+    if (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + MGL_COMPAT_PLANES)
+        C->enables_serial++;
+
     C->next.enable(ctx, cap);
 }
 
@@ -1425,6 +1434,9 @@ static void cDisable(GLMContext ctx, GLenum cap)
         C->two_side = GL_FALSE;
         return;
     }
+
+    if (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + MGL_COMPAT_PLANES)
+        C->enables_serial++;
 
     C->next.disable(ctx, cap);
 }
