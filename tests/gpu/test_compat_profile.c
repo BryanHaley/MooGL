@@ -4850,4 +4850,104 @@ GPU_TEST(compat_profile, arb_vertex_and_fragment_programs)
     CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
     closeCompat(c, &t);
 }
+GPU_TEST(compat_profile, fragment_only_program_runs_fixed_function_vertices)
+{
+    // like Half-Life 25th's world shader: no vertex shader, and an input
+    // nothing writes that other drivers give the vertex colour
+    static const char *FS =
+        "#version 120\n"
+        "uniform sampler2D tex;\n"
+        "varying vec4 unfed;\n"
+        "void main() { gl_FragColor = texture2D(tex, gl_TexCoord[0].xy) * unfed; }\n";
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    GLuint tex = checker();
+    GLuint fs = compiled(GL_FRAGMENT_SHADER, FS);
+    GLuint prog = glCreateProgram();
+    GLint ok = GL_FALSE, n = -1;
+
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK(ok == GL_TRUE);
+    glGetProgramiv(prog, GL_ATTACHED_SHADERS, &n);
+    CHECK_EQ_INT(n, 1);
+
+    glUseProgram(prog);
+    glColor3f(1, 1, 0);
+    texturedQuad();
+    pixel(&t, 4, 4, p);
+    CHECK_MSG(IS(p, 255, 0, 0), "bottom left: %d %d %d", p[0], p[1], p[2]);
+    pixel(&t, W - 4, H - 4, p);
+    CHECK_MSG(IS(p, 255, 255, 0), "top right, white times yellow: %d %d %d", p[0], p[1], p[2]);
+
+    // through the texture matrix, as fixed function does
+    glMatrixMode(GL_TEXTURE);
+    glTranslatef(0.5f, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    texturedQuad();
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    pixel(&t, 4, 4, p);
+    CHECK_MSG(IS(p, 0, 255, 0), "moved by the texture matrix: %d %d %d", p[0], p[1], p[2]);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteShader(fs);
+    glDeleteTextures(1, &tex);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, vertex_only_program_runs_fixed_function_fragments)
+{
+    static const char *VS =
+        "#version 120\n"
+        "void main() { gl_Position = ftransform(); gl_FrontColor = gl_Color; gl_TexCoord[0] = gl_MultiTexCoord0; }\n";
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    GLuint tex = checker();
+    GLuint vs = compiled(GL_VERTEX_SHADER, VS);
+    GLuint prog = glCreateProgram();
+    GLint ok = GL_FALSE;
+
+    glAttachShader(prog, vs);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK(ok == GL_TRUE);
+
+    glUseProgram(prog);
+    glColor3f(1, 1, 1);
+    glEnable(GL_TEXTURE_2D);
+    texturedQuad();
+    pixel(&t, W - 4, 4, p);
+    CHECK_MSG(IS(p, 0, 255, 0), "textured: %d %d %d", p[0], p[1], p[2]);
+
+    // the same program follows the enable
+    glDisable(GL_TEXTURE_2D);
+    glColor3f(0, 0, 1);
+    texturedQuad();
+    pixel(&t, W - 4, 4, p);
+    CHECK_MSG(IS(p, 0, 0, 255), "untextured: %d %d %d", p[0], p[1], p[2]);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    glDeleteTextures(1, &tex);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}
+
 #endif /* MGL_NO_COMPAT_PROFILE */

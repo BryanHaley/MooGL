@@ -1146,6 +1146,8 @@ typedef struct Shader_t {
     GLboolean specialized;
     // what the subroutine rewrite found, empty when the source had none
     SubroutineInfo subroutines;
+    // a hidden fixed-function stage for a compatibility program missing one
+    GLboolean stand_in;
 } Shader;
 
 #define MGL_MSL_TEX_PARAMS      0x1     // reads texture params from spvTexParams
@@ -2003,6 +2005,8 @@ GLint mglFindSampleMaskOffLocation(Program *pptr);
 void mglWriteSampleMaskOff(GLMContext ctx, Program *pptr, GLint off);
 #ifdef MGL_COMPAT_CONTEXTS
 void mglCompatForgetBuiltins(Program *prog);
+// GLSL for the fixed-function vertex or fragment stage a program lacks
+char *mglCompatStandInSource(GLenum type, const char *fs);
 #endif
 #ifdef MGL_COMPAT_PROFILE
 void mglFindAlphaTestLocations(Program *pptr);

@@ -24,6 +24,7 @@
  * reads as gl_ModelViewMatrix, gl_LightSource and the rest.
  */
 
+#include <ctype.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -841,6 +842,121 @@ out:
     return ff;
 }
 
+static bool isWordAt(const char *p, const char *start, const char *w)
+{
+    size_t n = strlen(w);
+
+    return !strncmp(p, w, n) && (p == start || !(isalnum((unsigned char)p[-1]) || p[-1] == '_')) &&
+           !(isalnum((unsigned char)p[n]) || p[n] == '_');
+}
+
+// fs's own inputs as vertex outputs: with no vertex shader they are undefined
+// (GL), but Metal wants every fragment input written. A vec4 gets the vertex
+// colour, as other drivers give it (Half-Life 25th's world shader needs it).
+static void standInOutputs(Str *b, Str *writes, const char *fs)
+{
+    int depth = 0;
+    const char *stmt = fs;
+
+    for (const char *p = fs; p && *p; p++)
+    {
+        if (*p == '#' && (p == fs || p[-1] == '\n'))
+        {
+            while (*p && *p != '\n')
+                p++;
+            stmt = p + 1;
+            if (!*p)
+                break;
+            continue;
+        }
+
+        if (*p == '{')
+            depth++;
+        else if (*p == '}')
+        {
+            depth--;
+            stmt = p + 1;
+        }
+
+        if (*p != ';' || depth != 0)
+            continue;
+
+        const char *in = NULL, *name = NULL;
+        size_t len = (size_t)(p - stmt);
+
+        for (const char *q = stmt; q < p; q++)
+        {
+            if (*q == '{' || (*q == '(' && !isWordAt(stmt + strspn(stmt, " \t\r\n"), stmt, "layout")))
+                in = NULL, q = p;
+            else if (isWordAt(q, stmt, "in") || isWordAt(q, stmt, "varying"))
+                in = q;
+            else if (isWordAt(q, stmt, "uniform") || isWordAt(q, stmt, "const"))
+                break;
+            if ((isalpha((unsigned char)*q) || *q == '_') && (q == stmt || !(isalnum((unsigned char)q[-1]) || q[-1] == '_')))
+                name = q;
+        }
+
+        if (in && name && strncmp(name, "mgl_", 4) && strncmp(name, "gl_", 3))
+        {
+            size_t at = (size_t)(in - stmt);
+
+            if (in[0] == 'i')
+                add(b, "%.*sout%.*s;\n", (int)at, stmt, (int)(len - at - 2), in + 2);
+            else
+                add(b, "%.*s;\n", (int)len, stmt);
+
+            int n = (int)strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+            bool vec4 = false;
+
+            for (const char *q = in; q < name; q++)
+                vec4 = vec4 || isWordAt(q, stmt, "vec4");
+            if (vec4 && name[n + strspn(name + n, " \t\r\n")] != '[')
+                add(writes, "    %.*s = gl_Color;\n", n, name);
+        }
+
+        stmt = p + 1;
+    }
+}
+
+// GL 4.6 compatibility 7.3: a program with no vertex or no fragment shader
+// runs that stage as fixed function. These stand in for it, roughly: no
+// lighting or texture coordinate generation, and only 2D textures modulated.
+// fs is the fragment shader's preprocessed text, for a vertex stand-in.
+char *mglCompatStandInSource(GLenum type, const char *fs)
+{
+    Str b = { 0 };
+
+    if (type == GL_VERTEX_SHADER)
+    {
+        Str writes = { 0 };
+
+        add(&b, "#version 120\n");
+        standInOutputs(&b, &writes, fs);
+        add(&b, "void main() {\n%s", writes.s ? writes.s : "");
+        free(writes.s);
+        add(&b, "    gl_Position = ftransform();\n"
+                "    gl_ClipVertex = gl_ModelViewMatrix * gl_Vertex;\n"
+                "    gl_FrontColor = gl_Color;\n"
+                "    gl_FrontSecondaryColor = gl_SecondaryColor;\n"
+                "    gl_FogFragCoord = abs(gl_ClipVertex.z);\n");
+        for (int u = 0; u < 8; u++)
+            add(&b, "    gl_TexCoord[%d] = gl_TextureMatrix[%d] * gl_MultiTexCoord%d;\n", u, u, u);
+        add(&b, "}\n");
+        return b.s;
+    }
+
+    add(&b, "#version 120\n"
+            "#extension GL_ARB_shading_language_420pack : require\n"
+            "uniform float mgl_TexOn[4];\n");
+    for (int u = 0; u < 4; u++)
+        add(&b, "layout(binding = %d) uniform sampler2D mgl_StandIn%d;\n", u, u);
+    add(&b, "void main() {\n    vec4 c = gl_Color;\n");
+    for (int u = 0; u < 4; u++)
+        add(&b, "    if (mgl_TexOn[%d] > 0.5) c *= texture2D(mgl_StandIn%d, gl_TexCoord[%d].xy);\n", u, u, u);
+    add(&b, "    gl_FragColor = c;\n}\n");
+    return b.s;
+}
+
 Program *mglCompatFFProgram(GLMContext ctx, GLenum mode)
 {
     FFKey k;
@@ -892,7 +1008,7 @@ enum {
     W_L_AMB, W_L_DIF, W_L_SPC, W_L_POS, W_L_HALF, W_L_SDIR, W_L_SEXP, W_L_SCUT, W_L_SCOS, W_L_K0, W_L_K1, W_L_K2,
     W_MODEL_AMB, W_FM_EMI, W_FM_AMB, W_FM_DIF, W_FM_SPC, W_FM_SHIN, W_BM_EMI, W_BM_AMB, W_BM_DIF, W_BM_SPC, W_BM_SHIN,
     W_F_SCENE, W_B_SCENE, W_FP_AMB, W_FP_DIF, W_FP_SPC, W_BP_AMB, W_BP_DIF, W_BP_SPC,
-    W_ENV_COLOR, W_LOD_BIAS, W_TEX_SCALE, W_EYE_S, W_EYE_T, W_EYE_R, W_EYE_Q, W_OBJ_S, W_OBJ_T, W_OBJ_R, W_OBJ_Q,
+    W_ENV_COLOR, W_TEX_ON, W_LOD_BIAS, W_TEX_SCALE, W_EYE_S, W_EYE_T, W_EYE_R, W_EYE_Q, W_OBJ_S, W_OBJ_T, W_OBJ_R, W_OBJ_Q,
     W_FOG_COLOR, W_FOG_DENSITY, W_FOG_START, W_FOG_END, W_FOG_SCALE,
     W_PT_SIZE, W_PT_MIN, W_PT_MAX, W_PT_FADE, W_PT_A, W_PT_B, W_PT_C,
 };
@@ -951,6 +1067,8 @@ static const Builtin builtins[] = {
     { "mgl_BackLightProduct[%d].diffuse", MGL_COMPAT_LIGHTS, K_VEC4, W_BP_DIF },
     { "mgl_BackLightProduct[%d].specular", MGL_COMPAT_LIGHTS, K_VEC4, W_BP_SPC },
     { "mgl_TextureEnvColor[%d]", MGL_COMPAT_UNITS, K_VEC4, W_ENV_COLOR },
+    // 1 while the unit's 2D texture is the one enabled (mglCompatStandInSource)
+    { "mgl_TexOn[%d]", MGL_COMPAT_UNITS, K_FLOAT, W_TEX_ON },
     { "mgl_TexLodBias[%d]", MGL_COMPAT_UNITS, K_FLOAT, W_LOD_BIAS },
     { "mgl_TexScale[%d]", MGL_COMPAT_UNITS, K_VEC4, W_TEX_SCALE },
     { "mgl_EyePlaneS[%d]", MGL_COMPAT_UNITS, K_VEC4, W_EYE_S },
@@ -1014,6 +1132,7 @@ typedef struct {
     GLuint compat_id, matrix_serial, values_serial, epoch;
     GLfloat point_size;
     GLuint clip_on; // which clip planes are enabled (mgl_ClipUse)
+    GLuint tex_on[MGL_COMPAT_UNITS]; // which textures are enabled (mgl_TexOn)
     // programs (by link_serial) whose entries all matched value() at that epoch
     GLuint settled_link[MGL_SETTLED_PROGRAMS], settled_epoch[MGL_SETTLED_PROGRAMS];
     WrittenBuiltin slot[];
@@ -1127,6 +1246,9 @@ static int value(GLMContext ctx, int what, int i, GLfloat *out)
         case W_BP_DIF: lightProduct(C->material[1].diffuse, L->diffuse, out); return 4;
         case W_BP_SPC: lightProduct(C->material[1].specular, L->specular, out); return 4;
         case W_ENV_COLOR: memcpy(out, e->color, 16); return 4;
+        case W_TEX_ON:
+            out[0] = (e->enabled & (MGL_TEX_CUBE | MGL_TEX_3D | MGL_TEX_RECT | MGL_TEX_2D)) == MGL_TEX_2D;
+            return 1;
         case W_LOD_BIAS: out[0] = e->lod_bias; return 1;
         case W_TEX_SCALE: out[0] = e->rgb_scale; out[1] = e->alpha_scale; out[2] = out[3] = 1.0f; return 4;
         case W_EYE_S: case W_EYE_T: case W_EYE_R: case W_EYE_Q:
@@ -1448,11 +1570,16 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
         for (int i = 0; i < MGL_COMPAT_PLANES; i++)
             clip_on |= (GLuint)ctx->state.caps.clip_distances[i] << i;
 
+        GLuint tex_on[MGL_COMPAT_UNITS];
+
+        for (int u = 0; u < MGL_COMPAT_UNITS; u++)
+            tex_on[u] = C->tex[u].enabled;
+
         GLuint h = prog->link_serial % MGL_SETTLED_PROGRAMS;
 
         if (w->epoch == 0 || w->compat_id != C->id || w->matrix_serial != C->matrix_serial ||
             w->values_serial != C->values_serial || memcmp(&w->point_size, &ps, sizeof ps) ||
-            w->clip_on != clip_on)
+            w->clip_on != clip_on || memcmp(w->tex_on, tex_on, sizeof tex_on))
         {
             w->epoch++;
             w->compat_id = C->id;
@@ -1460,6 +1587,7 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
             w->values_serial = C->values_serial;
             w->point_size = ps;
             w->clip_on = clip_on;
+            memcpy(w->tex_on, tex_on, sizeof tex_on);
         }
         else if (own && w->settled_link[h] == prog->link_serial && w->settled_epoch[h] == w->epoch)
             return;
