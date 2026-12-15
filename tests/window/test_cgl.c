@@ -341,12 +341,63 @@ static void agl(void)
     aglDestroyPixelFormat(pix);
 }
 
+// Apple's answers for the format details old programs ask about, a context
+// another owner retains living through CGLDestroyContext, and CGLSetOffScreen
+// sizing the default framebuffer and copying it top row first
+static void cglDetails(void)
+{
+    CGLPixelFormatAttribute attrs[] = {
+        kCGLPFAFullScreen, kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_Legacy,
+        (CGLPixelFormatAttribute)0
+    };
+    enum { W = 8, H = 4 };
+    static GLubyte mem[W * H * 4];
+    CGLPixelFormatObj pix = NULL;
+    CGLContextObj ctx = NULL;
+    GLint npix = 0, id = 0, mask = 0, norec = 0, vp[4] = { 0 };
+
+    printf("CGL details\n");
+    check(CGLChoosePixelFormat(attrs, &pix, &npix) == kCGLNoError && pix, "kCGLPFAFullScreen gives a format");
+    if (!pix)
+        return;
+    CGLDescribePixelFormat(pix, 0, kCGLPFARendererID, &id);
+    CGLDescribePixelFormat(pix, 0, kCGLPFADisplayMask, &mask);
+    CGLDescribePixelFormat(pix, 0, kCGLPFANoRecovery, &norec);
+    check(id != 0 && mask != 0 && norec == 1, "renderer ID, display mask and no-recovery are answered");
+
+    check(CGLCreateContext(pix, NULL, &ctx) == kCGLNoError && ctx, "a context");
+    CGLSetCurrentContext(ctx);
+    check(CGLSetOffScreen(ctx, W, H, W * 4, mem) == kCGLNoError, "CGLSetOffScreen");
+    glGetIntegerv(GL_VIEWPORT, vp);
+    check(vp[2] == W && vp[3] == H, "the viewport is the offscreen size");
+
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, H / 2, W, H / 2);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    CGLFlushDrawable(ctx);
+    // BGRA, top row first: red on top, blue below
+    check(mem[2] > 250 && mem[0] < 5 && mem[(H - 1) * W * 4] > 250 && mem[(H - 1) * W * 4 + 2] < 5,
+          "the copy is top row first");
+
+    CGLRetainContext(ctx);
+    CGLSetCurrentContext(NULL);
+    check(CGLDestroyContext(ctx) == kCGLNoError, "CGLDestroyContext");
+    check(CGLGetPixelFormat(ctx) == pix, "a context retained elsewhere lives on");
+    CGLReleaseContext(ctx);
+    CGLReleasePixelFormat(pix);
+}
+
 int main(void)
 {
     cgl();
     singleBuffered();
     backingStore();
     offscreen();
+    cglDetails();
     agl();
     printf("%s\n", fails ? "FAILED" : "passed");
     return fails ? 1 : 0;

@@ -32,6 +32,8 @@
 #include "shader_cache.h"
 #include "mgl_es.h"
 
+void mglReportedVersion(int *major, int *minor);
+
 const glslang_resource_t* glslang_default_resource(void);
 
 const char *getShaderTypeStr(GLuint type)
@@ -2648,6 +2650,28 @@ static void compileShaderSource(GLMContext ctx, Shader *ptr)
         }
     }
 
+    // a GLSL version newer than the GL reported (MGL_GL_VERSION) won't compile, as
+    // on a driver of that version: apps then take their paths for it
+    {
+        int major, minor, version = 0;
+        char profile[8] = "";
+        const char *v = strstr(ptr->src, "#version");
+
+        mglReportedVersion(&major, &minor);
+        int glsl = major * 100 + minor * 10;
+        if (glsl < 330)
+            glsl = glsl >= 320 ? 150 : glsl >= 310 ? 140 : glsl >= 300 ? 130 : 120;
+        if (v && sscanf(v, "#version %d %7s", &version, profile) >= 1 && strcmp(profile, "es") && version > glsl)
+        {
+            char msg[96];
+
+            snprintf(msg, sizeof msg, "ERROR: GLSL %d isn't supported by OpenGL %d.%d\n", version, major, minor);
+            free(ptr->log);
+            ptr->log = strdup(msg);
+            return;
+        }
+    }
+
     const char *src = ptr->src;
     char *es_src = NULL;
 
@@ -3487,8 +3511,7 @@ extern void mgl_lazy_init(void);
 
 void glMaxShaderCompilerThreadsKHR(GLuint count)
 {
-    mgl_lazy_init();
-    (mgl_lazy_init(), _ctx)->max_shader_compiler_threads = (GLint)count;
+    mgl_current()->max_shader_compiler_threads = (GLint)count;
 }
 
 void glMaxShaderCompilerThreadsARB(GLuint count)

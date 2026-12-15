@@ -392,14 +392,12 @@ extern void mgl_lazy_init(void);
 void glTexPageCommitmentARB(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
                             GLsizei width, GLsizei height, GLsizei depth, GLboolean commit)
 {
-    mgl_lazy_init();
-    mglTexPageCommitment((mgl_lazy_init(), _ctx), target, level, xoffset, yoffset, zoffset, width, height, depth, commit);
+    mglTexPageCommitment(mgl_current(), target, level, xoffset, yoffset, zoffset, width, height, depth, commit);
 }
 
 void glTexturePageCommitmentEXT(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
                                 GLsizei width, GLsizei height, GLsizei depth, GLboolean commit)
 {
-    mgl_lazy_init();
-    mglTexturePageCommitment((mgl_lazy_init(), _ctx), texture, level, xoffset, yoffset, zoffset, width, height, depth, commit);
+    mglTexturePageCommitment(mgl_current(), texture, level, xoffset, yoffset, zoffset, width, height, depth, commit);
 }
 #endif

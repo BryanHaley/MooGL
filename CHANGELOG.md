@@ -1,6 +1,14 @@
 ## MooGL 0.2.0
 
 ### Added
+- ARB vertex and fragment programs (`GL_ARB_vertex_program`, `GL_ARB_fragment_program` and
+  `GL_ARB_fragment_program_shadow`), translated to GLSL, with the `ALIAS` forms QuickTime 7 uses.
+- A compatibility program with only a fragment shader, or only a vertex shader, runs the
+  fixed-function stage for the other. Half-Life 25th's world shader is one.
+- `GL_ALPHA` textures, `GL_PACK_ROW_BYTES_APPLE` and `GL_UNPACK_ROW_BYTES_APPLE`, the
+  `GL_TEXTURE_MINIMIZE_STORAGE_APPLE` hint, and `GL_APPLE_fence` in the extension list.
+- `MGL_GL_VERSION=4.1` (or any older version) reports that GL and refuses newer GLSL, and
+  `MGL_HIDE_EXTENSIONS` leaves the named extensions out, for trying an app's older paths.
 - Existing apps built for Apple's OpenGL run on MooGL without being rebuilt. `MooGL.framework`
   stands in for `OpenGL.framework`, and `tools/moogl-dropin` (`bin/` in the SDK) puts it in an
   app. It exports every name Apple's framework does, CGL and Apple's GLU calls included, and
@@ -124,6 +132,10 @@
     Xcode attached (with `MTL_CAPTURE_ENABLED=1`). `MGL_CAPTURE_FILE` names the file.
 
 ### Faster
+- `glReadPixels` keeps its staging buffer; making one could stall for over 100 ms.
+- 8-bit RGBA or BGRA pixels into 8-bit RGBA or BGRA textures only move or swap bytes. Each
+  1024x1024 texture took 400 ms in Half-Life 2: Lost Coast.
+- `CGLFlushDrawable` into `CGLSetOffScreen` memory reads the frame once, not once a row.
 - A fence set during a render pass goes off when that pass ends, not after everything
   recorded later in the command buffer. SuperTuxKart waits on such a fence each frame.
 - Flat inputs in the last-vertex order cost less: a triangle or line list's reordered indices
@@ -210,6 +222,20 @@
     each draw.
 
 ### Fixed
+- A thread that never made a context current borrows the last one made current anywhere,
+  and now looks again on each call. It kept one another thread could destroy, which
+  crashed `glFlush` in Half-Life 2: Lost Coast.
+- `gl_ClipVertex` clips against the enabled clip planes in compatibility shaders.
+- A fragment shader that writes both `gl_FragColor` and `gl_FragData` compiles, as Core
+  Image's shaders need.
+- `glCheckFramebufferStatus` raises `GL_INVALID_ENUM` for a bad target, and the default
+  framebuffer is complete even with an earlier error still pending.
+- A texture unit stays in use while any of its targets has a texture.
+- `GL_MAP_COLOR`, `GL_MAP_STENCIL`, `GL_INDEX_SHIFT` and `GL_INDEX_OFFSET` can be queried.
+- CGL as Apple's: `CGLDestroyContext` clears the drawable and releases the context, so one
+  AppKit still holds lives on; `kCGLPFAFullScreen` gives an ordinary format;
+  `CGLDescribePixelFormat` answers the renderer ID, display mask and no-recovery; and
+  `CGLSetOffScreen` sizes the default framebuffer, and the viewport the first time.
 - Metal's own shader cache now finds MooGL's shaders on a second launch. Their entry points
   were named after GL shader numbers, which change between runs, so every Metal compile
   started over; a warm Minecraft launch spent 26 s on it.

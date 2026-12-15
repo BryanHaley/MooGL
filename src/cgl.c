@@ -62,6 +62,7 @@ void glReadBuffer(GLenum mode);
 
 void mglCGLWatchViews(void);
 bool mglCGLAttachWindow(GLMContext glm, int window_number, void **view);
+void mtlSetHeadlessSize(GLMContext glm_ctx, int width, int height);
 bool mglCGLTexImageIOSurface(GLMContext ctx, GLenum target, GLenum internal_format, GLsizei width,
                              GLsizei height, GLenum format, GLenum type, IOSurfaceRef surface, GLuint plane);
 void mglCGLDeviceInfo(uint64_t *registry_id, uint64_t *memory);
@@ -194,11 +195,13 @@ CGLError CGLChoosePixelFormat(const CGLPixelFormatAttribute *attribs, CGLPixelFo
                 }
                 p->profile = value;
                 break;
+            // Apple's CGL gives an ordinary format for this one since 10.7
+            case kCGLPFAFullScreen:
+                break;
             // MooGL has none of these, and a program that needs one would get
             // a context that quietly lacks it
             case kCGLPFAStereo:
             case kCGLPFAOffScreen:
-            case kCGLPFAFullScreen:
             case kCGLPFAPBuffer:
             case kCGLPFARemotePBuffer:
                 free(p);
@@ -262,6 +265,9 @@ CGLError CGLDescribePixelFormat(CGLPixelFormatObj pix, GLint pix_num, CGLPixelFo
         // BACK survives a swap unless MGL_SWAP_UNDEFINED is set and the format didn't
         // ask for it
         case kCGLPFABackingStore: *value = pix->backing_store || !mglSwapUndefinedFromEnvironment(); break;
+        case kCGLPFARendererID: *value = MGL_RENDERER_ID; break;
+        case kCGLPFADisplayMask: *value = 0x1f; break;
+        case kCGLPFANoRecovery: *value = 1; break;
         case kCGLPFAOpenGLProfile: *value = pix->profile; break;
         case kCGLPFAAccelerated: *value = 1; break;
         case kCGLPFAVirtualScreenCount: *value = 1; break;
@@ -356,12 +362,15 @@ static void freeContext(CGLContextObj ctx)
     free(ctx);
 }
 
+// As Apple's since 10.5: CGLClearDrawable and CGLReleaseContext, so a context
+// something else retained (AppKit's NSOpenGLContext does) lives on.
 CGLError CGLDestroyContext(CGLContextObj ctx)
 {
     if (ctx == NULL)
         return kCGLBadContext;
 
-    freeContext(ctx);
+    CGLClearDrawable(ctx);
+    CGLReleaseContext(ctx);
     return kCGLNoError;
 }
 
@@ -433,9 +442,19 @@ static void copyOffScreen(CGLContextObj ctx)
         glPixelStorei(pack[i], 0);
     glReadBuffer(ctx->pix && ctx->pix->double_buffer ? MGL_BACK : MGL_FRONT);
 
-    for (GLsizei y = 0; y < h; y++)
-        glReadPixels(0, h - 1 - y, w, 1, MGL_BGRA, MGL_UNSIGNED_INT_8_8_8_8_REV,
-                     (char *)ctx->off_base + (size_t)y * ctx->off_rowbytes);
+    // one read, then the rows flipped here: each read waits for the GPU
+    size_t rb = (size_t)ctx->off_rowbytes;
+    char *base = ctx->off_base, *tmp = malloc(rb);
+
+    glPixelStorei(MGL_PACK_ROW_LENGTH, (GLint)(rb / 4));
+    glReadPixels(0, 0, w, h, MGL_BGRA, MGL_UNSIGNED_INT_8_8_8_8_REV, base);
+    for (GLsizei y = 0; tmp && y < h / 2; y++)
+    {
+        memcpy(tmp, base + (size_t)y * rb, rb);
+        memcpy(base + (size_t)y * rb, base + (size_t)(h - 1 - y) * rb, rb);
+        memcpy(base + (size_t)(h - 1 - y) * rb, tmp, rb);
+    }
+    free(tmp);
 
     glReadBuffer((GLenum)read_buffer);
     for (unsigned i = 0; i < sizeof pack / sizeof pack[0]; i++)
@@ -828,6 +847,8 @@ CGLError CGLSetOffScreen(CGLContextObj ctx, GLsizei width, GLsizei height, GLint
     ctx->off_height = height;
     ctx->off_rowbytes = rowbytes;
     ctx->off_base = baseaddr;
+    if (baseaddr)
+        mtlSetHeadlessSize(ctx->glm, width, height);
     return kCGLNoError;
 }
 

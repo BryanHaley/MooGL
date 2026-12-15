@@ -632,6 +632,80 @@ static bool shaderHasMain(const Shader *sh)
     return src == NULL;
 }
 
+static void releaseStandIn(GLMContext ctx, Shader *sh)
+{
+    if (--sh->refcount == 0)
+        mglFreeShader(ctx, sh);
+}
+
+#ifdef MGL_COMPAT_CONTEXTS
+const char *mglShaderPreprocessed(Shader *sh);
+
+// A compatibility program with a fragment shader and no vertex shader, or the
+// other way round, gets a hidden stand-in for the missing stage (compat_ff.c).
+// Decided at each link, from what is attached then.
+static void fitStandIns(GLMContext ctx, Program *p)
+{
+    bool has[_MAX_SHADER_TYPES], other = false;
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+    {
+        Shader *sh = p->shader_slots[s];
+
+        has[s] = sh && !sh->stand_in;
+        if (has[s] && s != _VERTEX_SHADER && s != _FRAGMENT_SHADER)
+            other = true;
+    }
+
+    bool fit = ctx->compat && !other && !p->separable && p->xfb_varying_count == 0 &&
+               has[_VERTEX_SHADER] != has[_FRAGMENT_SHADER];
+    int missing = has[_VERTEX_SHADER] ? _FRAGMENT_SHADER : _VERTEX_SHADER;
+
+    GLenum type = missing == _VERTEX_SHADER ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER;
+    char *src = fit ? mglCompatStandInSource(type, mglShaderPreprocessed(p->shader_slots[_FRAGMENT_SHADER])) : NULL;
+
+    // the one there already stays if it was made from the same source
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+    {
+        Shader *sh = p->shader_slots[s];
+
+        if (sh && sh->stand_in && !(src && s == missing && sh->app_src && !strcmp(sh->app_src, src)))
+        {
+            p->shader_slots[s] = NULL;
+            releaseStandIn(ctx, sh);
+        }
+    }
+
+    if (src == NULL || p->shader_slots[missing])
+    {
+        free(src);
+        return;
+    }
+
+    GLenum err = STATE(error);
+
+    ctx->error_suppress++;
+    GLuint name = mglCreateShader(ctx, type);
+    mglShaderSource(ctx, name, 1, (const GLchar *const *)&src, NULL);
+    mglCompileShader(ctx, name);
+    Shader *sh = findShader(ctx, name);
+    ctx->error_suppress--;
+    STATE(error) = err;
+    free(src);
+
+    if (sh == NULL)
+        return;
+
+    // out of the namespace: the application never sees it
+    mglRemoveShaderName(ctx, name);
+    sh->name = 0;
+    sh->stand_in = GL_TRUE;
+    sh->delete_status = GL_TRUE;
+    sh->refcount = 1;
+    p->shader_slots[missing] = sh;
+}
+#endif
+
 void mglAttachShader(GLMContext ctx, GLuint program, GLuint shader)
 {
     Program *pptr = findProgram(ctx, program);
@@ -647,6 +721,12 @@ void mglAttachShader(GLMContext ctx, GLuint program, GLuint shader)
     index = sptr->glm_type;
 
     ERROR_CHECK_RETURN(!shaderAttached(pptr, sptr), GL_INVALID_OPERATION);
+
+    if (pptr->shader_slots[index] && pptr->shader_slots[index]->stand_in)
+    {
+        releaseStandIn(ctx, pptr->shader_slots[index]);
+        pptr->shader_slots[index] = NULL;
+    }
 
     // A stage can be several compilation units. The one with main sits in the
     // slot, where the source rewrites look; the others are linked beside it.
@@ -694,7 +774,7 @@ void mglDetachShader(GLMContext ctx, GLuint program, GLuint shader)
     {
         // If not found in hash table, check if it is attached to the program
         for (int i=0; i<_MAX_SHADER_TYPES; i++) {
-            if (pptr->shader_slots[i] && pptr->shader_slots[i]->name == shader) {
+            if (pptr->shader_slots[i] && !pptr->shader_slots[i]->stand_in && pptr->shader_slots[i]->name == shader) {
                 sptr = pptr->shader_slots[i];
                 break;
             }
@@ -7134,6 +7214,11 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
     Program *pptr = findProgram(ctx, program);
     bool company = false;
 
+#ifdef MGL_COMPAT_CONTEXTS
+    if (pptr)
+        fitStandIns(ctx, pptr);
+#endif
+
     if (pptr && ctx->state.share)
     {
         pthread_mutex_t *held = programsLock(ctx);
@@ -8374,7 +8459,7 @@ void mglGetAttachedShaders(GLMContext ctx, GLuint program, GLsizei maxCount, GLs
         {
             Shader *sh = k < 0 ? pptr->shader_slots[i] : pptr->also_attached[i][k];
 
-            if (sh == NULL)
+            if (sh == NULL || sh->stand_in)
                 continue;
 
             if (shaders)
@@ -8604,7 +8689,7 @@ void mglGetProgramiv(GLMContext ctx, GLuint program, GLenum pname, GLint *params
             {
                 int count = 0;
                 for (int i = 0; i < _MAX_SHADER_TYPES; i++) {
-                    if (pptr->shader_slots[i]) count++;
+                    if (pptr->shader_slots[i] && !pptr->shader_slots[i]->stand_in) count++;
                     for (int k = 0; k < MGL_STAGE_EXTRA_UNITS; k++)
                         if (pptr->also_attached[i][k]) count++;
                 }

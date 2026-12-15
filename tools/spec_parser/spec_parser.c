@@ -875,8 +875,8 @@ static void print_entry_point_prologue(FILE *fp_out)
     fprintf(fp_out, "#include \"glcorearb.h\"\n\n");
     fprintf(fp_out, "#include \"glm_context.h\"\n\n");
     fprintf(fp_out, "extern __thread GLMContext _ctx;\n");
-    fprintf(fp_out, "extern void mgl_lazy_init(void);\n\n");
-    fprintf(fp_out, "#define GET_CONTEXT()   (mgl_lazy_init(), _ctx)\n\n");
+    fprintf(fp_out, "extern GLMContext mgl_current(void);\n\n");
+    fprintf(fp_out, "#define GET_CONTEXT()   mgl_current()\n\n");
 }
 
 void print_mgl_core_source(ezxml_t registry)

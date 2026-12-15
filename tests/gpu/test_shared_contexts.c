@@ -4106,6 +4106,7 @@ GPU_TEST(shared_contexts, no_internal_call_finds_a_program_by_a_structs_name)
     static const char *const allowed[] = {
         "compat_ff.c: ff->name",        // the fixed-function programs, the driver's own
         "pipeline_draw.c: merged->name", // a pipeline's merged program, the driver's own
+        "compat_arb.c: l->name",         // an ARB program pair's linked program, the driver's own
     };
     char dir[1024];
     const char *me = __FILE__, *cut = strstr(me, "tests/gpu/");
@@ -4530,4 +4531,58 @@ GPU_TEST(shared_contexts, a_completion_after_its_context_is_gone_leaves_it_alone
     // the handler held back above runs in here
     usleep(2000 * 1000);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+typedef struct {
+    volatile int step;
+    GLfloat seen[2][4];
+} BorrowWatch;
+
+static void *borrowLastCurrent(void *arg)
+{
+    BorrowWatch *w = (BorrowWatch *)arg;
+
+    for (int i = 0; i < 2; i++)
+    {
+        while (__atomic_load_n(&w->step, __ATOMIC_ACQUIRE) != 2 * i)
+            ;
+        glGetFloatv(GL_COLOR_CLEAR_VALUE, w->seen[i]);
+        __atomic_store_n(&w->step, 2 * i + 1, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+
+// A thread that never made a context current borrows the last one made current
+// anywhere, and looks again on each call: the one it borrowed may be destroyed.
+GPU_TEST(shared_contexts, a_borrowed_context_follows_the_last_made_current)
+{
+    GLMContext h = MGLgetCurrentContext(), b = newContext(h);
+    BorrowWatch w = { 0 };
+    pthread_t th;
+
+    CHECK(b != NULL);
+    if (!b)
+        return;
+
+    glClearColor(1, 0, 0, 1);
+    MGLsetCurrentContext(b);
+    glClearColor(0, 1, 0, 1);
+    MGLsetCurrentContext(h);
+
+    pthread_create(&th, NULL, borrowLastCurrent, &w);
+    while (__atomic_load_n(&w.step, __ATOMIC_ACQUIRE) != 1)
+        ;
+    MGLsetCurrentContext(b);
+    __atomic_store_n(&w.step, 2, __ATOMIC_RELEASE);
+    pthread_join(th, NULL);
+
+    CHECK_MSG(w.seen[0][0] == 1 && w.seen[0][1] == 0, "first call saw %g %g, want the first context's red",
+              w.seen[0][0], w.seen[0][1]);
+    CHECK_MSG(w.seen[1][0] == 0 && w.seen[1][1] == 1, "second call saw %g %g, want the second context's green",
+              w.seen[1][0], w.seen[1][1]);
+
+    MGLsetCurrentContext(h);
+    glClearColor(0, 0, 0, 0);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(h);
 }

@@ -1146,6 +1146,8 @@ typedef struct Shader_t {
     GLboolean specialized;
     // what the subroutine rewrite found, empty when the source had none
     SubroutineInfo subroutines;
+    // a hidden fixed-function stage for a compatibility program missing one
+    GLboolean stand_in;
 } Shader;
 
 #define MGL_MSL_TEX_PARAMS      0x1     // reads texture params from spvTexParams
@@ -1886,6 +1888,8 @@ typedef struct PixelStore_t {
     GLint compressed_block_height;
     GLint compressed_block_depth;
     GLint compressed_block_size;
+    // APPLE_row_bytes: the row pitch in bytes, ahead of row_length and alignment. Zero means not in use.
+    GLint row_bytes;
 } PixelStore;
 
 /* GL 4.6 8.4.4 / 18.2: rows are row_length (or width) pixels wide padded up to
@@ -2001,6 +2005,8 @@ GLint mglFindSampleMaskOffLocation(Program *pptr);
 void mglWriteSampleMaskOff(GLMContext ctx, Program *pptr, GLint off);
 #ifdef MGL_COMPAT_CONTEXTS
 void mglCompatForgetBuiltins(Program *prog);
+// GLSL for the fixed-function vertex or fragment stage a program lacks
+char *mglCompatStandInSource(GLenum type, const char *fs);
 #endif
 #ifdef MGL_COMPAT_PROFILE
 void mglFindAlphaTestLocations(Program *pptr);
@@ -2564,6 +2570,7 @@ void mtlServerWaitSync(GLMContext ctx, Sync *sync);
 void mtlSyncRelease(Sync *sync);
 
 void mgl_lazy_init(void);
+GLMContext mgl_current(void);
 
 void MGLsetCurrentContext(GLMContext ctx);
 

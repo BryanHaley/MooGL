@@ -490,6 +490,8 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
     Defines defines;
     bool global_word[LATER_WORDS];
     const char *p, *insert;
+    // gl_ClipVertex clips against the enabled planes: main gets wrapped to do it
+    bool clip_vertex = false;
     int insert_line = 1;
     Out body = { 0 }, out = { 0 };
 
@@ -503,6 +505,9 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
     p = src;
     findDefines(src, &defines);
     findDeclared(src, &defines, global_word);
+    clip_vertex = stage == ST_VS && strstr(src, "gl_ClipVertex") != NULL;
+    // both named (Core Image's header #defines gl_FragData writes): one output array
+    bool frag_data = stage == ST_FS && strstr(src, "gl_FragColor") && strstr(src, "gl_FragData");
 
     // the leading #version and #extension lines stay ahead of everything added
     insert = src;
@@ -588,6 +593,11 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
                     puts_(&body, stage == ST_VS ? "out" : "in");
                     done = changed = true;
                 }
+                else if (!strcmp(word, "main") && clip_vertex)
+                {
+                    puts_(&body, "mgl_user_main");
+                    done = true;
+                }
                 else if (!strcmp(word, "ftransform"))
                 {
                     puts_(&body, "mgl_ftransform");
@@ -616,11 +626,18 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
                     }
                 }
 
+                bool color_as_data = frag_data && !strcmp(word, "gl_FragColor");
+
+                if (color_as_data)
+                    strcpy(word, "gl_FragData");
+
                 for (int i = 0; !done && !own && i < RENAMES; i++)
                 {
                     if ((renames[i].stage == ST_ANY || renames[i].stage == stage) && !strcmp(word, renames[i].name))
                     {
                         puts_(&body, renames[i].to);
+                        if (color_as_data)
+                            puts_(&body, "[0]");
                         used[i] = true;
                         done = changed = true;
                     }
@@ -717,8 +734,16 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
             biasOverloads(&out, lookups[i].defs);
     }
 
+    if (clip_vertex)
+        puts_(&out, "uniform vec4 mgl_ClipUse[8];\nout float gl_ClipDistance[8];\n");
+
     printf_(&out, "#line %d\n", insert_line);
     put(&out, body.s ? body.s : "", body.len);
+
+    if (clip_vertex)
+        puts_(&out, "\nvoid main()\n{\n    mgl_user_main();\n"
+                    "    for (int i = 0; i < 8; i++)\n"
+                    "        gl_ClipDistance[i] = dot(mgl_ClipVertex, mgl_ClipUse[i]);\n}\n");
 
     free(body.s);
     return out.s;

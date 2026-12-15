@@ -5642,3 +5642,55 @@ GPU_TEST(framebuffer, colour_attachments_of_a_3d_slice_and_a_2d_texture_are_inco
     glDeleteFramebuffers(1, &fbo);
     glDeleteTextures(3, tex);
 }
+
+// A bad target is an error; an old error still pending leaves the window complete
+GPU_TEST(framebuffer, check_status_rejects_a_bad_target_whatever_is_pending)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    mgl_drain_errors();
+
+    CHECK_EQ_UINT(glCheckFramebufferStatus(GL_TEXTURE_2D), 0);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_ENUM);
+
+    glEnable(0xFFFF);   // leaves GL_INVALID_ENUM pending
+    CHECK_EQ_UINT(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_ENUM);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+}
+
+// MGL_GL_VERSION reports an older GL and its GLSL; MGL_HIDE_EXTENSIONS leaves names out
+GPU_TEST(framebuffer, an_older_reported_version_and_hidden_extensions)
+{
+    static const char *const env[] = { "MGL_GL_VERSION=4.1", "MGL_HIDE_EXTENSIONS=GL_ARB_bindless_texture", NULL };
+    static const char *vs460 = "#version 460 core\nvoid main() { gl_Position = vec4(0); }\n";
+    static const char *vs410 = "#version 410 core\nvoid main() { gl_Position = vec4(0); }\n";
+    GLint major = 0, minor = 0, n = 0, ok = 0;
+    bool hidden = true;
+
+    if (!mgl_run_in_child("framebuffer.an_older_reported_version_and_hidden_extensions", env))
+        return;
+
+    glGetIntegerv(GL_MAJOR_VERSION, &major);
+    glGetIntegerv(GL_MINOR_VERSION, &minor);
+    CHECK_MSG(major == 4 && minor == 1, "reports %d.%d, want 4.1", major, minor);
+    CHECK(strncmp((const char *)glGetString(GL_VERSION), "4.1", 3) == 0);
+
+    glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+    for (GLint i = 0; i < n; i++)
+        if (!strcmp((const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i), "GL_ARB_bindless_texture"))
+            hidden = false;
+    CHECK_MSG(hidden, "GL_ARB_bindless_texture is still listed");
+
+    for (int k = 0; k < 2; k++)
+    {
+        GLuint sh = glCreateShader(GL_VERTEX_SHADER);
+        const char *src = k ? vs410 : vs460;
+
+        glShaderSource(sh, 1, &src, NULL);
+        glCompileShader(sh);
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        CHECK_MSG(ok == k, "#version %s compiled: %d", k ? "410" : "460", ok);
+        glDeleteShader(sh);
+    }
+    mgl_drain_errors();
+}

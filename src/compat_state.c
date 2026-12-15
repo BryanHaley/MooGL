@@ -1391,10 +1391,15 @@ static bool setLegacyCap(GLMContext ctx, GLenum cap, GLboolean on)
 
     if (bits)
     {
+        GLbitfield was = *bits;
+
         if (on)
             *bits |= bit;
         else
             *bits &= ~bit;
+        // a texture enable is read by mgl_TexOn
+        if (*bits != was)
+            C->enables_serial++;
         return true;
     }
 
@@ -1403,7 +1408,7 @@ static bool setLegacyCap(GLMContext ctx, GLenum cap, GLboolean on)
 
 static void cEnable(GLMContext ctx, GLenum cap)
 {
-    if (setLegacyCap(ctx, cap, GL_TRUE))
+    if (setLegacyCap(ctx, cap, GL_TRUE) || mglCompatArbCap(ctx, cap, 1, NULL))
         return;
 
     if (cap == GL_VERTEX_PROGRAM_TWO_SIDE)
@@ -1412,12 +1417,16 @@ static void cEnable(GLMContext ctx, GLenum cap)
         return;
     }
 
+    // a clip plane's enable is read by mgl_ClipUse
+    if (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + MGL_COMPAT_PLANES)
+        C->enables_serial++;
+
     C->next.enable(ctx, cap);
 }
 
 static void cDisable(GLMContext ctx, GLenum cap)
 {
-    if (setLegacyCap(ctx, cap, GL_FALSE))
+    if (setLegacyCap(ctx, cap, GL_FALSE) || mglCompatArbCap(ctx, cap, 0, NULL))
         return;
 
     if (cap == GL_VERTEX_PROGRAM_TWO_SIDE)
@@ -1425,6 +1434,9 @@ static void cDisable(GLMContext ctx, GLenum cap)
         C->two_side = GL_FALSE;
         return;
     }
+
+    if (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + MGL_COMPAT_PLANES)
+        C->enables_serial++;
 
     C->next.disable(ctx, cap);
 }
@@ -1439,6 +1451,10 @@ static GLboolean cIsEnabled(GLMContext ctx, GLenum cap)
 
     if (bits)
         return (*bits & bit) != 0;
+
+    GLboolean arb;
+    if (mglCompatArbCap(ctx, cap, -1, &arb))
+        return arb;
 
     if (cap == GL_VERTEX_PROGRAM_TWO_SIDE)
         return C->two_side;
@@ -1474,6 +1490,10 @@ static int legacyGet(GLMContext ctx, GLenum pname, GLdouble *out)
     GLboolean is_on;
     int n = mglCompatEvalGet(ctx, pname, out);
 
+    if (n)
+        return n;
+
+    n = mglCompatArbGet(ctx, pname, out);
     if (n)
         return n;
 
@@ -1750,10 +1770,14 @@ static const char *compat_extensions[] = {
     "GL_APPLE_texture_range",
     "GL_APPLE_ycbcr_422",
     "GL_APPLE_packed_pixels",
+    "GL_APPLE_fence", // Core Animation's renderer frees an image's texture only once it can wait for it
     "GL_EXT_framebuffer_object",
     "GL_EXT_framebuffer_blit",
     "GL_EXT_framebuffer_multisample",
     "GL_EXT_packed_depth_stencil",
+    "GL_ARB_vertex_program",
+    "GL_ARB_fragment_program",
+    "GL_ARB_fragment_program_shadow",
     "GL_ARB_shader_objects",
     "GL_ARB_vertex_shader",
     "GL_ARB_fragment_shader",
@@ -1769,15 +1793,46 @@ static const char *compat_extensions[] = {
 
 GLuint mglNumExtensions(void);
 const GLubyte *mglGetStringi(GLMContext ctx, GLenum name, GLuint index);
+void mglReportedVersion(int *major, int *minor);
+bool mglExtensionHidden(const char *name);
+
+// the compatibility extensions not hidden by MGL_HIDE_EXTENSIONS, in order
+static const char **shown_compat(GLuint *count)
+{
+    static const char *shown[COMPAT_EXTENSIONS];
+    static GLuint nshown, done;
+    if (!done)
+    {
+        for (GLuint i = 0; i < COMPAT_EXTENSIONS; i++)
+            if (!mglExtensionHidden(compat_extensions[i]))
+                shown[nshown++] = compat_extensions[i];
+        done = 1;
+    }
+    *count = nshown;
+    return shown;
+}
 
 static const GLubyte *cGetString(GLMContext ctx, GLenum name)
 {
+    if (name == GL_VERSION && ctx->reported_major == 2)
+        return (const GLubyte *)"2.1 MooGL " MOOGL_VERSION;
+
     if (name == GL_VERSION)
-        return ctx->reported_major == 2 ? (const GLubyte *)"2.1 MooGL " MOOGL_VERSION
-                                        : (const GLubyte *)"4.6.0 Compatibility Profile MooGL " MOOGL_VERSION;
+    {
+        static char version[64];
+        int major, minor;
+        mglReportedVersion(&major, &minor);
+        if (!version[0])
+            snprintf(version, sizeof version, "%d.%d%s Compatibility Profile MooGL " MOOGL_VERSION, major, minor,
+                     major == 4 && minor == 6 ? ".0" : "");
+        return (const GLubyte *)version;
+    }
 
     if (name == GL_SHADING_LANGUAGE_VERSION && ctx->reported_major == 2)
         return (const GLubyte *)"1.20";
+
+    if (name == 0x8874) // GL_PROGRAM_ERROR_STRING_ARB
+        return mglCompatArbErrorString(ctx);
 
     if (name != GL_EXTENSIONS)
         return C->next.get_string(ctx, name);
@@ -1790,16 +1845,19 @@ static const GLubyte *cGetString(GLMContext ctx, GLenum name)
         for (GLuint i = 0; i < core; i++)
             len += strlen((const char *)mglGetStringi(ctx, GL_EXTENSIONS, i)) + 1;
 
-        for (GLuint i = 0; i < COMPAT_EXTENSIONS; i++)
-            len += strlen(compat_extensions[i]) + 1;
+        GLuint ncompat;
+        const char **compat = shown_compat(&ncompat);
+
+        for (GLuint i = 0; i < ncompat; i++)
+            len += strlen(compat[i]) + 1;
 
         C->extension_string = (char *)calloc(1, len);
         if (C->extension_string == NULL)
             return (const GLubyte *)"";
 
-        for (GLuint i = 0; i < COMPAT_EXTENSIONS; i++)
+        for (GLuint i = 0; i < ncompat; i++)
         {
-            strcat(C->extension_string, compat_extensions[i]);
+            strcat(C->extension_string, compat[i]);
             strcat(C->extension_string, " ");
         }
 
@@ -1819,8 +1877,10 @@ static const GLubyte *cGetStringi(GLMContext ctx, GLenum name, GLuint index)
 
     if (name == GL_EXTENSIONS && index >= core)
     {
-        ERROR_CHECK_RETURN_VALUE(index - core < COMPAT_EXTENSIONS, GL_INVALID_VALUE, NULL);
-        return (const GLubyte *)compat_extensions[index - core];
+        GLuint ncompat;
+        const char **compat = shown_compat(&ncompat);
+        ERROR_CHECK_RETURN_VALUE(index - core < ncompat, GL_INVALID_VALUE, NULL);
+        return (const GLubyte *)compat[index - core];
     }
 
     return C->next.get_stringi(ctx, name, index);
@@ -1828,7 +1888,9 @@ static const GLubyte *cGetStringi(GLMContext ctx, GLenum name, GLuint index)
 
 GLint mglCompatNumExtensions(GLMContext ctx)
 {
-    return (GLint)(mglNumExtensions() + COMPAT_EXTENSIONS);
+    GLuint ncompat;
+    shown_compat(&ncompat);
+    return (GLint)(mglNumExtensions() + ncompat);
 }
 
 // --- set up --------------------------------------------------------------------
@@ -1999,6 +2061,7 @@ void mglCompatInit(GLMContext ctx)
     static GLuint next_id;
 
     C->next = ctx->dispatch;
+    C->arb_error_pos = -1;
     C->id = __atomic_add_fetch(&next_id, 1, __ATOMIC_RELAXED);
 
     setDefaults(ctx);
@@ -2020,6 +2083,7 @@ void mglCompatFree(GLMContext ctx)
         return;
 
     mglCompatFreeArrays(ctx);
+    mglCompatFreeArb(ctx);
     mglCompatFreeFF(ctx);
     mglCompatFreeAttrib(ctx);
     mglCompatFreeRaster(ctx);

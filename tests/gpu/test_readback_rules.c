@@ -579,3 +579,37 @@ GPU_TEST(readback_rules, read_pixels_after_work_left_open)
     glDeleteBuffers(1, &pbo);
     mgl_target_destroy(&t);
 }
+
+// glReadPixels reuses one staging buffer; a read into a pack buffer that is
+// not finished yet still owns it when the next read starts
+GPU_TEST(readback_rules, reads_around_an_unfinished_pack_read_keep_their_own_pixels)
+{
+    static const GLfloat colours[3][4] = { { 1, 0, 0, 1 }, { 0, 1, 0, 1 }, { 0, 0, 1, 1 } };
+    MGLTestTarget t;
+    GLubyte first[4], third[4], packed[4];
+    GLuint pbo;
+
+    CHECK(mgl_target_create(&t, 4, 4, GL_RGBA8, 0));
+    mgl_target_bind(&t);
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 4, NULL, GL_STREAM_READ);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+    for (int i = 0; i < 3; i++)
+    {
+        glClearBufferfv(GL_COLOR, 0, colours[i]);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, i == 1 ? pbo : 0);
+        glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, i == 1 ? NULL : (i ? third : first));
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, 4, packed);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+    CHECK_MSG(first[0] == 255 && first[1] == 0, "first read %u %u %u", first[0], first[1], first[2]);
+    CHECK_MSG(packed[1] == 255 && packed[0] == 0, "pack read %u %u %u", packed[0], packed[1], packed[2]);
+    CHECK_MSG(third[2] == 255 && third[1] == 0, "third read %u %u %u", third[0], third[1], third[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteBuffers(1, &pbo);
+    mgl_target_destroy(&t);
+}

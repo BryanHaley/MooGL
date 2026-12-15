@@ -75,12 +75,21 @@ void mgl_lazy_init(void) {
         _ctx = NULL;
     }
 
-    if (_ctx == NULL)
-        _ctx = _last_ctx;
-
-    if (_ctx == NULL) {
+    if (_ctx == NULL && _last_ctx == NULL)
         mgl_auto_init();
-    }
+}
+
+// A thread with none current uses the last one made current anywhere, looked
+// up on each call and never kept: another thread may destroy it.
+GLMContext mgl_current(void)
+{
+    GLMContext c = _ctx;
+
+    if (__builtin_expect(c != NULL && (uintptr_t)c >= 0x10000u, 1))
+        return c;
+
+    mgl_lazy_init();
+    return _ctx ? _ctx : _last_ctx;
 }
 
 GLMContext mglGetContext(void)

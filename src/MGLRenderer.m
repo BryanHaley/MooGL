@@ -734,6 +734,8 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     bool          _tessIndexed;
     // the default framebuffer's size has been set from the layer once
     bool          _attachedToWindowSystem;
+    // CGLSetOffScreen has sized the headless default framebuffer
+    bool          _headlessSized;
     // glClear over a whole target waits to be the next pass's load action,
     // with the values it was issued with
     GLbitfield    _snapMask;
@@ -744,6 +746,10 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     bool          _applyingClears;
     // the 3D slice readSourceTexture chose, for whoever copies out of it
     NSUInteger    _readPlane;
+    // mtlReadPixels' staging buffer, kept: making one can stall for 100+ ms;
+    // a read into a pack buffer may still hold it (its owner) when the next starts
+    id<MTLBuffer> _readStaging;
+    __weak MGLReadback *_readStagingOwner;
     // a pass that only clears, with nothing drawn: skip binding draw state
     bool          _clearOnly;
     bool          _clearIsDraw;   // the clear being opened now is drawn, decided when it was issued
@@ -7081,10 +7087,12 @@ static MTLColorWriteMask writeMaskFor(MTLPixelFormat f, MTLColorWriteMask m)
 // there is no window, made on first use the way a draw would make it
 - (id<MTLTexture>) defaultSurface
 {
-    // a window resized or moved since the last draw into it
-    if (_lastDefaultTarget != nil && _layer != nil && ![self isHeadless])
+    // a window resized or moved since the last draw into it, or a headless
+    // framebuffer resized (mtlSetHeadlessSize has set its size)
+    if (_lastDefaultTarget != nil && _layer != nil)
     {
-        [self syncLayerSize];
+        if (![self isHeadless])
+            [self syncLayerSize];
 
         for (int i = 0; i < _MAX_DRAW_BUFFERS; i++)
         {
@@ -18208,6 +18216,16 @@ void mtlSetSublayerView(GLMContext glm_ctx, void *view)
     }
 }
 
+// CGLSetOffScreen: a headless default framebuffer the size of the client's
+// memory. GL sizes the viewport and scissor box to it the first time, as when a
+// context is first attached to a window.
+void mtlSetHeadlessSize(GLMContext glm_ctx, int width, int height)
+{
+    @autoreleasepool {
+        [(__bridge id) glm_ctx->mtl_funcs.mtlObj mtlSetHeadlessSize: width height: height];
+    }
+}
+
 #pragma mark C interface to sparse textures
 bool mtlSparseTileSize(GLMContext glm_ctx, GLenum target, GLenum internalformat, GLsizei samples, GLuint size[3])
 {
@@ -20343,8 +20361,17 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
     NSUInteger staging_pitch = ((w * bpp) + 255) & ~(NSUInteger)255;   // blit wants 256 byte alignment
     NSUInteger staging_size  = staging_pitch * h;
 
-    id<MTLBuffer> staging = [_device newBufferWithLength: staging_size
-                                                 options: MTLResourceStorageModeShared];
+    id<MTLBuffer> staging;
+
+    if (_readStagingOwner == nil)
+    {
+        if (_readStaging.length < staging_size)
+            _readStaging = [_device newBufferWithLength: staging_size
+                                                options: MTLResourceStorageModeShared];
+        staging = _readStaging;
+    }
+    else
+        staging = [_device newBufferWithLength: staging_size options: MTLResourceStorageModeShared];
     if (!staging)
     {
         ctx->error_func(ctx, __FUNCTION__, GL_OUT_OF_MEMORY);
@@ -20353,6 +20380,8 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
 
     MGLReadback *rb = [MGLReadback new];
 
+    if (staging == _readStaging)
+        _readStagingOwner = rb;
     rb.staging = staging;
     rb.pitch = staging_pitch;
     rb.width = w;
@@ -20400,6 +20429,8 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
                 format: (GLenum) format
                   type: (GLenum) type
 {
+    if (_readStagingOwner == rb)
+        _readStagingOwner = nil;
     id<MTLCommandBuffer> cb = rb.commandBuffer;
 
     if (cb && cb == _currentCommandBuffer && cb.status < MTLCommandBufferStatusCommitted)
@@ -23212,6 +23243,28 @@ static CGFloat viewScale(NSView *view)
     ctx->mtl_funcs.mtlView = view ? (void *)CFBridgingRetain(view) : NULL;
 
     [self syncLayerSize];
+}
+
+- (void) mtlSetHeadlessSize: (int) width height: (int) height
+{
+    if (_view == nil || _layer == nil || [_view window] != nil || width < 1 || height < 1)
+        return;
+
+    bool first = !_headlessSized;
+
+    _headlessSized = true;
+    [_view setFrameSize: NSMakeSize(width, height)];
+    [self syncLayerSize];
+    if (!first)
+        return;
+
+    for (int i = 0; i < MAX_VIEWPORTS; i++)
+    {
+        ctx->state.scissor[i].width = width;
+        ctx->state.scissor[i].height = height;
+        ctx->state.viewport[i].w = width;
+        ctx->state.viewport[i].h = height;
+    }
 }
 
 // less than the drawable under MGL_RENDER_SCALE (upscaled in showFrame:in:);

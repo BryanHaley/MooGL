@@ -4637,4 +4637,426 @@ GPU_TEST(compat_profile, quads_say_they_do_not_follow_the_provoking_vertex_conve
     CHECK_EQ_INT(follows, GL_FALSE);
     closeCompat(c, &t);
 }
+
+// A GL_ALPHA texture uploaded with GL_UNPACK_ROW_BYTES_APPLE, as Core Animation
+// sends its glyph masks: two rows of 2 texels, each row 4 bytes apart.
+GPU_TEST(compat_profile, alpha_texture_with_apple_row_bytes)
+{
+    static const GLubyte rows[8] = { 64, 192, 9, 9,  64, 192, 9, 9 };
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    unsigned char px[4][4];
+    GLint got = 0;
+    GLuint tex;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(0x8A16, 4); // GL_UNPACK_ROW_BYTES_APPLE
+    glGetIntegerv(0x8A16, &got);
+    CHECK_EQ_INT(4, got);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, 2, 2, 0, GL_ALPHA, GL_UNSIGNED_BYTE, rows);
+    glPixelStorei(0x8A16, 0);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    // white times the texel's alpha, blended over black
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor3f(1, 1, 1);
+    texturedQuad();
+
+    pixel(&t, 4, 4, px[0]);
+    pixel(&t, 28, 4, px[1]);
+    pixel(&t, 4, 28, px[2]);
+    pixel(&t, 28, 28, px[3]);
+    for (int i = 0; i < 4; i++)
+    {
+        int want = (i & 1) ? 192 : 64;
+        CHECK_MSG(IS(px[i], want, want, want), "corner %d: %d %d %d, want %d", i, px[i][0], px[i][1], px[i][2], want);
+    }
+
+    glDisable(GL_BLEND);
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, clip_vertex_clips_against_enabled_planes)
+{
+    static const char *VS =
+        "#version 120\n"
+        "attribute vec2 pos;\n"
+        "void main() { gl_ClipVertex = vec4(pos, 0.0, 1.0); gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *FS =
+        "#version 120\n"
+        "void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    static const GLfloat verts[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
+    static const GLdouble keep_right[] = { 1, 0, 0, 0 };
+    MGLTestTarget t;
+    unsigned char left[4], right[4];
+    char log[512];
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    GLuint prog = mgl_build_program(VS, FS, log, sizeof log);
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+
+    if (prog)
+    {
+        glUseProgram(prog);
+        GLint pos = glGetAttribLocation(prog, "pos");
+        glEnableVertexAttribArray((GLuint)pos);
+        glVertexAttribPointer((GLuint)pos, 2, GL_FLOAT, GL_FALSE, 0, verts);
+        glClipPlane(GL_CLIP_PLANE0, keep_right);
+
+        // a plane that isn't enabled clips nothing
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        pixel(&t, 4, H / 2, left);
+        CHECK_MSG(IS(left, 0, 255, 0), "disabled plane: %d %d %d", left[0], left[1], left[2]);
+
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_CLIP_PLANE0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        pixel(&t, 4, H / 2, left);
+        pixel(&t, W - 4, H / 2, right);
+        CHECK_MSG(IS(left, 0, 0, 0), "left of the plane: %d %d %d", left[0], left[1], left[2]);
+        CHECK_MSG(IS(right, 0, 255, 0), "right of the plane: %d %d %d", right[0], right[1], right[2]);
+
+        glDisable(GL_CLIP_PLANE0);
+        glDisableVertexAttribArray((GLuint)pos);
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, arb_vertex_and_fragment_programs)
+{
+    // the shape of what Cg and Unity 4 emit
+    static const char *VP =
+        "!!ARBvp1.0\n"
+        "# a comment\n"
+        "PARAM c[6] = { program.local[0], state.matrix.mvp, program.local[1..1] };\n"
+        "TEMP R0;\n"
+        "DP4 result.position.x, vertex.position, c[1];\n"
+        "DP4 result.position.y, vertex.position, c[2];\n"
+        "DP4 result.position.z, vertex.position, c[3];\n"
+        "DP4 result.position.w, vertex.position, c[4];\n"
+        "MUL R0, vertex.color, c[0];\n"
+        "MOV result.color, R0;\n"
+        "MOV result.texcoord[0].xy, vertex.texcoord[0];\n"
+        "END\n";
+    static const char *FP =
+        "!!ARBfp1.0\n"
+        "OPTION ARB_precision_hint_fastest;\n"
+        "PARAM c[2] = { program.local[0], { 2 } };\n"
+        "TEMP R0;\n"
+        "TEX R0, fragment.texcoord[0], texture[0], 2D;\n"
+        "MUL R0, R0, fragment.color.primary;\n"
+        "MUL_SAT result.color.xyz, R0, c[1].x;\n"
+        "MOV result.color.w, c[0].w;\n"
+        "END\n";
+    static const char *ENV_FP =
+        "!!ARBfp1.0\n"
+        "PARAM e = program.env[3];\n"
+        "TEMP t;\n"
+        "SUB t, fragment.texcoord[0].x, 0.5;\n"
+        "KIL t.x;\n"
+        "MOV result.color, e;\n"
+        "END\n";
+    static const char *BAD = "!!ARBfp1.0\nMOV result.color, nothing;\nEND\n";
+    static const unsigned char white[4] = { 255, 255, 255, 255 };
+    MGLTestTarget t;
+    unsigned char px[4];
+    GLuint progs[3], tex;
+    GLint pos = 0;
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glEnable(GL_TEXTURE_2D);
+
+    glGenProgramsARB(3, progs);
+    glBindProgramARB(GL_VERTEX_PROGRAM_ARB, progs[0]);
+    glProgramStringARB(GL_VERTEX_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, (GLsizei)strlen(VP), VP);
+    glGetIntegerv(GL_PROGRAM_ERROR_POSITION_ARB, &pos);
+    CHECK_EQ_INT(pos, -1);
+    glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, progs[1]);
+    glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, (GLsizei)strlen(FP), FP);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    // colour 0.5 grey times local (1, 0.25, 0, 0.5), doubled and clamped
+    glProgramLocalParameter4fARB(GL_VERTEX_PROGRAM_ARB, 0, 1.0f, 0.25f, 0.0f, 0.5f);
+    glProgramLocalParameter4fARB(GL_FRAGMENT_PROGRAM_ARB, 0, 0, 0, 0, 1.0f);
+    glEnable(GL_VERTEX_PROGRAM_ARB);
+    glEnable(GL_FRAGMENT_PROGRAM_ARB);
+    glColor4f(0.5f, 0.5f, 0.5f, 1.0f);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 0); glVertex2f(-1, -1);
+    glTexCoord2f(1, 0); glVertex2f(1, -1);
+    glTexCoord2f(1, 1); glVertex2f(1, 1);
+    glTexCoord2f(0, 1); glVertex2f(-1, 1);
+    glEnd();
+    pixel(&t, W / 2, H / 2, px);
+    CHECK_MSG(IS(px, 255, 64, 0), "vertex and fragment program: %d %d %d", px[0], px[1], px[2]);
+
+    // a fragment program alone, over fixed-function vertices; KIL drops the left half
+    glDisable(GL_VERTEX_PROGRAM_ARB);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, progs[2]);
+    glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, (GLsizei)strlen(ENV_FP), ENV_FP);
+    glProgramEnvParameter4fARB(GL_FRAGMENT_PROGRAM_ARB, 3, 0, 0, 1.0f, 1.0f);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 0); glVertex2f(-1, -1);
+    glTexCoord2f(1, 0); glVertex2f(1, -1);
+    glTexCoord2f(1, 1); glVertex2f(1, 1);
+    glTexCoord2f(0, 1); glVertex2f(-1, 1);
+    glEnd();
+    pixel(&t, W - 4, H / 2, px);
+    CHECK_MSG(IS(px, 0, 0, 255), "fragment program alone: %d %d %d", px[0], px[1], px[2]);
+    pixel(&t, 4, H / 2, px);
+    CHECK_MSG(IS(px, 0, 0, 0), "KIL: %d %d %d", px[0], px[1], px[2]);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    // an error leaves the program as it was and says where
+    glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, (GLsizei)strlen(BAD), BAD);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
+    glGetIntegerv(GL_PROGRAM_ERROR_POSITION_ARB, &pos);
+    CHECK_MSG(pos > 10 && pos < (GLint)strlen(BAD), "error position %d", pos);
+
+    glDisable(GL_FRAGMENT_PROGRAM_ARB);
+    glDisable(GL_TEXTURE_2D);
+    glDeleteProgramsARB(3, progs);
+    glDeleteTextures(1, &tex);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}
+GPU_TEST(compat_profile, fragment_only_program_runs_fixed_function_vertices)
+{
+    // like Half-Life 25th's world shader: no vertex shader, and an input
+    // nothing writes that other drivers give the vertex colour
+    static const char *FS =
+        "#version 120\n"
+        "uniform sampler2D tex;\n"
+        "varying vec4 unfed;\n"
+        "void main() { gl_FragColor = texture2D(tex, gl_TexCoord[0].xy) * unfed; }\n";
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    GLuint tex = checker();
+    GLuint fs = compiled(GL_FRAGMENT_SHADER, FS);
+    GLuint prog = glCreateProgram();
+    GLint ok = GL_FALSE, n = -1;
+
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK(ok == GL_TRUE);
+    glGetProgramiv(prog, GL_ATTACHED_SHADERS, &n);
+    CHECK_EQ_INT(n, 1);
+
+    glUseProgram(prog);
+    glColor3f(1, 1, 0);
+    texturedQuad();
+    pixel(&t, 4, 4, p);
+    CHECK_MSG(IS(p, 255, 0, 0), "bottom left: %d %d %d", p[0], p[1], p[2]);
+    pixel(&t, W - 4, H - 4, p);
+    CHECK_MSG(IS(p, 255, 255, 0), "top right, white times yellow: %d %d %d", p[0], p[1], p[2]);
+
+    // through the texture matrix, as fixed function does
+    glMatrixMode(GL_TEXTURE);
+    glTranslatef(0.5f, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    texturedQuad();
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    pixel(&t, 4, 4, p);
+    CHECK_MSG(IS(p, 0, 255, 0), "moved by the texture matrix: %d %d %d", p[0], p[1], p[2]);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteShader(fs);
+    glDeleteTextures(1, &tex);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, vertex_only_program_runs_fixed_function_fragments)
+{
+    static const char *VS =
+        "#version 120\n"
+        "void main() { gl_Position = ftransform(); gl_FrontColor = gl_Color; gl_TexCoord[0] = gl_MultiTexCoord0; }\n";
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    GLuint tex = checker();
+    GLuint vs = compiled(GL_VERTEX_SHADER, VS);
+    GLuint prog = glCreateProgram();
+    GLint ok = GL_FALSE;
+
+    glAttachShader(prog, vs);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK(ok == GL_TRUE);
+
+    glUseProgram(prog);
+    glColor3f(1, 1, 1);
+    glEnable(GL_TEXTURE_2D);
+    texturedQuad();
+    pixel(&t, W - 4, 4, p);
+    CHECK_MSG(IS(p, 0, 255, 0), "textured: %d %d %d", p[0], p[1], p[2]);
+
+    // the same program follows the enable
+    glDisable(GL_TEXTURE_2D);
+    glColor3f(0, 0, 1);
+    texturedQuad();
+    pixel(&t, W - 4, 4, p);
+    CHECK_MSG(IS(p, 0, 0, 255), "untextured: %d %d %d", p[0], p[1], p[2]);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    glDeleteTextures(1, &tex);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}
+
+
+// Small things old Mac programs ask of the compatibility profile
+GPU_TEST(compat_profile, old_queries_hints_and_extensions_are_answered)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    GLint v = -1;
+    GLuint tex;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    CHECK(ext && strstr(ext, "GL_APPLE_fence"));
+    CHECK(ext && strstr(ext, "GL_ARB_vertex_program") && strstr(ext, "GL_ARB_fragment_program"));
+
+    // GL_MAP_COLOR, GL_MAP_STENCIL, GL_INDEX_SHIFT, GL_INDEX_OFFSET
+    for (GLenum p = 0x0D10; p <= 0x0D13; p++)
+    {
+        glGetIntegerv(p, &v);
+        CHECK_MSG(v == 0, "query 0x%x gives %d, want 0", p, v);
+    }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, 0x85B6, GL_TRUE);    // GL_TEXTURE_MINIMIZE_STORAGE_APPLE
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+// Binding 0 to one target leaves the unit's texture on another in use, as
+// Core Animation does with a rectangle texture
+GPU_TEST(compat_profile, a_unit_keeps_a_texture_on_another_target)
+{
+    static const GLubyte red[4] = { 255, 0, 0, 255 };
+    static const char *vs =
+        "#version 120\n"
+        "void main() { gl_Position = gl_Vertex; }\n";
+    static const char *fs =
+        "#version 120\n"
+        "#extension GL_ARB_texture_rectangle : require\n"
+        "uniform sampler2DRect s;\n"
+        "void main() { gl_FragColor = texture2DRect(s, vec2(0.5)); }\n";
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    unsigned char px[4];
+    char log[512] = "";
+    GLuint tex, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_RECTANGLE_EXT, tex);
+    glTexImage2D(GL_TEXTURE_RECTANGLE_EXT, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (prog)
+    {
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "s"), 0);
+        texturedQuad();
+        pixel(&t, 16, 16, px);
+        CHECK_MSG(IS(px, 255, 0, 0), "drew %d %d %d, want the rectangle texture's red", px[0], px[1], px[2]);
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+// A fragment shader naming both, as Core Image's header makes some: one output
+GPU_TEST(compat_profile, frag_color_and_frag_data_in_one_shader)
+{
+    static const char *vs =
+        "#version 120\n"
+        "void main() { gl_Position = gl_Vertex; }\n";
+    static const char *fs =
+        "#version 120\n"
+        "void main() { gl_FragData[0] = vec4(1, 0, 0, 1); gl_FragColor = vec4(0, 1, 0, 1); }\n";
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    unsigned char px[4];
+    char log[512] = "";
+    GLuint prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (prog)
+    {
+        glUseProgram(prog);
+        texturedQuad();
+        pixel(&t, 16, 16, px);
+        CHECK_MSG(IS(px, 0, 255, 0), "drew %d %d %d, want the last write's green", px[0], px[1], px[2]);
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+    closeCompat(c, &t);
+}
+
 #endif /* MGL_NO_COMPAT_PROFILE */
