@@ -449,6 +449,20 @@ static bool bufferShadowable(Program *p)
 @implementation MGLGsIndexList
 @end
 
+// an element buffer rewritten for flat inputs (drawLeadLast:)
+@interface MGLLeadCopy : NSObject
+{
+@public
+    uint64_t uid;
+    uint32_t version;
+    GLenum type, mode;
+    id<MTLBuffer> indices;
+}
+@end
+
+@implementation MGLLeadCopy
+@end
+
 // colour slot i is bit i
 #define MGL_PASS_DEPTH   (1u << 8)
 #define MGL_PASS_STENCIL (1u << 9)
@@ -671,6 +685,12 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     NSString *_gsPipelineKey;
     // most recently used first
     NSMutableArray<MGLGsIndexList *> *_gsIndexLists;
+    NSMutableArray<MGLLeadCopy *> *_leadCopies;
+    NSUInteger _leadCopyBytes;
+    id<MTLBuffer> _leadSequence[2];     // 0, 1, 2... led by the last vertex: triangles, lines
+    id<MTLBuffer> _leadChunk;           // this command buffer's space for rewritten indices
+    id<MTLCommandBuffer> _leadChunkFor;
+    NSUInteger _leadChunkUsed;
     NSUInteger _gsIndexBytes;
     // the geometry draws of one multi-draw run their kernels in one compute
     // pass and draw in one render pass, instead of a pass break each
@@ -717,6 +737,7 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     // glClear over a whole target waits to be the next pass's load action,
     // with the values it was issued with
     GLbitfield    _snapMask;
+    bool          _attachClearsWhole;   // the attachments' waiting clears were checked when issued
     GLfloat       _snapColor[4];
     GLdouble      _snapDepth;
     GLuint        _snapStencil;
@@ -798,7 +819,7 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     GLuint _blitOperationComplete;
 
     id<MTLSharedEvent> _currentEvent;
-    uint64_t _pendingSignalValue;   // highest fence value to signal when the current command buffer is committed
+    uint64_t _pendingSignalValue;   // highest fence value to signal when the open pass ends
     uint64_t _sealCount;            // how many current command buffers have been sealed (committed)
     GLsizei _currentSyncName;
 
@@ -1103,6 +1124,18 @@ MTLVertexFormat glTypeSizeToMtlType(GLuint type, GLuint size, bool normalized)
 // reads as floats, and the packed ten-bit formats when not normalised.
 // 1 when the vertex shader reads location loc as signed integers, -1 for
 // unsigned, 0 otherwise
+static int inputSign(GLenum type)
+{
+    switch (type)
+    {
+        case GL_INT: case GL_INT_VEC2: case GL_INT_VEC3: case GL_INT_VEC4:
+            return 1;
+        case GL_UNSIGNED_INT: case GL_UNSIGNED_INT_VEC2: case GL_UNSIGNED_INT_VEC3: case GL_UNSIGNED_INT_VEC4:
+            return -1;
+    }
+    return 0;
+}
+
 static int shaderIntSign(GLMContext ctx, int loc)
 {
     Program *p = ctx->state.program;
@@ -1112,19 +1145,35 @@ static int shaderIntSign(GLMContext ctx, int loc)
 
     SpirvResourceList *in = &p->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT];
 
-    for (GLuint i = 0; i < in->count; i++)
+    // asked for every attribute of every draw
+    if (loc >= 0 && loc < 32)
     {
-        if ((int)in->list[i].location != loc)
-            continue;
+        uint64_t tag = (uint64_t)(p->link_serial + 1) << 32;
+        uint64_t s = __atomic_load_n(&p->vs_int_inputs, __ATOMIC_ACQUIRE);
+        uint64_t u = __atomic_load_n(&p->vs_uint_inputs, __ATOMIC_ACQUIRE);
 
-        switch (in->list[i].gl_type)
+        if ((s >> 32) != (tag >> 32) || (u >> 32) != (tag >> 32))
         {
-            case GL_INT: case GL_INT_VEC2: case GL_INT_VEC3: case GL_INT_VEC4:
-                return 1;
-            case GL_UNSIGNED_INT: case GL_UNSIGNED_INT_VEC2: case GL_UNSIGNED_INT_VEC3: case GL_UNSIGNED_INT_VEC4:
-                return -1;
+            s = u = tag;
+            for (GLuint i = 0; i < in->count; i++)
+            {
+                int sign = in->list[i].location < 32 ? inputSign(in->list[i].gl_type) : 0;
+
+                if (sign > 0)
+                    s |= 1u << in->list[i].location;
+                else if (sign < 0)
+                    u |= 1u << in->list[i].location;
+            }
+            __atomic_store_n(&p->vs_int_inputs, s, __ATOMIC_RELEASE);
+            __atomic_store_n(&p->vs_uint_inputs, u, __ATOMIC_RELEASE);
         }
+
+        return (s >> loc) & 1 ? 1 : (u >> loc) & 1 ? -1 : 0;
     }
+
+    for (GLuint i = 0; i < in->count; i++)
+        if ((int)in->list[i].location == loc && inputSign(in->list[i].gl_type))
+            return inputSign(in->list[i].gl_type);
 
     return 0;
 }
@@ -9575,8 +9624,9 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
     // draw after the encoder exists.
     // a deferred clear was checked for scissor and masks when it was issued
     bool snapped = _snapMask && (ctx->state.clear_bitmask & ~_snapMask) == 0;
+    bool waited = snapped || (_attachClearsWhole && ctx->state.clear_bitmask == 0);
     // a deferred glClear never needs drawing
-    bool scissored_clear = wanted_clear && !snapped &&
+    bool scissored_clear = wanted_clear && !waited &&
         (_clearIsDraw || [self scissorClipsTarget] || (attachment_clear == 0 && [self clearIsMasked: wanted_clear]));
     const GLfloat *clear_rgba = snapped ? _snapColor : STATE(color_clear_value);
     GLdouble clear_depth = snapped ? _snapDepth : STATE_VAR(depth_clear_value);
@@ -15808,6 +15858,14 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
             // encoder and are gone with it
             [self forgetEndedEncoder];
 
+            // a fence set during the pass goes off here, not after work
+            // recorded later in the command buffer
+            if (_pendingSignalValue && _currentEvent)
+            {
+                [self signal: _currentEvent value: _pendingSignalValue];
+                _pendingSignalValue = 0;
+            }
+
             MGL_NSDEBUG(@"MGL DEBUG: Render encoder ended successfully");
         } @catch (NSException *exception) {
             MGL_NSERR(@"MGL ERROR: Exception ending render encoder: %@ - ignoring", exception.reason);
@@ -18360,8 +18418,8 @@ void mtlDeleteMTLObj (GLMContext glm_ctx, void *obj)
     sync->value = (uint64_t)sync->name;
     sync->submit_serial = _sealCount + 1;
 
-    // The signal is encoded at commit (sealCurrentCommandBuffer), so the open
-    // pass isn't ended. Sync values only go up, so the highest covers all.
+    // The signal is encoded when the open pass ends, or at commit
+    // (sealCurrentCommandBuffer). Sync values only go up, so the highest covers all.
     if (sync->value > _pendingSignalValue)
         _pendingSignalValue = sync->value;
 
@@ -19327,9 +19385,10 @@ static const char *presentMSL =
 
     // a swap presents the window whatever the draw buffer is
     {
-        // clear commands rely on processGLState
-        // glClear / glSwap / repeat..
-        RETURN_ON_STATE_FAILURE([self processGLState: false]);
+        // waiting clears were applied above; with no pass open this would
+        // only open an empty one, which loads and stores the whole window
+        if (_currentRenderEncoder)
+            RETURN_ON_STATE_FAILURE([self processGLState: false]);
 
         [self endRenderEncoding];
         [self makePresentPools];
@@ -19593,7 +19652,7 @@ void mtlSwapBuffers (GLMContext glm_ctx)
 - (void) clearFramebuffer: (Framebuffer *) fb type: (GLuint) type mask: (GLbitfield) mask
 {
 
-    // no attachment bit is left pending between calls, so all are this call's
+    // every attachment bit still waiting, from this call and earlier ones
     GLbitfield req = (type == 0 && fb) ? [self attachmentClearBits: fb] : mask;
 
     if (req == 0)
@@ -19602,11 +19661,22 @@ void mtlSwapBuffers (GLMContext glm_ctx)
     bool open = [self passTakesClearFor: fb clearing: req];
     bool draw = [self clearNeedsDrawFor: fb type: type mask: req passOpen: open];
 
-    // a whole glClear with no pass open waits for the next pass to load it
-    if (type == 1 && !draw && !open)
+    // a whole clear with no pass open waits for the next pass to load it;
+    // glClearBuffer's values wait on a framebuffer object's attachments, unless
+    // a depth outside [0,1] has to be stored after the clear
+    bool far_depth = type == 0 && fb && (fb->depth.clear_bitmask & GL_DEPTH_BUFFER_BIT) &&
+                     (fb->depth.clear_color[0] < 0.0f || fb->depth.clear_color[0] > 1.0f);
+
+    if (!draw && !open && (type == 1 || (fb && !_snapMask && !far_depth)))
     {
         [self endRenderEncoding];
         [self endComputeEncoding];
+
+        if (type == 0)
+        {
+            _attachClearsWhole = true;
+            return;
+        }
 
         if (mask & GL_COLOR_BUFFER_BIT)
             memcpy(_snapColor, STATE(color_clear_value), sizeof _snapColor);
@@ -19618,6 +19688,10 @@ void mtlSwapBuffers (GLMContext glm_ctx)
         _snapMask |= mask;
         return;
     }
+
+    // what waited was applied before this call recorded its own
+    if (type == 0)
+        _attachClearsWhole = false;
 
     // a waiting glClear goes first, with its own values
     if (_snapMask)
@@ -20675,8 +20749,13 @@ static bool isDepthStencilPixelFormat(MTLPixelFormat f);
     // end encoding on current render encoder
     [self endRenderEncoding];
 
-    // the texture is made again with room for the new levels; what was
-    // drawn into level 0 has to come with it
+    id<MTLTexture> had = (__bridge id<MTLTexture>)(tex->mtl_data);
+
+    if (had && had.mipmapLevelCount < MAX(MIN(tex->num_levels, tex->mipmap_levels), 1) && !tex->immutable_storage)
+        tex->dirty_bits |= DIRTY_TEXTURE_LEVEL;
+
+    // the texture is made again with room for new levels; what was drawn
+    // into level 0 has to come with it
     RETURN_ON_FAILURE([self refreshTexture:tex]);
     MTL_CHECK_RETURN(tex->mtl_data, GL_OUT_OF_MEMORY);
 
@@ -21313,6 +21392,153 @@ MTLPrimitiveType getMTLPrimitiveType(GLenum mode)
     return err;
 }
 
+#define MGL_LEAD_COPIES_KEPT 32
+#define MGL_LEAD_COPY_BYTES_KEPT (128u << 20)
+
+// A list keeps its length when each primitive is turned to start at its last
+// vertex, so one rewritten copy of the element buffer serves every draw from it
+// until the buffer changes. False when this draw can't use one.
+- (bool) drawLeadLast:(GLenum)mode
+                count:(GLsizei)count
+                 type:(GLenum)type
+              indices:(const void *)indices
+        instanceCount:(GLsizei)instanceCount
+           baseVertex:(GLint)baseVertex
+         baseInstance:(GLuint)baseInstance
+{
+    NSUInteger per = mode == GL_TRIANGLES ? 3 : 2;
+    NSUInteger n = (NSUInteger)count - (NSUInteger)count % per;
+    NSUInteger offset = (NSUInteger)(uintptr_t)indices;
+    size_t size = type == GL_UNSIGNED_SHORT ? 2 : 4;
+    id<MTLBuffer> buf = nil;
+
+    if (n == 0)
+        return true;
+
+    if (type == 0)
+    {
+        id<MTLBuffer> __strong *seq = &_leadSequence[mode == GL_TRIANGLES ? 0 : 1];
+
+        if (*seq == nil || (*seq).length / 4 < n)
+        {
+            NSUInteger want = MAX(n, *seq ? 2 * ((*seq).length / 4) : 3 * 4096);
+
+            want -= want % per;
+            *seq = [_device newBufferWithLength: want * 4 options: MTLResourceStorageModeShared];
+            if (*seq == nil)
+                return false;
+
+            uint32_t *v = (uint32_t *)(*seq).contents;
+
+            for (NSUInteger i = 0; i < want; i += per)
+                for (NSUInteger k = 0; k < per; k++)
+                    v[i + k] = (uint32_t)(k == 0 ? i + per - 1 : i + k - 1);
+        }
+        buf = *seq;
+        offset = 0;
+    }
+    else
+    {
+        Buffer *eb = getElementBuffer(ctx);
+
+        if (eb == NULL || eb->data.buffer_data == 0 || offset + n * size > (NSUInteger)eb->size)
+            return false;
+
+        // only CPU writes move version; GPU or mapped writes could go unseen, so
+        // this draw's own range is rewritten into the command buffer's chunk
+        if (eb->uid == 0 || eb->data.gpu_written || eb->mapped || eb == ctx->state.client_indices ||
+            (eb->storage_flags & (GL_MAP_PERSISTENT_BIT | GL_CLIENT_STORAGE_BIT)) || offset % (size * per) != 0)
+        {
+            NSUInteger bytes = n * size;
+
+            if (_leadChunk == nil || _leadChunkFor != _currentCommandBuffer || _leadChunkUsed + bytes > _leadChunk.length)
+            {
+                _leadChunk = [_scratchPool bufferOfLength: MAX(bytes, (NSUInteger)4 << 20)
+                                         forCommandBuffer: _currentCommandBuffer];
+                if (_leadChunk == nil)
+                    return false;
+                _leadChunkFor = _currentCommandBuffer;
+                _leadChunkUsed = 0;
+            }
+            primitive_lead_last(mode, size, (const uint8_t *)eb->data.buffer_data + offset,
+                                (uint8_t *)_leadChunk.contents + _leadChunkUsed, n);
+            buf = _leadChunk;
+            offset = _leadChunkUsed;
+            _leadChunkUsed = (_leadChunkUsed + bytes + 3) & ~(NSUInteger)3;
+            goto draw;
+        }
+
+        NSUInteger at = 0, kept = _leadCopies.count;
+        MGLLeadCopy *c = nil;
+
+        for (; at < kept; at++)
+        {
+            MGLLeadCopy *o = _leadCopies[at];
+
+            if (o->uid == eb->uid && o->version == eb->data.version && o->type == type && o->mode == mode)
+            {
+                c = o;
+                break;
+            }
+        }
+
+        if (c)
+        {
+            if (at != 0)
+            {
+                [_leadCopies removeObjectAtIndex: at];
+                [_leadCopies insertObject: c atIndex: 0];
+            }
+        }
+        else
+        {
+            NSUInteger all = (NSUInteger)eb->size / size;
+
+            c = [MGLLeadCopy new];
+            c->indices = [_device newBufferWithLength: all * size options: MTLResourceStorageModeShared];
+            if (c->indices == nil)
+                return false;
+            primitive_lead_last(mode, size, (const void *)eb->data.buffer_data, c->indices.contents, all);
+            c->uid = eb->uid;
+            c->version = eb->data.version;
+            c->type = type;
+            c->mode = mode;
+            ctx->stats.cpu_expansions++;
+
+            if (_leadCopies == nil)
+                _leadCopies = [NSMutableArray new];
+            [_leadCopies insertObject: c atIndex: 0];
+            _leadCopyBytes += c->indices.length;
+            while (_leadCopies.count > MGL_LEAD_COPIES_KEPT || _leadCopyBytes > MGL_LEAD_COPY_BYTES_KEPT)
+            {
+                if (_leadCopies.lastObject == c)
+                    break;
+                _leadCopyBytes -= _leadCopies.lastObject->indices.length;
+                [_leadCopies removeLastObject];
+            }
+        }
+        buf = c->indices;
+    }
+
+draw:
+    @try {
+        [_currentRenderEncoder drawIndexedPrimitives: mode == GL_TRIANGLES ? MTLPrimitiveTypeTriangle : MTLPrimitiveTypeLine
+                                          indexCount: n
+                                           indexType: size == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32
+                                         indexBuffer: buf
+                                   indexBufferOffset: offset
+                                       instanceCount: (instanceCount < 1 ? 1 : instanceCount)
+                                          baseVertex: baseVertex
+                                        baseInstance: baseInstance];
+    } @catch (NSException *e) {
+        MGL_NSERR(@"MGL ERROR: provoking-order draw failed: %@", e);
+    }
+
+    [self finishFeedbackGather];
+
+    return true;
+}
+
 MTLPrimitiveType getMTLPrimitiveType(GLenum mode);
 
 // Fans, loops, adjacency and patches have no Metal primitive type of their own.
@@ -21345,6 +21571,13 @@ MTLPrimitiveType getMTLPrimitiveType(GLenum mode);
 
         return false;
     }
+
+    if ((mode == GL_TRIANGLES || mode == GL_LINES) && type != GL_UNSIGNED_BYTE &&
+        primitive_wants_provoking_order(ctx, mode) &&
+        (type == 0 || !primitive_list_holds_restart(ctx, count, type, (size_t)(uintptr_t)indices)) &&
+        [self drawLeadLast: mode count: count type: type indices: indices instanceCount: instanceCount
+                baseVertex: baseVertex baseInstance: baseInstance])
+        return true;
 
     if (_primitiveExpander == NULL)
         _primitiveExpander = primitive_expander_new();

@@ -3028,6 +3028,41 @@ GPU_TEST(draw, flat_inputs_take_the_provoking_vertex)
     }
 
     glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+
+    // the reordered copy of the indices follows a change to them
+    static const GLuint changed[3] = { 1, 2, 0 };
+    unsigned char px[4];
+
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof changed, changed);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, NULL);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    CHECK_MSG(px[0] == 255 && px[1] == 0 && px[2] == 0, "after new indices: read %u %u %u, want vertex 0",
+              px[0], px[1], px[2]);
+
+    // and indices written through a persistent map, which no version tracks
+    const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+    GLuint mapped;
+    GLuint *ix;
+
+    glGenBuffers(1, &mapped);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mapped);
+    glBufferStorage(GL_ELEMENT_ARRAY_BUFFER, sizeof changed, NULL, flags);
+    ix = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof changed, flags);
+    for (int k = 0; k < 2; k++)
+    {
+        const GLuint *src = k ? changed : rotated;
+
+        memcpy(ix, src, sizeof changed);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, NULL);
+        glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        CHECK_MSG(px[0] == want[src[2]][0] && px[1] == want[src[2]][1] && px[2] == want[src[2]][2],
+                  "mapped indices %d: read %u %u %u, want vertex %u", k, px[0], px[1], px[2], src[2]);
+    }
+    glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+    glDeleteBuffers(1, &mapped);
+
     glUseProgram(0);
     glDeleteBuffers(1, &ebo);
     glDeleteVertexArrays(1, &vao);

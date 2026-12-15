@@ -107,5 +107,9 @@ bool primitive_mode_needs_expand_ctx(GLMContext ctx, GLenum mode, GLsizei count,
 bool primitive_wants_provoking_order(GLMContext ctx, GLenum mode);
 bool primitive_gs_wants_provoking_order(GLMContext ctx);
 bool primitive_buffer_holds_restart(GLMContext ctx, GLenum type);
+bool primitive_list_holds_restart(GLMContext ctx, GLsizei count, GLenum type, size_t offset);
+// n indices of a GL_TRIANGLES or GL_LINES list, each primitive turned to start
+// at its last vertex; size is the bytes per index
+void primitive_lead_last(GLenum mode, size_t size, const void *src, void *dst, size_t n);
 
 #endif /* primitive_expand_h */

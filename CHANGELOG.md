@@ -124,6 +124,15 @@
     Xcode attached (with `MTL_CAPTURE_ENABLED=1`). `MGL_CAPTURE_FILE` names the file.
 
 ### Faster
+- A fence set during a render pass goes off when that pass ends, not after everything
+  recorded later in the command buffer. SuperTuxKart waits on such a fence each frame.
+- Flat inputs in the last-vertex order cost less: a triangle or line list's reordered indices
+  are kept with the buffer, or for a mapped buffer reordered straight into GPU memory.
+  Complementary Reimagined in Minecraft ran at a third of its speed.
+- `glGenerateMipmap` on a texture that already has its mip chain no longer makes the Metal
+  texture again from the CPU copy. BSL makes mipmaps of three screen-sized textures each frame.
+- `glClearBuffer*` calls before a draw become the load actions of the draw's pass, as `glClear`
+  does, instead of a pass each. A swap with nothing left to draw opens no pass of its own.
 - Project Zomboid with the Viewpoint mod: its render thread spent about half its time
   waiting for the GPU, and an eighth making samplers.
   - A `glBufferSubData` into a buffer that a buffer texture views is done by the GPU in order,

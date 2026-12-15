@@ -1184,7 +1184,8 @@ static size_t page_size_align(size_t size);
 // glGenerateMipmap defines every level down to 1x1 (or GL_TEXTURE_MAX_LEVEL).
 // Levels the app never gave get storage here, so the Metal texture is made
 // with room for the chain Metal is about to fill.
-static void defineMipChain(GLMContext ctx, Texture *tex)
+// true when a level was added
+static bool defineMipChain(GLMContext ctx, Texture *tex)
 {
     bool is_3d = tex->target == GL_TEXTURE_3D;
     bool layers_in_height = tex->target == GL_TEXTURE_1D_ARRAY;
@@ -1193,9 +1194,10 @@ static void defineMipChain(GLMContext ctx, Texture *tex)
     GLsizei w = base->width, h = base->height, d = base->depth;
     GLuint biggest = MAX(w, MAX(layers_in_height ? 1 : h, is_3d ? d : 1));
     GLuint last = ilog2(biggest);
+    bool added = false;
 
     if (tex->immutable_storage || mglFormatIsCompressed(tex->internalformat))
-        return;
+        return false;
 
     if (last > tex->params.max_level)
         last = tex->params.max_level;
@@ -1223,9 +1225,10 @@ static void defineMipChain(GLMContext ctx, Texture *tex)
                 continue;
 
             if (size == 0 || vm_allocate(mach_task_self(), &data, page_size_align(size), VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
-                return;
+                return added;
 
             freeLevelData(lvl);
+            added = true;
 
             lvl->width = w;
             lvl->height = h;
@@ -1240,6 +1243,8 @@ static void defineMipChain(GLMContext ctx, Texture *tex)
 
         tex->num_levels = MAX(tex->num_levels, level + 1);
     }
+
+    return added;
 }
 
 void generateMipmaps(GLMContext ctx, GLuint texture, GLenum target)
@@ -1283,14 +1288,14 @@ void generateMipmaps(GLMContext ctx, GLuint texture, GLenum target)
         }
     }
 
-    defineMipChain(ctx, ptr);
+    bool added = defineMipChain(ctx, ptr);
 
     ptr->mipmapped = true;
     ptr->genmipmaps = true;
 
-    // immutable storage already has every level in Metal; making it again
-    // would only throw away what is in it
-    if (!ptr->immutable_storage)
+    // the Metal texture is made again only for levels it lacks; making it
+    // again would throw away what is in it
+    if (added)
         ptr->dirty_bits |= DIRTY_TEXTURE_LEVEL;
 
     ctx->mtl_funcs.mtlGenerateMipmaps(ctx, ptr);

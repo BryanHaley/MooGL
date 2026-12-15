@@ -1527,6 +1527,9 @@ typedef struct Program_t {
     // low word; valid while the high word is link_serial + 1. Atomic: two
     // contexts may compute it at once.
     uint64_t fn_stages[MGL_FN_MACRO_COUNT];  // @link
+    // vertex inputs read as int and as uint, a bit per location below 32; the
+    // same high word as fn_stages
+    uint64_t vs_int_inputs, vs_uint_inputs;  // @link
     GLboolean linked_separable;     // PROGRAM_SEPARABLE as of the last link @link
     // this program with an added geometry stage, a set per drawing context
     // (wide_lines.c)

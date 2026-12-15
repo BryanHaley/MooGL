@@ -390,6 +390,39 @@ bool primitive_gs_wants_provoking_order(GLMContext ctx)
     return provoking_last(ctx) && program_has_flat_inputs(p);
 }
 
+bool primitive_list_holds_restart(GLMContext ctx, GLsizei count, GLenum type, size_t offset)
+{
+    return list_holds_restart(ctx, count, type, offset);
+}
+
+void primitive_lead_last(GLenum mode, size_t size, const void *src, void *dst, size_t n)
+{
+    // the last vertex, then the rest in order, which keeps the winding
+#define LEAD_LAST(T)                                                      \
+    do {                                                                  \
+        const T *s = src;                                                 \
+        T *d = dst;                                                       \
+        if (mode == GL_TRIANGLES)                                         \
+            for (size_t i = 0; i + 3 <= n; i += 3)                        \
+            {                                                             \
+                T a = s[i], b = s[i + 1], c = s[i + 2];                   \
+                d[i] = c; d[i + 1] = a; d[i + 2] = b;                     \
+            }                                                             \
+        else                                                              \
+            for (size_t i = 0; i + 2 <= n; i += 2)                        \
+            {                                                             \
+                T a = s[i], b = s[i + 1];                                 \
+                d[i] = b; d[i + 1] = a;                                   \
+            }                                                             \
+    } while (0)
+
+    if (size == 2)
+        LEAD_LAST(uint16_t);
+    else
+        LEAD_LAST(uint32_t);
+#undef LEAD_LAST
+}
+
 bool primitive_wants_provoking_order(GLMContext ctx, GLenum mode)
 {
     if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_LINES && mode != GL_LINE_STRIP)

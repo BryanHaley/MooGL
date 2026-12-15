@@ -12,6 +12,7 @@
 
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 /* ---------- glClearTexImage / glClearTexSubImage ---------- */
 
@@ -758,4 +759,36 @@ GPU_TEST(texture_copy, copy_tex_sub_image_after_work_left_open)
 
     mgl_target_destroy(&t);
     glDeleteTextures(2, dst);
+}
+
+// A render target given mipmaps every frame keeps its Metal texture: only the
+// first glGenerateMipmap adds levels, and later ones regenerate them in place.
+GPU_TEST(texture_copy, generate_mipmap_again_follows_rendering_without_remaking)
+{
+    static const GLfloat colours[2][4] = { { 1, 0, 0, 1 }, { 0, 1, 0, 1 } };
+    GLuint tex, fbo, before = 0, after = 0;
+    GLubyte px[8 * 8 * 4];
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+
+    for (int i = 0; i < 2; i++)
+    {
+        glClearBufferfv(GL_COLOR, 0, colours[i]);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glGetTexImage(GL_TEXTURE_2D, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        CHECK_MSG(px[0] == (i ? 0 : 255) && px[1] == (i ? 255 : 0),
+                  "pass %d: level 1 reads %u,%u,%u", i, px[0], px[1], px[2]);
+        MGLget(NULL, MGL_STAT_TEXTURE_REFILLS, i ? &after : &before);
+    }
+
+    CHECK_MSG(after == before, "the second glGenerateMipmap remade the texture %u times", after - before);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
 }

@@ -2158,6 +2158,9 @@ static bool pushFBO(GLMContext ctx, GLuint framebuffer, SavedFBO *saved)
             return false;
     }
 
+    // a glClearBuffer* waiting on the bound framebuffer goes first
+    mglApplyClearsFor(ctx, STATE(framebuffer));
+
     saved->draw = STATE(framebuffer);
     saved->read = STATE(readbuffer);
     saved->draw_name = STATE(var.draw_framebuffer_binding);
@@ -2175,6 +2178,10 @@ static bool pushFBO(GLMContext ctx, GLuint framebuffer, SavedFBO *saved)
 
 static void popFBO(GLMContext ctx, SavedFBO *saved)
 {
+    // and one left on the framebuffer named for the call
+    if (STATE(framebuffer) != saved->draw)
+        mglApplyClearsFor(ctx, STATE(framebuffer));
+
     STATE(framebuffer) = saved->draw;
     STATE(readbuffer)  = saved->read;
     STATE(var.draw_framebuffer_binding) = saved->draw_name;
@@ -2369,6 +2376,8 @@ void mglBlitNamedFramebuffer(GLMContext ctx, GLuint readFramebuffer, GLuint draw
     Framebuffer *save_draw = STATE(framebuffer);
     Framebuffer *save_read = STATE(readbuffer);
     Framebuffer *rfbo = NULL, *dfbo = NULL;
+
+    mglApplyClearsFor(ctx, save_draw);
 
     if (readFramebuffer)
     {

@@ -34,8 +34,44 @@
 #include "buffers.h"
 #include "mgl_log.h"
 
+static bool attachmentClearsWait(Framebuffer *fbo)
+{
+    for (int i = 0; fbo && i < MAX_COLOR_ATTACHMENTS; i++)
+        if (fbo->color_attachments[i].clear_bitmask)
+            return true;
+
+    return fbo && (fbo->depth.clear_bitmask | fbo->stencil.clear_bitmask) != 0;
+}
+
+// A glClearBuffer* may still be waiting for the next pass to load it. Another
+// whole, unmasked one joins it; anything else goes after it.
+static void settleWaitingClears(GLMContext ctx, bool whole)
+{
+    Framebuffer *fbo = ctx->state.framebuffer;
+
+    if (!attachmentClearsWait(fbo))
+        return;
+
+    if (whole && !ctx->state.caps.scissor_test && ctx->state.var.depth_writemask &&
+        (ctx->state.var.stencil_writemask & 0xFF) == 0xFF)
+    {
+        for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+            if (ctx->state.caps.use_color_mask[i] &&
+                !(ctx->state.var.color_writemask[i][0] && ctx->state.var.color_writemask[i][1] &&
+                  ctx->state.var.color_writemask[i][2] && ctx->state.var.color_writemask[i][3]))
+                whole = false;
+
+        if (whole)
+            return;
+    }
+
+    mglApplyClearsFor(ctx, fbo);
+}
+
 static void clearMask(GLMContext ctx, GLbitfield mask)
 {
+    settleWaitingClears(ctx, false);
+
     // clears still waiting on this framebuffer add up
     if (ctx->state.clear_framebuffer == ctx->state.framebuffer)
         ctx->state.clear_bitmask |= mask;
@@ -237,6 +273,8 @@ void mglClearBufferfv(GLMContext ctx, GLenum buffer, GLint drawbuffer, const GLf
         return;
     }
 
+    settleWaitingClears(ctx, true);
+
     switch (buffer) {
         case GL_COLOR:
             ERROR_CHECK_RETURN(drawbuffer >= 0 && drawbuffer < MAX_COLOR_ATTACHMENTS, GL_INVALID_VALUE);
@@ -288,6 +326,8 @@ void mglClearBufferfi(GLMContext ctx, GLenum buffer, GLint drawbuffer, GLfloat d
         clearDefaultFramebuffer(ctx, buffer, drawbuffer, v);
         return;
     }
+
+    settleWaitingClears(ctx, true);
 
     fboa = &fbo->depth;
     fboa->clear_bitmask |= GL_DEPTH_BUFFER_BIT;
@@ -1034,6 +1074,8 @@ static void clearBufferInteger(GLMContext ctx, GLenum buffer, GLint drawbuffer,
         clearDefaultFramebuffer(ctx, buffer, drawbuffer, v);
         return;
     }
+
+    settleWaitingClears(ctx, true);
 
     switch (buffer)
     {
