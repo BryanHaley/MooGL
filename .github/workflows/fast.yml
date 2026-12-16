@@ -11,10 +11,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: fast-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   fast:
     runs-on: macos-26
