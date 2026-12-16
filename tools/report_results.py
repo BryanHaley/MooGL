@@ -36,7 +36,7 @@ SUMMARY_LIMIT = 50
 def load(path):
     res = {}
     if path.endswith('.json'):
-        names = {'pass': 'Pass', 'fail': 'Fail', 'skip': 'Skip'}
+        names = {'pass': 'Pass', 'fail': 'Fail', 'skip': 'Skip', 'crash': 'Crash'}
         for t in json.load(open(path))['tests']:
             res[t['suite'] + '.' + t['name']] = names.get(t['status'], t['status'])
     elif path.endswith('.qpa'):

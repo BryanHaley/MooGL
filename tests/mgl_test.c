@@ -6,10 +6,12 @@
  *   mgl_tests [--list] [--filter PAT] [--no-gpu] [--require-gpu] [--verbose] [--json FILE]
  */
 
+#include <execinfo.h>
 #include <mach-o/dyld.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
+#include <sys/ucontext.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -27,6 +29,45 @@ static MGLTestCase *g_tail = NULL;
 static int g_verbose = 0;
 static int g_this_skipped = 0;
 static char g_skip_reason[256];
+static const MGLTestCase *g_running = NULL;
+static int g_json_fd = -1, g_json_first = 1;
+
+static void put(int fd, const char *s)
+{
+    if (write(fd, s, strlen(s)) < 0) {}
+}
+
+// Names the test that crashed, and closes the JSON so the run still reports it.
+static void on_crash(int sig, siginfo_t *info, void *uc)
+{
+    void *pc = (void *)((ucontext_t *)uc)->uc_mcontext->__ss.__pc;
+    void *frames[64];
+    int n = backtrace(frames, 64);
+
+    (void)info;
+    if (g_running)
+    {
+        put(2, "  CRASH ");
+        put(2, g_running->suite);
+        put(2, ".");
+        put(2, g_running->name);
+        put(2, " - ");
+        put(2, strsignal(sig));
+        put(2, "\n");
+        if (g_json_fd >= 0)
+        {
+            put(g_json_fd, g_json_first ? "    {\"suite\": \"" : ",\n    {\"suite\": \"");
+            put(g_json_fd, g_running->suite);
+            put(g_json_fd, "\", \"name\": \"");
+            put(g_json_fd, g_running->name);
+            put(g_json_fd, "\", \"status\": \"crash\", \"ms\": 0}\n  ]\n}\n");
+        }
+    }
+    backtrace_symbols_fd(&pc, 1, 2);
+    backtrace_symbols_fd(frames, n, 2);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
 
 void mgl_test_register(MGLTestCase *tc)
 {
@@ -334,7 +375,22 @@ int main(int argc, char **argv)
     if (json_path)
     {
         json = fopen(json_path, "w");
-        if (json) fprintf(json, "{\n  \"tests\": [\n");
+        if (json)
+        {
+            fprintf(json, "{\n  \"tests\": [\n");
+            fflush(json);
+            g_json_fd = fileno(json);
+        }
+    }
+
+    {
+        const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
+        struct sigaction sa = { 0 };
+
+        sa.sa_sigaction = on_crash;
+        sa.sa_flags = SA_SIGINFO;
+        for (int i = 0; i < 5; i++)
+            sigaction(sigs[i], &sa, NULL);
     }
 
     // Materialise the run order so it can be permuted. Registration order is
@@ -379,7 +435,6 @@ int main(int argc, char **argv)
 
     t0 = now_ms();
 
-    int first_json = 1;
     for (int ti = 0; ti < run_count; ti++)
     {
         MGLTestCase *tc = run[ti];
@@ -390,6 +445,7 @@ int main(int argc, char **argv)
         g_this_skipped = 0;
         g_skip_reason[0] = 0;
         mgl_test_current = tc->name;
+        g_running = tc;
 
         if (tc->needs_gpu && !gpu_ready)
         {
@@ -415,8 +471,8 @@ int main(int argc, char **argv)
         if (json)
         {
             fprintf(json, "%s    {\"suite\": \"%s\", \"name\": \"%s\", \"status\": \"%s\", \"ms\": %.3f}",
-                    first_json ? "" : ",\n", tc->suite, tc->name, status, dt);
-            first_json = 0;
+                    g_json_first ? "" : ",\n", tc->suite, tc->name, status, dt);
+            g_json_first = 0;
             fflush(json);   // a crashing test must not take the results with it
         }
     }
