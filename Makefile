@@ -476,6 +476,27 @@ $(test_exe): $(test_objs) $(mgl_lib) $(fsr2_lib) $(test_dir)/Info.plist
 	  -L$(build_dir) -lmoogl -lffx_fsr2_api $(if $(test_cpp_srcs),-lc++) -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/$(build_dir) \
 	  -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore
 
+# --- optional spec tests (tests/spec) ---
+# Checks derived from the GL 4.6 spec, kept out of `make test`. Run with `make spec-test`.
+spec_srcs := $(wildcard $(test_dir)/spec/*.c)
+spec_objs := $(patsubst $(test_dir)/%.c,$(test_build_dir)/%.o,$(spec_srcs))
+spec_exe  := $(build_dir)/mgl_spec_tests
+deps += $(spec_objs:.o=.d)
+$(spec_objs): $(flags_stamp)
+$(spec_objs): TEST_CFLAGS += -I$(test_dir)/gpu
+
+$(spec_exe): $(spec_objs) $(test_build_dir)/mgl_test.o $(test_build_dir)/harness.o $(mgl_lib) $(test_dir)/Info.plist
+	@mkdir -p $(dir $@)
+	$(CC) -arch $(shell uname -m) -o $@ $(spec_objs) $(test_build_dir)/mgl_test.o $(test_build_dir)/harness.o \
+	  -Wl,-sectcreate,__TEXT,__info_plist,$(test_dir)/Info.plist \
+	  -L$(build_dir) -lmoogl -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/$(build_dir) \
+	  -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore
+
+spec-tests: $(spec_exe)
+
+spec-test: $(spec_exe)
+	$(spec_exe)
+
 # --- headless frame benchmark (tests/bench) ---
 # A separate binary: the scenarios time game-shaped frames; see tests/bench/mgl_bench.c.
 # Built -O2 so the harness costs little next to the driver it measures.
@@ -741,6 +762,6 @@ clean:
 	rm -f libmoogl.dylib
 	rm -f libglfw.dylib
 
-.PHONY: default test tests bench bench-check cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
+.PHONY: default test tests spec-test spec-tests bench bench-check cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
 
 -include $(deps)
