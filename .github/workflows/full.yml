@@ -1,7 +1,7 @@
 # The full test tier: the fast tier, the extended tests (tests/spec), the
-# window tests and the CTS lists, each checked against
-# tests/conformance/expected. Runs on the self-hosted Mac mini for pull
-# requests, for tags (release.yml calls it for version tags) and by hand.
+# window tests and the CTS lists. A step fails if any case in it doesn't pass.
+# Runs on the self-hosted Mac mini for pull requests, for tags (release.yml
+# calls it for version tags) and by hand.
 # See tests/conformance/README.md.
 #
 # Pull requests from forks are skipped: they would run outside code on the

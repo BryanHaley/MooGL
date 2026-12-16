@@ -499,33 +499,35 @@ spec-test: $(spec_exe)
 
 # --- test tiers (tests/conformance/README.md) ---
 # test-fast: the core suite, normally and without the compatibility profile.
-# test-full: that plus the extended tests, the window tests and the CTS lists,
-# each checked against tests/conformance/expected.
+# test-full: that plus the extended tests, the window tests and the CTS lists.
+# Each run writes its results to tests/results, and report_results.py fails
+# the step if any case didn't pass.
 results_dir := tests/results
 nocompat_dir := $(build_dir)/nocompat
-expected_dir := tests/conformance/expected
-check_results = python3 tools/check_results.py $(if $(GITHUB_STEP_SUMMARY),--summary "$(GITHUB_STEP_SUMMARY)")
+report = python3 tools/report_results.py $(if $(GITHUB_STEP_SUMMARY),--summary "$(GITHUB_STEP_SUMMARY)")
 CTS_SUITES := KHR-GL46 KHR-GL42-COMPAT KHR-Single-GL46 dEQP-GL45-ES3 dEQP-GL45-ES31
 
+# the runners' own exit codes are ignored; the report decides
 test-fast: $(test_exe)
 	@mkdir -p $(results_dir)
-	$(test_exe) --require-gpu --json $(results_dir)/core.json
+	-$(test_exe) --require-gpu --json $(results_dir)/core.json
 	$(MAKE) build_dir=$(nocompat_dir) MGL_NO_COMPAT=1 tests
-	$(nocompat_dir)/mgl_tests --require-gpu --json $(results_dir)/core-nocompat.json
+	-$(nocompat_dir)/mgl_tests --require-gpu --json $(results_dir)/core-nocompat.json
+	$(report) --name "core tests" $(results_dir)/core.json; a=$$?; \
+	$(report) --name "core tests, no compatibility profile" $(results_dir)/core-nocompat.json && exit $$a
 
-# The runners exit 1 on any failure, known or not; the check decides
 spec-check: $(spec_exe)
 	@mkdir -p $(results_dir)
 	-$(spec_exe) --require-gpu --json $(results_dir)/spec.json > $(results_dir)/spec.log 2>&1
-	$(check_results) --name "extended tests" $(expected_dir)/spec.tsv $(results_dir)/spec.json
 	$(MAKE) build_dir=$(nocompat_dir) MGL_NO_COMPAT=1 spec-tests
 	-$(nocompat_dir)/mgl_spec_tests --require-gpu --json $(results_dir)/spec-nocompat.json > $(results_dir)/spec-nocompat.log 2>&1
-	$(check_results) --name "extended tests, no compatibility profile" $(expected_dir)/spec-nocompat.tsv $(results_dir)/spec-nocompat.json
+	$(report) --name "extended tests" $(results_dir)/spec.json; a=$$?; \
+	$(report) --name "extended tests, no compatibility profile" $(results_dir)/spec-nocompat.json && exit $$a
 
 # make cts-check SUITE=dEQP-GL45-ES3 (one of CTS_SUITES)
 cts-check: $(mgl_lib)
 	-python3 tools/run_cts.py $(SUITE)
-	$(check_results) $(expected_dir)/$(SUITE).tsv $(results_dir)/$(SUITE).tsv
+	$(report) $(results_dir)/$(SUITE).tsv
 
 test-full:
 	tools/test_full.sh

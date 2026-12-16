@@ -2,7 +2,7 @@
 # Copyright (C) The MooGL Project
 #
 # The full test tier: the fast tier, the extended tests, the window tests and
-# every CTS list, each checked against tests/conformance/expected. Every step
+# every CTS list. A step fails if any case in it doesn't pass. Every step
 # runs even after one fails; the script exits 1 if any did.
 #
 #   tools/test_full.sh [step ...]     steps: fast spec window <CTS suite name>

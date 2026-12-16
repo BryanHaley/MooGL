@@ -18,7 +18,7 @@ It runs on every push to any branch, including `main`, on GitHub's hosted macOS 
 
 Everything in the fast tier, plus:
 
-- the extended tests in `tests/spec`, both builds (`make spec-check`). These are spec-derived checks, including edge cases and known gaps.
+- the extended tests in `tests/spec`, both builds (`make spec-check`). These are spec-derived checks, including edge cases.
 - the window tests (`make window-test`). These need a logged-in desktop.
 - five Khronos conformance lists, run with `glcts` (`make cts-check SUITE=<name>`):
 
@@ -42,29 +42,15 @@ Khronos also runs `KHR-GL46` and `KHR-GL42-COMPAT` at other surface sizes and on
 
 The closed `GTF-GL46` list, which Khronos needs for a conformance submission, is only available to Khronos members. [coverage.md](coverage.md) says which of our tests stand in for its areas.
 
-## Expected results
+## Pass or fail
 
-Each step of the full tier is compared with a file in `expected/`: one line per case, `name<TAB>status`, and for a known failure a third column saying why it fails (spec section and cause). `tools/check_results.py` fails the step when:
-
-- a case newly fails, crashes, hangs or runs out of memory;
-- a case doesn't run;
-- a passing case becomes unsupported.
-
-A known failure that starts passing is listed, so its line can be updated. Known failures are allowed for now; fixing them is separate work.
-
-To refresh an expected file from a run:
-
-```bash
-python3 tools/check_results.py --record tests/conformance/expected/KHR-GL46.tsv tests/results/KHR-GL46.tsv
-```
-
-`--record` takes each failure's reason from the first matching line of [known-failures.tsv](known-failures.tsv). The expected files come from runs on the Mac mini.
+Every step fails if any case in it doesn't pass. Khronos counts `NotSupported`, `QualityWarning` and `CompatibilityWarning` as passing, and so do we. Our own tests may skip, but only with a stated reason. `tools/report_results.py` lists each case that didn't pass and writes the counts to the job summary.
 
 ## Running the CTS lists
 
 `tools/run_cts.py` builds the list's cases, leaves out those in [cts-exclude.txt](cts-exclude.txt), and runs `glcts` under `caffeinate`. It records a crash, a case that stops making progress for 15 minutes, or a `glcts` that grows past 12 GB against that one case, then carries on with the cases after it. The results go to `tests/results/<list>.tsv`, with the raw `glcts` logs beside them.
 
-`cts-exclude.txt` is only for cases that hang or crash the machine. A case that just fails stays in, as a known failure.
+`cts-exclude.txt` is only for cases that hang or crash the machine. A case that just fails stays in, and fails the run.
 
 `make cts CTS_CASE='KHR-GL46.<group>.*'` still runs part of `KHR-GL46` by hand, writing `tests/results/TestResults.qpa`.
 
