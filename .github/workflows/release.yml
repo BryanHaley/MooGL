@@ -1,9 +1,10 @@
 # Builds the MooGL SDK with tools/make_sdk.sh and publishes it as a GitHub
 # release when a version tag such as v0.1.0 or v1.2.3-rc1 is pushed. The tag,
-# without its "v", becomes the SDK's version. A tag is published only after the
-# full test tier (full.yml) passes for it. Run it by hand from the Actions tab
-# for a dry run: the SDK is built as 0.1.0 and kept with the run, nothing is
-# published, and the tests are not run.
+# without its "v", becomes the SDK's version. The full test tier (full.yml)
+# runs first: a release tag is published only if it passes, and a pre-release
+# tag such as v1.2.3-rc1 is published either way. Run it by hand from the
+# Actions tab for a dry run: the SDK is built as 0.1.0 and kept with the run,
+# nothing is published, and the tests are not run.
 #
 # Signing and notarizing use these repository secrets; without them the SDK
 # is built unsigned:
@@ -29,7 +30,9 @@ jobs:
 
   sdk:
     needs: full-tests
-    if: ${{ !cancelled() && (needs.full-tests.result == 'success' || needs.full-tests.result == 'skipped') }}
+    # a pre-release tag (one with a "-", like v1.2.3-rc1) is published even if
+    # the tests fail; a release tag only if they pass
+    if: ${{ !cancelled() && (needs.full-tests.result == 'success' || needs.full-tests.result == 'skipped' || (needs.full-tests.result == 'failure' && contains(github.ref_name, '-'))) }}
     runs-on: macos-26
     steps:
       # the checkout's own git init asks for this

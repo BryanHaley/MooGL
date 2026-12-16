@@ -5,7 +5,7 @@
 <h3 align="center">OpenGL 4.6 on Apple silicon, running on Metal</h3>
 
 <p align="center">
-  <a href="https://github.com/BryanHaley/MooGL/releases/latest"><img alt="Latest SDK" src="https://img.shields.io/github/v/release/BryanHaley/MooGL?include_prereleases&label=SDK&color=8aa4b8"></a>
+  <a href="https://github.com/BryanHaley/MooGL/releases/latest"><img alt="Latest SDK" src="https://img.shields.io/github/v/release/BryanHaley/MooGL?label=SDK&color=8aa4b8"></a>
   <img alt="macOS 13+ on Apple silicon" src="https://img.shields.io/badge/macOS-13%2B%20%C2%B7%20Apple%20silicon-5b6f80">
   <img alt="KHR-GL46: 0 failures" src="https://img.shields.io/badge/KHR--GL46-0%20failures-4c9a6a">
   <a href="LICENSE"><img alt="Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-8aa4b8"></a>
