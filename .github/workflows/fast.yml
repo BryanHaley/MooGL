@@ -25,6 +25,9 @@ jobs:
       - name: Build the dependencies
         run: tools/build_deps.sh
 
+      - name: Fetch glm, which only the tests use
+        run: git submodule update --init submodules/glm
+
       - name: Run the fast tier
         run: make -j"$(sysctl -n hw.ncpu)" test-fast
 
