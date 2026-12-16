@@ -112,8 +112,9 @@ static bool isFreeNameUnlocked(HashTable *table, GLuint name)
 // list is harmless -- the name is simply never reused.
 static void releaseName(HashTable *table, GLuint name)
 {
-    // a name bound back to life after its delete is still listed
-    if (name == 0 || isFreeNameUnlocked(table, name))
+    // a name bound back to life after its delete is still listed; a name past
+    // the counter was never handed out, and the counter reaches it anyway
+    if (name == 0 || name >= table->current_name || isFreeNameUnlocked(table, name))
         return;
 
     if (table->free_count == table->free_capacity)
