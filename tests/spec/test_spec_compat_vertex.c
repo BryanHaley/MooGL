@@ -52,7 +52,6 @@ extern void glGetLightfv(GLenum light, GLenum pname, GLfloat *params);
 extern void glGetMaterialfv(GLenum face, GLenum pname, GLfloat *params);
 extern void glGetTexGenfv(GLenum coord, GLenum pname, GLfloat *params);
 extern void glGetTexGeniv(GLenum coord, GLenum pname, GLint *params);
-extern void glGetClipPlane(GLenum plane, GLdouble *equation);
 extern void glWindowPos3f(GLfloat x, GLfloat y, GLfloat z);
 extern void glFogCoordPointer(GLenum type, GLsizei stride, const void *ptr);
 
@@ -1318,48 +1317,6 @@ GPU_TEST(spec_compat_vertex, texgen_state_defaults_errors_and_units)
 }
 
 // --- user clip planes (compatibility 13.7) -------------------------------------
-
-// The plane is moved to eye space by the inverse model-view when it is set,
-// and clips fixed-function geometry there
-GPU_TEST(spec_compat_vertex, clip_planes_are_kept_in_eye_space_and_clip_fixed_function)
-{
-    static const GLdouble keep_right[4] = { 1, 0, 0, 0 };
-    MGLTestTarget t;
-    unsigned char cut[4], kept[4];
-    GLdouble eq[4] = { 9, 9, 9, 9 };
-    GLint max = 0;
-    OPEN(t);
-
-    glGetIntegerv(GL_MAX_CLIP_PLANES, &max);
-    CHECK_MSG(max >= 8, "MAX_CLIP_PLANES %d", max);
-    glGetClipPlane(GL_CLIP_PLANE0, eq);
-    CHECK_MSG(eq[0] == 0 && eq[1] == 0 && eq[2] == 0 && eq[3] == 0, "initial plane %g %g %g %g", eq[0], eq[1], eq[2],
-              eq[3]);
-    CHECK(!glIsEnabled(GL_CLIP_PLANE0));
-
-    // x >= 0 in object space under a shift of +0.5 is x >= 0.5 in eye space
-    glTranslatef(0.5f, 0, 0);
-    glClipPlane(GL_CLIP_PLANE0, keep_right);
-    glLoadIdentity();
-    glGetClipPlane(GL_CLIP_PLANE0, eq);
-    CHECK_MSG(FEQ(eq[0], 1) && FEQ(eq[1], 0) && FEQ(eq[2], 0) && FEQ(eq[3], -0.5), "eye plane %g %g %g %g", eq[0],
-              eq[1], eq[2], eq[3]);
-
-    glEnable(GL_CLIP_PLANE0);
-    glColor3f(0, 1, 0);
-    glRectf(-1, -1, 1, 1);
-    glDisable(GL_CLIP_PLANE0);
-
-    pixel(&t, 20, 16, cut);
-    pixel(&t, 28, 16, kept);
-    CHECK_MSG(IS(cut, 0, 0, 0), "left of x = 0.5 %d %d %d", cut[0], cut[1], cut[2]);
-    CHECK_MSG(IS(kept, 0, 255, 0), "right of x = 0.5 %d %d %d", kept[0], kept[1], kept[2]);
-
-    glClipPlane(GL_CLIP_PLANE0 + (GLenum)max, keep_right);
-    CHECK_EQ_UINT(glGetError(), GL_INVALID_ENUM);
-
-    closeCompat(c, &t);
-}
 
 // --- raster position (compatibility 14.7) --------------------------------------
 

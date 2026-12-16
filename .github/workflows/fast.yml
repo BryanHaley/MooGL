@@ -1,0 +1,41 @@
+# The fast test tier: the core suite (tests/gpu and tests/unit), built
+# normally and without the compatibility profile, on every push to any branch.
+# Runs on GitHub's hosted macOS runner. See tests/conformance/README.md.
+name: Fast tests
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fast-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      # the checkout's own git init asks for this
+      - name: Set git's default branch name
+        run: git config --global init.defaultBranch main
+
+      - uses: actions/checkout@v7
+
+      - name: Build the dependencies
+        run: tools/build_deps.sh
+
+      - name: Run the fast tier
+        run: make -j"$(sysctl -n hw.ncpu)" test-fast
+
+      - name: Keep the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: fast-results
+          path: tests/results/
+          if-no-files-found: ignore

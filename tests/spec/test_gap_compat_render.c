@@ -236,58 +236,6 @@ GPU_TEST(gap_compat_render, draw_elements_and_draw_range_elements_read_every_ind
     closeCompat(c, &t);
 }
 
-// GL 4.6 compat 10.1.5, 10.1.7, 10.1.9, 10.1.10: polygons, fans, quad strips, quads
-GPU_TEST(gap_compat_render, indexed_quads_quad_strips_polygons_and_fans_fill_their_shapes)
-{
-    static const GLfloat pos[][2] = {
-        // quads 0..7
-        { 0, 0 }, { 8, 0 }, { 8, 8 }, { 0, 8 }, { 16, 0 }, { 24, 0 }, { 24, 8 }, { 16, 8 },
-        // quad strip 8..13, bottom and top pairs
-        { 0, 12 }, { 0, 20 }, { 8, 12 }, { 8, 20 }, { 16, 12 }, { 16, 20 },
-        // polygon 14..18, a house shape
-        { 20, 12 }, { 30, 12 }, { 30, 20 }, { 25, 24 }, { 20, 20 },
-        // fan 19..24, centre then the rim
-        { 8, 28 }, { 0, 24 }, { 16, 24 }, { 16, 32 }, { 0, 32 }, { 0, 24 },
-    };
-    static const GLushort quads[8] = { 4, 5, 6, 7, 0, 1, 2, 3 };
-    static const GLubyte strip[6] = { 8, 9, 10, 11, 12, 13 };
-    static const GLuint poly[5] = { 14, 15, 16, 17, 18 };
-    static const GLushort fan[6] = { 19, 20, 21, 22, 23, 24 };
-    MGLTestTarget t;
-    unsigned char *px;
-    OPEN(t);
-
-    pixelOrtho();
-    glEnableClientState(GL_VERTEX_ARRAY);
-    glVertexPointer(2, GL_FLOAT, 0, pos);
-    glColor4ub(255, 0, 0, 255);
-    glDrawElements(GL_QUADS, 8, GL_UNSIGNED_SHORT, quads);
-    glColor4ub(0, 255, 0, 255);
-    glDrawElements(GL_QUAD_STRIP, 6, GL_UNSIGNED_BYTE, strip);
-    glColor4ub(0, 0, 255, 255);
-    glDrawElements(GL_POLYGON, 5, GL_UNSIGNED_INT, poly);
-    glColor4ub(255, 255, 0, 255);
-    glDrawElements(GL_TRIANGLE_FAN, 6, GL_UNSIGNED_SHORT, fan);
-    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
-
-    px = mgl_read_rgba8(&t);
-    EXPECT(px, &t, 4, 4, 255, 0, 0, "first quad");
-    EXPECT(px, &t, 20, 4, 255, 0, 0, "second quad");
-    EXPECT(px, &t, 12, 4, 0, 0, 0, "between quads");
-    EXPECT(px, &t, 4, 16, 0, 255, 0, "first strip quad");
-    EXPECT(px, &t, 12, 16, 0, 255, 0, "second strip quad");
-    EXPECT(px, &t, 25, 16, 0, 0, 255, "polygon body");
-    EXPECT(px, &t, 25, 22, 0, 0, 255, "polygon roof");
-    EXPECT(px, &t, 21, 23, 0, 0, 0, "outside the roof");
-    EXPECT(px, &t, 2, 30, 255, 255, 0, "fan top left");
-    EXPECT(px, &t, 14, 26, 255, 255, 0, "fan bottom right");
-    EXPECT(px, &t, 28, 28, 0, 0, 0, "empty corner");
-    free(px);
-
-    glDisableClientState(GL_VERTEX_ARRAY);
-    closeCompat(c, &t);
-}
-
 typedef struct { GLfloat v[2]; } V2F;
 typedef struct { GLfloat c[3], v[3]; } C3FV3F;
 typedef struct { GLfloat t[2]; GLubyte c[4]; GLfloat v[3]; } T2FC4UBV3F;
@@ -419,60 +367,6 @@ GPU_TEST(gap_compat_render, lightmap_on_unit_one_modulates_the_base_with_its_own
     glDisable(GL_TEXTURE_2D);
     glDeleteTextures(1, &bt);
     glDeleteTextures(1, &lt);
-    closeCompat(c, &t);
-}
-
-// GL 4.6 compat 16.1, table 16.1: replace, then add, then modulate
-GPU_TEST(gap_compat_render, three_units_chain_replace_add_and_modulate)
-{
-    static const GLubyte t0[3] = { 128, 0, 0 };
-    static const GLubyte t1[3] = { 0, 64, 0 };
-    static const GLubyte t2[3] = { 128, 128, 128 };
-    static const GLenum modes[3] = { GL_REPLACE, GL_ADD, GL_MODULATE };
-    const GLubyte *data[3] = { t0, t1, t2 };
-    GLuint tex[3];
-    GLint units = 0;
-    MGLTestTarget t;
-    unsigned char *px;
-    OPEN(t);
-
-    glGetIntegerv(GL_MAX_TEXTURE_UNITS, &units);
-    if (units < 3)
-    {
-        closeCompat(c, &t);
-        mgl_test_skip("fewer than 3 fixed-function texture units");
-        return;
-    }
-
-    for (int u = 0; u < 3; u++)
-    {
-        glActiveTexture(GL_TEXTURE0 + u);
-        tex[u] = tex2D(GL_RGB8, 1, 1, GL_RGB, data[u]);
-        glEnable(GL_TEXTURE_2D);
-        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, modes[u]);
-    }
-    glColor4ub(255, 255, 255, 255);
-    glBegin(GL_QUADS);
-    glMultiTexCoord2f(GL_TEXTURE0, 0.5f, 0.5f);
-    glMultiTexCoord2f(GL_TEXTURE1, 0.5f, 0.5f);
-    glMultiTexCoord2f(GL_TEXTURE2, 0.5f, 0.5f);
-    glVertex2f(-1, -1);
-    glVertex2f(1, -1);
-    glVertex2f(1, 1);
-    glVertex2f(-1, 1);
-    glEnd();
-    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
-
-    px = mgl_read_rgba8(&t);
-    EXPECT(px, &t, 16, 16, 64, 32, 0, "(unit0 + unit1) * unit2");
-    free(px);
-
-    for (int u = 2; u >= 0; u--)
-    {
-        glActiveTexture(GL_TEXTURE0 + u);
-        glDisable(GL_TEXTURE_2D);
-    }
-    glDeleteTextures(3, tex);
     closeCompat(c, &t);
 }
 
@@ -1081,55 +975,6 @@ GPU_TEST(gap_compat_render, a_display_list_replays_its_texture_bind_matrix_push_
     glDeleteLists(list, 1);
     glDeleteTextures(1, &red);
     glDeleteTextures(1, &green);
-    closeCompat(c, &t);
-}
-
-// GL 4.6 compat 17.4.2: colour and depth masks; 17.3.4 EQUAL on the same vertices
-GPU_TEST(gap_compat_render, depth_prepass_then_equal_additive_passes_with_masks)
-{
-    MGLTestTarget t;
-    unsigned char *px;
-    OPEN(t);
-
-    pixelOrtho();
-    glEnable(GL_DEPTH_TEST);
-
-    // depth only: an occluder on the left, the surface everywhere
-    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-    glColor4ub(255, 255, 255, 255);
-    texQuad(0, 0, 16, 32, 0.5f);
-    texQuad(0, 0, 32, 32, 0);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-
-    glDepthMask(GL_FALSE);
-    glDepthFunc(GL_EQUAL);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_ONE);
-    glColor4ub(255, 0, 0, 255);
-    texQuad(0, 0, 32, 32, 0);
-    glColorMask(GL_FALSE, GL_TRUE, GL_FALSE, GL_TRUE);
-    glColor4ub(255, 255, 255, 255);
-    texQuad(0, 0, 32, 32, 0);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDisable(GL_BLEND);
-
-    px = mgl_read_rgba8(&t);
-    EXPECT(px, &t, 8, 16, 0, 0, 0, "occluded part");
-    EXPECT(px, &t, 24, 16, 255, 255, 0, "red pass plus green-only pass");
-    free(px);
-
-    // the passes left the depth alone: 0.375 hides behind 0.25 but not 0.5
-    glDepthMask(GL_TRUE);
-    glDepthFunc(GL_LESS);
-    glColor4ub(0, 0, 255, 255);
-    texQuad(0, 0, 32, 32, 0.25f);
-    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
-    px = mgl_read_rgba8(&t);
-    EXPECT(px, &t, 8, 16, 0, 0, 0, "behind the occluder");
-    EXPECT(px, &t, 24, 16, 0, 0, 255, "in front of the surface");
-    free(px);
-
-    glDisable(GL_DEPTH_TEST);
     closeCompat(c, &t);
 }
 

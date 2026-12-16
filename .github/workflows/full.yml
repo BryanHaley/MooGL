@@ -1,0 +1,82 @@
+# The full test tier: the fast tier, the extended tests (tests/spec), the
+# window tests and the CTS lists, each checked against
+# tests/conformance/expected. Runs on the self-hosted Mac mini for pull
+# requests, for tags (release.yml calls it for version tags) and by hand.
+# See tests/conformance/README.md.
+#
+# Pull requests from forks are skipped: they would run outside code on the
+# Mac mini. Run those by hand after reading them.
+name: Full tests
+
+on:
+  pull_request:
+  push:
+    tags:
+      - '**'
+      - '!v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  full:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, mac-mini]
+    timeout-minutes: 2880
+    # one full run at a time on the Mac mini
+    concurrency:
+      group: full-tests
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the dependencies
+        run: tools/build_deps.sh
+
+      - name: Build glcts
+        run: tools/build_cts.sh
+
+      - name: Fast tier
+        run: tools/test_full.sh fast
+
+      - name: Extended tests
+        if: ${{ !cancelled() }}
+        run: tools/test_full.sh spec
+
+      - name: Window tests
+        if: ${{ !cancelled() }}
+        run: tools/test_full.sh window
+
+      - name: KHR-GL46
+        if: ${{ !cancelled() }}
+        run: tools/test_full.sh KHR-GL46
+
+      - name: KHR-GL42-COMPAT
+        if: ${{ !cancelled() }}
+        run: tools/test_full.sh KHR-GL42-COMPAT
+
+      - name: KHR-Single-GL46
+        if: ${{ !cancelled() }}
+        run: tools/test_full.sh KHR-Single-GL46
+
+      - name: dEQP-GL45-ES3
+        if: ${{ !cancelled() }}
+        run: tools/test_full.sh dEQP-GL45-ES3
+
+      - name: dEQP-GL45-ES31
+        if: ${{ !cancelled() }}
+        run: tools/test_full.sh dEQP-GL45-ES31
+
+      - name: Keep the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: full-results
+          path: |
+            tests/results/*.tsv
+            tests/results/*.json
+            tests/results/*.log
+            tests/results/*.qpa
+          if-no-files-found: ignore

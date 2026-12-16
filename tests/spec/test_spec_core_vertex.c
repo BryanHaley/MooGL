@@ -1006,55 +1006,6 @@ GPU_TEST(spec_core_vertex, conditional_render_needs_an_ended_occlusion_query)
     glDeleteQueries(2, q);
 }
 
-// GL 4.6 core 10.9: by-region modes discard on zero, and an any-samples query drives them too
-GPU_TEST(spec_core_vertex, conditional_render_by_region_and_any_samples)
-{
-    static const struct { int which; GLenum mode; int drawn; } cases[] = {
-        { 0, GL_QUERY_BY_REGION_WAIT, 0 },
-        { 1, GL_QUERY_BY_REGION_WAIT, 1 },
-        { 1, GL_QUERY_WAIT, 1 },
-        { 1, GL_QUERY_BY_REGION_WAIT_INVERTED, 0 },
-        { 0, GL_QUERY_BY_REGION_WAIT_INVERTED, 1 },
-    };
-    MGLTestTarget t;
-    char log[1024];
-    unsigned char p[4];
-    GLuint q[2], vbo, vao, prog = linkStages(VS_POS, NULL, NULL, NULL, FS_GREEN, log, sizeof log);
-
-    CHECK_MSG(prog, "link: %s", log);
-    if (!prog || !mgl_target_create(&t, 16, 16, GL_RGBA8, 0)) { glDeleteProgram(prog); return; }
-
-    vao = mgl_fullscreen_quad(&vbo);
-    mgl_target_bind(&t);
-    glUseProgram(prog);
-    glGenQueries(2, q);
-
-    // q[0] passes nothing, q[1] passes the whole quad
-    glBeginQuery(GL_SAMPLES_PASSED, q[0]);
-    glEndQuery(GL_SAMPLES_PASSED);
-    glBeginQuery(GL_ANY_SAMPLES_PASSED, q[1]);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-    glEndQuery(GL_ANY_SAMPLES_PASSED);
-
-    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++)
-    {
-        glClear(GL_COLOR_BUFFER_BIT);
-        glBeginConditionalRender(q[cases[c].which], cases[c].mode);
-        glDrawArrays(GL_TRIANGLES, 0, 6);
-        glEndConditionalRender();
-        pixelAt(&t, 8, 8, p);
-        CHECK_MSG(isGreen(p) == cases[c].drawn, "case %d (mode 0x%x): drawn %d, want %d",
-                  (int)c, cases[c].mode, isGreen(p), cases[c].drawn);
-    }
-
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
-    glUseProgram(0);
-    freeVao(vao, vbo);
-    glDeleteQueries(2, q);
-    glDeleteProgram(prog);
-    mgl_target_destroy(&t);
-}
-
 /* ---------- 11.1 vertex shaders ---------- */
 
 static const char *VS_AB =

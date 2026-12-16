@@ -1,0 +1,6 @@
+# Why known failures fail: a case-name glob, the spec section, and the cause.
+# tools/check_results.py --record copies the first matching line into the
+# expected-results files. Remove a line once its cases pass.
+#
+# glob	spec section	cause
+dEQP-GL45-ES3.*	GL 4.6 core 7.1, GLSL ES 3.00	#version 300 es shaders are refused in a desktop context

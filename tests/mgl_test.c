@@ -3,7 +3,7 @@
  * MGL
  *
  * Test runner. Usage:
- *   mgl_tests [--list] [--filter PAT] [--no-gpu] [--verbose] [--json FILE]
+ *   mgl_tests [--list] [--filter PAT] [--no-gpu] [--require-gpu] [--verbose] [--json FILE]
  */
 
 #include <mach-o/dyld.h>
@@ -284,7 +284,7 @@ static double now_ms(void)
 int main(int argc, char **argv)
 {
     const char *filter = NULL, *json_path = NULL;
-    int list_only = 0, allow_gpu = 1;
+    int list_only = 0, allow_gpu = 1, require_gpu = 0;
     unsigned shuffle_seed = 0;
     int do_shuffle = 0;
     int passed = 0, failed = 0, skipped = 0, total = 0;
@@ -297,6 +297,7 @@ int main(int argc, char **argv)
     {
         if      (!strcmp(argv[i], "--list"))    list_only = 1;
         else if (!strcmp(argv[i], "--no-gpu"))  allow_gpu = 0;
+        else if (!strcmp(argv[i], "--require-gpu")) require_gpu = 1;
         else if (!strcmp(argv[i], "--verbose")) g_verbose = 1;
         else if (!strcmp(argv[i], "--filter") && i + 1 < argc) filter = argv[++i];
         else if (!strcmp(argv[i], "--json")   && i + 1 < argc) json_path = argv[++i];
@@ -307,7 +308,7 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--help"))
         {
-            printf("usage: %s [--list] [--filter PAT[,PAT...]] [--no-gpu] [--verbose]\n"
+            printf("usage: %s [--list] [--filter PAT[,PAT...]] [--no-gpu] [--require-gpu] [--verbose]\n"
                    "          [--shuffle SEED] [--json FILE]\n", argv[0]);
             return 0;
         }
@@ -368,6 +369,13 @@ int main(int argc, char **argv)
     int gpu_ready = 0;
     if (allow_gpu)
         gpu_ready = mgl_harness_init();
+
+    // CI asks for this, so a machine without a GPU can't pass by skipping
+    if (require_gpu && !gpu_ready)
+    {
+        fprintf(stderr, "no GPU context, and --require-gpu was given\n");
+        return 1;
+    }
 
     t0 = now_ms();
 

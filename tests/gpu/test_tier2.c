@@ -8,6 +8,7 @@
 
 #include "mgl_test.h"
 #include "harness.h"
+#include <stdlib.h>
 #include <string.h>
 
 static const char *VS_IO =
@@ -1311,6 +1312,162 @@ GPU_TEST(spirv, program_parameteri_and_binary)
     CHECK_EQ_INT(v, GL_FALSE);
 
     glDeleteProgram(p);
+}
+
+// Built with glslang -G from:
+//   #version 450
+//   void main()
+//   {
+//       gl_Position = vec4(float(gl_VertexID & 1) * 2.0 - 1.0, float(gl_VertexID >> 1) * 2.0 - 1.0, 0.0, 1.0);
+//   }
+static const GLuint SPIRV_QUAD_VS[] = {
+    0x07230203, 0x00010000, 0x0008000b, 0x00000024, 0x00000000, 0x00020011,
+    0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+    0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0008000f, 0x00000000,
+    0x00000004, 0x6e69616d, 0x00000000, 0x0000000d, 0x00000011, 0x00000023,
+    0x00030003, 0x00000002, 0x000001c2, 0x00040005, 0x00000004, 0x6e69616d,
+    0x00000000, 0x00060005, 0x0000000b, 0x505f6c67, 0x65567265, 0x78657472,
+    0x00000000, 0x00060006, 0x0000000b, 0x00000000, 0x505f6c67, 0x7469736f,
+    0x006e6f69, 0x00070006, 0x0000000b, 0x00000001, 0x505f6c67, 0x746e696f,
+    0x657a6953, 0x00000000, 0x00070006, 0x0000000b, 0x00000002, 0x435f6c67,
+    0x4470696c, 0x61747369, 0x0065636e, 0x00070006, 0x0000000b, 0x00000003,
+    0x435f6c67, 0x446c6c75, 0x61747369, 0x0065636e, 0x00030005, 0x0000000d,
+    0x00000000, 0x00050005, 0x00000011, 0x565f6c67, 0x65747265, 0x00444978,
+    0x00060005, 0x00000023, 0x495f6c67, 0x6174736e, 0x4965636e, 0x00000044,
+    0x00030047, 0x0000000b, 0x00000002, 0x00050048, 0x0000000b, 0x00000000,
+    0x0000000b, 0x00000000, 0x00050048, 0x0000000b, 0x00000001, 0x0000000b,
+    0x00000001, 0x00050048, 0x0000000b, 0x00000002, 0x0000000b, 0x00000003,
+    0x00050048, 0x0000000b, 0x00000003, 0x0000000b, 0x00000004, 0x00040047,
+    0x00000011, 0x0000000b, 0x00000005, 0x00040047, 0x00000023, 0x0000000b,
+    0x00000006, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002,
+    0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006,
+    0x00000004, 0x00040015, 0x00000008, 0x00000020, 0x00000000, 0x0004002b,
+    0x00000008, 0x00000009, 0x00000001, 0x0004001c, 0x0000000a, 0x00000006,
+    0x00000009, 0x0006001e, 0x0000000b, 0x00000007, 0x00000006, 0x0000000a,
+    0x0000000a, 0x00040020, 0x0000000c, 0x00000003, 0x0000000b, 0x0004003b,
+    0x0000000c, 0x0000000d, 0x00000003, 0x00040015, 0x0000000e, 0x00000020,
+    0x00000001, 0x0004002b, 0x0000000e, 0x0000000f, 0x00000000, 0x00040020,
+    0x00000010, 0x00000001, 0x0000000e, 0x0004003b, 0x00000010, 0x00000011,
+    0x00000001, 0x0004002b, 0x0000000e, 0x00000013, 0x00000001, 0x0004002b,
+    0x00000006, 0x00000016, 0x40000000, 0x0004002b, 0x00000006, 0x00000018,
+    0x3f800000, 0x0004002b, 0x00000006, 0x0000001f, 0x00000000, 0x00040020,
+    0x00000021, 0x00000003, 0x00000007, 0x0004003b, 0x00000010, 0x00000023,
+    0x00000001, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
+    0x000200f8, 0x00000005, 0x0004003d, 0x0000000e, 0x00000012, 0x00000011,
+    0x000500c7, 0x0000000e, 0x00000014, 0x00000012, 0x00000013, 0x0004006f,
+    0x00000006, 0x00000015, 0x00000014, 0x00050085, 0x00000006, 0x00000017,
+    0x00000015, 0x00000016, 0x00050083, 0x00000006, 0x00000019, 0x00000017,
+    0x00000018, 0x0004003d, 0x0000000e, 0x0000001a, 0x00000011, 0x000500c3,
+    0x0000000e, 0x0000001b, 0x0000001a, 0x00000013, 0x0004006f, 0x00000006,
+    0x0000001c, 0x0000001b, 0x00050085, 0x00000006, 0x0000001d, 0x0000001c,
+    0x00000016, 0x00050083, 0x00000006, 0x0000001e, 0x0000001d, 0x00000018,
+    0x00070050, 0x00000007, 0x00000020, 0x00000019, 0x0000001e, 0x0000001f,
+    0x00000018, 0x00050041, 0x00000021, 0x00000022, 0x0000000d, 0x0000000f,
+    0x0003003e, 0x00000022, 0x00000020, 0x000100fd, 0x00010038
+};
+
+// Built with glslang -G from:
+//   #version 450
+//   layout(constant_id = 0) const float GREEN = 1.0;
+//   layout(location = 0) uniform vec4 tint;
+//   layout(location = 0) out vec4 colour;
+//   void main()
+//   {
+//       colour = vec4(tint.r, GREEN, 0.0, 1.0);
+//   }
+static const GLuint SPIRV_TINT_FS[] = {
+    0x07230203, 0x00010000, 0x0008000b, 0x00000015, 0x00000000, 0x00020011,
+    0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+    0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0006000f, 0x00000004,
+    0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x00030010, 0x00000004,
+    0x00000008, 0x00030003, 0x00000002, 0x000001c2, 0x00040005, 0x00000004,
+    0x6e69616d, 0x00000000, 0x00040005, 0x00000009, 0x6f6c6f63, 0x00007275,
+    0x00040005, 0x0000000b, 0x746e6974, 0x00000000, 0x00040005, 0x00000011,
+    0x45455247, 0x0000004e, 0x00040047, 0x00000009, 0x0000001e, 0x00000000,
+    0x00040047, 0x0000000b, 0x0000001e, 0x00000000, 0x00040047, 0x00000011,
+    0x00000001, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
+    0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007,
+    0x00000006, 0x00000004, 0x00040020, 0x00000008, 0x00000003, 0x00000007,
+    0x0004003b, 0x00000008, 0x00000009, 0x00000003, 0x00040020, 0x0000000a,
+    0x00000000, 0x00000007, 0x0004003b, 0x0000000a, 0x0000000b, 0x00000000,
+    0x00040015, 0x0000000c, 0x00000020, 0x00000000, 0x0004002b, 0x0000000c,
+    0x0000000d, 0x00000000, 0x00040020, 0x0000000e, 0x00000000, 0x00000006,
+    0x00040032, 0x00000006, 0x00000011, 0x3f800000, 0x0004002b, 0x00000006,
+    0x00000012, 0x00000000, 0x0004002b, 0x00000006, 0x00000013, 0x3f800000,
+    0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
+    0x00000005, 0x00050041, 0x0000000e, 0x0000000f, 0x0000000b, 0x0000000d,
+    0x0004003d, 0x00000006, 0x00000010, 0x0000000f, 0x00070050, 0x00000007,
+    0x00000014, 0x00000010, 0x00000011, 0x00000012, 0x00000013, 0x0003003e,
+    0x00000009, 0x00000014, 0x000100fd, 0x00010038
+};
+
+static GLuint spirvStage(GLenum type, const GLuint *code, GLsizei size, GLuint n_consts,
+                         const GLuint *ids, const GLuint *values)
+{
+    GLuint s = glCreateShader(type);
+    GLint ok = 0;
+
+    glShaderBinary(1, &s, GL_SHADER_BINARY_FORMAT_SPIR_V, code, size);
+    glSpecializeShader(s, "main", n_consts, ids, values);
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) { glDeleteShader(s); return 0; }
+    return s;
+}
+
+// GL 4.6 core 7.2.1, 7.6 and C.2: a program built from SPIR-V draws, takes a
+// uniform by its location, and a specialization constant changes the result
+GPU_TEST(spirv, a_spirv_program_draws_and_takes_a_specialization_constant)
+{
+    MGLTestTarget t;
+    const GLuint id = 0;
+    float quarter = 0.25f;
+    GLuint value;
+    GLuint vao;
+    unsigned char px[4];
+
+    memcpy(&value, &quarter, sizeof value);
+    if (!mgl_target_create(&t, 4, 4, GL_RGBA8, 0)) { CHECK(0); return; }
+    mgl_target_bind(&t);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+
+    for (int pass = 0; pass < 2; pass++) {
+        GLuint vs = spirvStage(GL_VERTEX_SHADER, SPIRV_QUAD_VS, sizeof SPIRV_QUAD_VS, 0, NULL, NULL);
+        GLuint fs = spirvStage(GL_FRAGMENT_SHADER, SPIRV_TINT_FS, sizeof SPIRV_TINT_FS,
+                               pass, &id, &value);
+        GLuint p = glCreateProgram();
+        GLint linked = 0;
+        unsigned char *rgba;
+
+        CHECK(vs != 0 && fs != 0);
+        glAttachShader(p, vs);
+        glAttachShader(p, fs);
+        glLinkProgram(p);
+        glGetProgramiv(p, GL_LINK_STATUS, &linked);
+        CHECK_EQ_INT(linked, GL_TRUE);
+
+        glUseProgram(p);
+        glUniform4f(0, 1.0f, 0.0f, 0.0f, 0.0f);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        rgba = mgl_read_rgba8(&t);
+        mgl_pixel_at(rgba, &t, 2, 2, px);
+        CHECK_EQ_INT(px[0], 255);
+        CHECK(abs(px[1] - (pass ? 64 : 255)) <= 1);
+        CHECK_EQ_INT(px[2], 0);
+        free(rgba);
+
+        glUseProgram(0);
+        glDeleteProgram(p);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+    }
+
+    glDeleteVertexArrays(1, &vao);
+    mgl_target_destroy(&t);
 }
 
 GPU_TEST(clear_buffer, integer_clears_validate)

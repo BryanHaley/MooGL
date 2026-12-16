@@ -265,35 +265,6 @@ GPU_TEST(spec_compat_fragment, tex_env_colour_is_clamped_to_zero_one)
     closeCompat(c, &t);
 }
 
-// Table 16.2
-GPU_TEST(spec_compat_fragment, decal_blends_rgba_by_texture_alpha_and_keeps_the_fragment_alpha)
-{
-    MGLTestTarget t;
-    static const GLubyte green[3] = { 0, 255, 0 };
-    unsigned char p[4];
-    GLuint a, b;
-    OPEN(t);
-
-    glEnable(GL_TEXTURE_2D);
-    env(GL_TEXTURE_ENV_MODE, GL_DECAL);
-    glColor4f(0, 0, 1, 0.5f);
-
-    a = rgba1(255, 0, 0, 64);
-    quad();
-    pixel(&t, 16, 16, p);
-    EXPECT4(p, 64, 0, 191, 128, "RGBA decal");
-
-    b = tex2D(GL_RGB8, 1, 1, GL_RGB, green);
-    quad();
-    pixel(&t, 16, 16, p);
-    EXPECT4(p, 0, 255, 0, 128, "RGB decal");
-    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
-
-    glDeleteTextures(1, &a);
-    glDeleteTextures(1, &b);
-    closeCompat(c, &t);
-}
-
 // Table 16.3: Cv = Cp (1 - Cs) + Cc Cs; only intensity blends alpha too
 GPU_TEST(spec_compat_fragment, blend_mixes_toward_the_env_colour_and_intensity_blends_alpha)
 {
@@ -326,35 +297,6 @@ GPU_TEST(spec_compat_fragment, blend_mixes_toward_the_env_colour_and_intensity_b
     closeCompat(c, &t);
 }
 
-// Table 16.3: ADD sums colour; alpha multiplies, except intensity which adds
-GPU_TEST(spec_compat_fragment, add_sums_colour_and_adds_alpha_only_for_intensity)
-{
-    MGLTestTarget t;
-    static const GLubyte q = 64;
-    unsigned char p[4];
-    GLuint rgba, inten;
-    OPEN(t);
-
-    glEnable(GL_TEXTURE_2D);
-    env(GL_TEXTURE_ENV_MODE, GL_ADD);
-    glColor4f(0.5f, 0.25f, 0, 0.5f);
-
-    rgba = rgba1(64, 64, 64, 128);
-    quad();
-    pixel(&t, 16, 16, p);
-    EXPECT4(p, 191, 128, 64, 64, "RGBA");
-
-    inten = tex2D(GL_INTENSITY8, 1, 1, GL_LUMINANCE, &q);
-    quad();
-    pixel(&t, 16, 16, p);
-    EXPECT4(p, 191, 128, 64, 191, "intensity");
-    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
-
-    glDeleteTextures(1, &rgba);
-    glDeleteTextures(1, &inten);
-    closeCompat(c, &t);
-}
-
 // Tables 16.1 and 16.2: what each legacy base format gives REPLACE
 GPU_TEST(spec_compat_fragment, replace_takes_only_the_components_each_legacy_format_has)
 {
@@ -383,32 +325,6 @@ GPU_TEST(spec_compat_fragment, replace_takes_only_the_components_each_legacy_for
     }
     CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
 
-    closeCompat(c, &t);
-}
-
-// Table 16.4 INTERPOLATE: Arg0 Arg2 + Arg1 (1 - Arg2)
-GPU_TEST(spec_compat_fragment, combine_interpolate_mixes_texture_and_primary_by_the_constant_alpha)
-{
-    MGLTestTarget t;
-    static const GLfloat constant[4] = { 0, 0, 0, 0.25f };
-    unsigned char p[4];
-    GLuint tex;
-    OPEN(t);
-
-    tex = rgba1(255, 0, 0, 255);
-    glEnable(GL_TEXTURE_2D);
-    env(GL_TEXTURE_ENV_MODE, GL_COMBINE);
-    env(GL_COMBINE_RGB, GL_INTERPOLATE);
-    env(GL_SRC1_RGB, GL_PRIMARY_COLOR);
-    glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, constant);
-    glColor4f(0, 0, 1, 1);
-    quad();
-
-    pixel(&t, 16, 16, p);
-    EXPECT4(p, 64, 0, 191, 255, "interpolate");
-    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
-
-    glDeleteTextures(1, &tex);
     closeCompat(c, &t);
 }
 

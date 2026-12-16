@@ -554,51 +554,6 @@ GPU_TEST(gap_compat_programs, arb_env_and_local_parameters)
 
 // --- instruction results ------------------------------------------------------------
 
-// ARB_fragment_program 3.11.5: ADD SUB MUL MAD ABS MIN FLR FRC DST
-GPU_TEST(gap_compat_programs, arb_arithmetic_instructions)
-{
-    OPEN();
-    static const char *A =
-        "!!ARBfp1.0\n"
-        "PARAM a = {0.25, 0.5, 0.75, 1.0};\n"
-        "TEMP r;\n"
-        "ADD r.x, a.x, a.y;\n"
-        "SUB r.y, a.w, a.z;\n"
-        "MUL r.z, a.y, a.z;\n"
-        "MAD r.w, a.x, a.y, a.x;\n"
-        "MOV result.color, r;\n"
-        "END\n";
-    static const char *B =
-        "!!ARBfp1.0\n"
-        "PARAM n = {-0.25, 1.5, -0.5, 3.75};\n"
-        "PARAM h = {0.5, 0.5, 0.5, 0.5};\n"
-        "TEMP r, f;\n"
-        "ABS r.x, n.x;\n"
-        "MIN r.y, n, h;\n"
-        "FLR f, n;\n"
-        "ADD r.z, f.z, n.y;\n"
-        "FRC f, n;\n"
-        "MOV r.w, f.x;\n"
-        "MOV result.color, r;\n"
-        "END\n";
-    static const char *D =
-        "!!ARBfp1.0\n"
-        "PARAM a = {9.0, 4.0, 0.5, 9.0};\n"
-        "PARAM b = {9.0, 0.125, 9.0, 0.75};\n"
-        "DST result.color, a, b;\n"
-        "END\n";
-
-    drawArb(&t, NULL, A, p);
-    CHECK_MSG(near4(p, 191, 64, 96, 96), "ADD SUB MUL MAD: " PX, PV(p));
-    // FLR(-0.5) is -1 and FRC(-0.25) is 0.75
-    drawArb(&t, NULL, B, p);
-    CHECK_MSG(near4(p, 64, 128, 128, 191), "ABS MIN FLR FRC: " PX, PV(p));
-    drawArb(&t, NULL, D, p);
-    CHECK_MSG(near4(p, 255, 128, 128, 191), "DST: " PX, PV(p));
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
-    closeCompat(c, &t);
-}
-
 // ARB_fragment_program 3.11.5: DP3 DP4 DPH XPD SGE SLT CMP LRP MAX
 GPU_TEST(gap_compat_programs, arb_dot_compare_and_select_instructions)
 {

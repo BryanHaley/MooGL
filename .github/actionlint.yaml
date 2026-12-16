@@ -1,0 +1,4 @@
+# The self-hosted Mac mini that runs the full test tier (full.yml)
+self-hosted-runner:
+  labels:
+    - mac-mini

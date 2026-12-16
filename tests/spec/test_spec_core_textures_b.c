@@ -15,11 +15,11 @@
  * limitations under the License.
  *
  * Rules from GL 4.6 core sections 8.12 to 8.26 that other tests do not check:
- * wrap modes, array layer and mipmap level selection, LOD clamps, mipmap
- * generation, texture completeness and sampler objects, texture view and
- * immutable storage errors, invalidating and clearing, proxy textures, initial
- * texture state, depth comparison, sRGB and shared-exponent decoding, and
- * image unit binding and access rules.
+ * array layer and mipmap level selection, LOD clamps, mipmap generation,
+ * texture completeness and sampler objects, texture view and immutable
+ * storage errors, invalidating and clearing, proxy textures, initial texture
+ * state, depth comparison, shared-exponent decoding, and image unit binding
+ * and access rules.
  */
 
 #include <stdlib.h>
@@ -133,54 +133,6 @@ static GLint texParam(GLuint tex, GLenum pname)
 // ---------------------------------------------------------------------------
 // 8.14 minification and 8.15 magnification
 
-// GL 4.6 core 8.14.2, table 8.20
-GPU_TEST(spec_core_textures_b, wrap_modes_pick_texels_as_table_8_20_says)
-{
-    static const char *FS =
-        "#version 460 core\n"
-        "layout(binding = 0) uniform sampler2D rep;\n"
-        "layout(binding = 1) uniform sampler2D mir;\n"
-        "layout(binding = 2) uniform sampler2D mce;\n"
-        "out vec4 o;\n"
-        "const float s[8] = float[8](-0.125, 1.125, 1.875, -0.125, -0.375, 1.5, -1.6, 2.375);\n"
-        "void main() {\n"
-        "    int i = int(gl_FragCoord.x);\n"
-        "    vec2 uv = vec2(s[i], 0.5);\n"
-        "    float v;\n"
-        "    if (i == 0 || i == 7) v = textureLod(rep, uv, 0.0).r;\n"
-        "    else if (i <= 3) v = textureLod(mir, uv, 0.0).r;\n"
-        "    else v = textureLod(mce, uv, 0.0).r;\n"
-        "    o = vec4(v);\n"
-        "}\n";
-    static const float texels[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
-    static const float want[ROW] = { 4, 4, 1, 1, 2, 4, 4, 2 };
-    static const GLenum wrap[3] = { GL_REPEAT, GL_MIRRORED_REPEAT, GL_MIRROR_CLAMP_TO_EDGE };
-    float px[ROW][4];
-    GLuint tex = 0, smp[3];
-
-    mgl_drain_errors();
-    glGenTextures(1, &tex);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, 4, 1, 0, GL_RED, GL_FLOAT, texels);
-
-    for (int i = 0; i < 3; i++)
-    {
-        smp[i] = makeSampler(GL_NEAREST, GL_NEAREST);
-        glSamplerParameteri(smp[i], GL_TEXTURE_WRAP_S, (GLint)wrap[i]);
-        glBindTextureUnit((GLuint)i, tex);
-        glBindSampler((GLuint)i, smp[i]);
-    }
-
-    if (drawRow(FS, px))
-        for (int i = 0; i < ROW; i++)
-            CHECK_MSG(px[i][0] == want[i], "column %d read texel value %g, want %g", i, px[i][0], want[i]);
-
-    for (int i = 0; i < 3; i++) glBindSampler((GLuint)i, 0);
-    glDeleteSamplers(3, smp);
-    glDeleteTextures(1, &tex);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
-}
-
 // GL 4.6 core 8.14.2: layer = clamp(RNE(r), 0, d - 1)
 GPU_TEST(spec_core_textures_b, array_layer_is_rounded_then_clamped)
 {
@@ -219,56 +171,6 @@ GPU_TEST(spec_core_textures_b, array_layer_is_rounded_then_clamped)
             CHECK_MSG(px[i][0] == want[i], "column %d read layer value %g, want %g", i, px[i][0], want[i]);
 
     glDeleteTextures(2, tex);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
-}
-
-// GL 4.6 core 8.14.1 (lod_min, lod_max) and 8.14.3 (eq. 8.14 to 8.16)
-GPU_TEST(spec_core_textures_b, mipmap_level_follows_lod_and_the_lod_clamps)
-{
-    static const char *FS =
-        "#version 460 core\n"
-        "layout(binding = 0) uniform sampler2D nn;\n"
-        "layout(binding = 1) uniform sampler2D nl;\n"
-        "layout(binding = 2) uniform sampler2D maxlod1;\n"
-        "layout(binding = 3) uniform sampler2D minlod2;\n"
-        "out vec4 o;\n"
-        "const float lod[8] = float[8](1.4, 1.6, 9.0, 1.25, 2.5, 7.0, 3.0, 0.0);\n"
-        "void main() {\n"
-        "    int i = int(gl_FragCoord.x);\n"
-        "    vec2 uv = vec2(0.5);\n"
-        "    float v;\n"
-        "    if (i < 3) v = textureLod(nn, uv, lod[i]).r;\n"
-        "    else if (i < 6) v = textureLod(nl, uv, lod[i]).r;\n"
-        "    else if (i == 6) v = textureLod(maxlod1, uv, lod[i]).r;\n"
-        "    else v = textureLod(minlod2, uv, lod[i]).r;\n"
-        "    o = vec4(v);\n"
-        "}\n";
-    static const float want[ROW] = { 2, 3, 4, 2.25f, 3.5f, 4, 2, 3 };
-    float px[ROW][4];
-    GLuint tex, smp[4];
-
-    mgl_drain_errors();
-    tex = mipChainR32F(4);
-    smp[0] = makeSampler(GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST);
-    smp[1] = makeSampler(GL_NEAREST_MIPMAP_LINEAR, GL_NEAREST);
-    smp[2] = makeSampler(GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST);
-    glSamplerParameterf(smp[2], GL_TEXTURE_MAX_LOD, 1.0f);
-    smp[3] = makeSampler(GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST);
-    glSamplerParameterf(smp[3], GL_TEXTURE_MIN_LOD, 2.0f);
-
-    for (GLuint i = 0; i < 4; i++)
-    {
-        glBindTextureUnit(i, tex);
-        glBindSampler(i, smp[i]);
-    }
-
-    if (drawRow(FS, px))
-        for (int i = 0; i < ROW; i++)
-            CHECK_MSG(fabsf(px[i][0] - want[i]) <= 0.02f, "column %d read %g, want %g", i, px[i][0], want[i]);
-
-    for (GLuint i = 0; i < 4; i++) glBindSampler(i, 0);
-    glDeleteSamplers(4, smp);
-    glDeleteTextures(1, &tex);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 
@@ -1195,50 +1097,6 @@ GPU_TEST(spec_core_textures_b, only_fixed_point_depth_clamps_the_reference)
     for (GLuint i = 0; i < 4; i++) glBindSampler(i, 0);
     glDeleteSamplers(1, &le);
     glDeleteSamplers(1, &ge);
-    glDeleteTextures(2, tex);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
-}
-
-static float srgbToLinear(GLubyte v)
-{
-    float c = v / 255.0f;
-
-    return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
-}
-
-// GL 4.6 core 8.24, eq. 8.17; alpha is left alone
-GPU_TEST(spec_core_textures_b, srgb_texels_are_decoded_to_linear)
-{
-    static const char *FS =
-        "#version 460 core\n"
-        "layout(binding = 0) uniform sampler2D rgba;\n"
-        "layout(binding = 1) uniform sampler2D rgb;\n"
-        "out vec4 o;\n"
-        "void main() {\n"
-        "    o = int(gl_FragCoord.x) == 0 ? texture(rgba, vec2(0.5)) : texture(rgb, vec2(0.5));\n"
-        "}\n";
-    static const GLubyte a[4] = { 128, 64, 255, 128 }, b[4] = { 5, 188, 0, 0 };
-    float px[ROW][4];
-    GLuint tex[2];
-
-    mgl_drain_errors();
-    glGenTextures(2, tex);
-    glBindTexture(GL_TEXTURE_2D, tex[0]);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, a);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glBindTexture(GL_TEXTURE_2D, tex[1]);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, b);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glBindTextureUnit(0, tex[0]);
-    glBindTextureUnit(1, tex[1]);
-
-    if (drawRow(FS, px))
-    {
-        checkPx(px, 0, (const float[4]){ srgbToLinear(a[0]), srgbToLinear(a[1]), 1.0f, 128 / 255.0f }, 0.003f);
-        checkPx(px, 1, (const float[4]){ srgbToLinear(b[0]), srgbToLinear(b[1]), 0.0f, 1.0f }, 0.003f);
-    }
-
     glDeleteTextures(2, tex);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }

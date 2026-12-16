@@ -476,7 +476,7 @@ $(test_exe): $(test_objs) $(mgl_lib) $(fsr2_lib) $(test_dir)/Info.plist
 	  -L$(build_dir) -lmoogl -lffx_fsr2_api $(if $(test_cpp_srcs),-lc++) -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/$(build_dir) \
 	  -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore
 
-# --- optional spec tests (tests/spec) ---
+# --- extended tests (tests/spec) ---
 # Checks derived from the GL 4.6 spec, kept out of `make test`. Run with `make spec-test`.
 spec_srcs := $(wildcard $(test_dir)/spec/*.c)
 spec_objs := $(patsubst $(test_dir)/%.c,$(test_build_dir)/%.o,$(spec_srcs))
@@ -496,6 +496,42 @@ spec-tests: $(spec_exe)
 
 spec-test: $(spec_exe)
 	$(spec_exe)
+
+# --- test tiers (tests/conformance/README.md) ---
+# test-fast: the core suite, normally and without the compatibility profile.
+# test-full: that plus the extended tests, the window tests and the CTS lists,
+# each checked against tests/conformance/expected.
+results_dir := tests/results
+nocompat_dir := $(build_dir)/nocompat
+expected_dir := tests/conformance/expected
+check_results = python3 tools/check_results.py $(if $(GITHUB_STEP_SUMMARY),--summary "$(GITHUB_STEP_SUMMARY)")
+CTS_SUITES := KHR-GL46 KHR-GL42-COMPAT KHR-Single-GL46 dEQP-GL45-ES3 dEQP-GL45-ES31
+
+test-fast: $(test_exe)
+	@mkdir -p $(results_dir)
+	$(test_exe) --require-gpu --json $(results_dir)/core.json
+	$(MAKE) build_dir=$(nocompat_dir) MGL_NO_COMPAT=1 tests
+	$(nocompat_dir)/mgl_tests --require-gpu --json $(results_dir)/core-nocompat.json
+
+# The runners exit 1 on any failure, known or not; the check decides
+spec-check: $(spec_exe)
+	@mkdir -p $(results_dir)
+	-$(spec_exe) --require-gpu --json $(results_dir)/spec.json > $(results_dir)/spec.log 2>&1
+	$(check_results) --name "extended tests" $(expected_dir)/spec.tsv $(results_dir)/spec.json
+	$(MAKE) build_dir=$(nocompat_dir) MGL_NO_COMPAT=1 spec-tests
+	-$(nocompat_dir)/mgl_spec_tests --require-gpu --json $(results_dir)/spec-nocompat.json > $(results_dir)/spec-nocompat.log 2>&1
+	$(check_results) --name "extended tests, no compatibility profile" $(expected_dir)/spec-nocompat.tsv $(results_dir)/spec-nocompat.json
+
+# make cts-check SUITE=dEQP-GL45-ES3 (one of CTS_SUITES)
+cts-check: $(mgl_lib)
+	-python3 tools/run_cts.py $(SUITE)
+	$(check_results) $(expected_dir)/$(SUITE).tsv $(results_dir)/$(SUITE).tsv
+
+test-full:
+	tools/test_full.sh
+
+cts-suites:
+	@echo $(CTS_SUITES)
 
 # --- headless frame benchmark (tests/bench) ---
 # A separate binary: the scenarios time game-shaped frames; see tests/bench/mgl_bench.c.
@@ -762,6 +798,6 @@ clean:
 	rm -f libmoogl.dylib
 	rm -f libglfw.dylib
 
-.PHONY: default test tests spec-test spec-tests bench bench-check cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
+.PHONY: default test tests spec-test spec-tests test-fast test-full spec-check cts-check cts-suites bench bench-check cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
 
 -include $(deps)

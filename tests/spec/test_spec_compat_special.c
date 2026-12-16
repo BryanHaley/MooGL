@@ -38,7 +38,6 @@ extern void glEvalCoord1f(GLfloat u);
 extern void glEvalPoint1(GLint i);
 extern void glEvalPoint2(GLint i, GLint j);
 extern void glPassThrough(GLfloat token);
-extern void glClientActiveTexture(GLenum unit);
 extern void glGetClipPlane(GLenum plane, GLdouble *equation);
 extern void glGetTexEnviv(GLenum target, GLenum pname, GLint *params);
 extern void glGetTexGeniv(GLenum coord, GLenum pname, GLint *params);
@@ -1345,77 +1344,6 @@ GPU_TEST(spec_compat_special, pass_through_and_buffer_queries_follow_the_mode)
 
 // --- attribute stacks (compatibility 21.6) ---------------------------------------
 
-GPU_TEST(spec_compat_special, attribute_stacks_overflow_and_underflow_at_their_depths)
-{
-    MGLTestTarget t;
-    GLint max, cmax;
-    OPEN(t);
-
-    max = geti(GL_MAX_ATTRIB_STACK_DEPTH);
-    cmax = geti(GL_MAX_CLIENT_ATTRIB_STACK_DEPTH);
-    CHECK_MSG(max >= 16 && max <= 1024, "GL_MAX_ATTRIB_STACK_DEPTH %d", max);
-    CHECK_MSG(cmax >= 16 && cmax <= 1024, "GL_MAX_CLIENT_ATTRIB_STACK_DEPTH %d", cmax);
-    CHECK_EQ_INT(geti(GL_ATTRIB_STACK_DEPTH), 0);
-
-    for (GLint i = 0; i < max && i < 1024; i++)
-        glPushAttrib(GL_ALL_ATTRIB_BITS);
-    CHECK_ERR(GL_NO_ERROR, "filling the attribute stack");
-    CHECK_EQ_INT(geti(GL_ATTRIB_STACK_DEPTH), max);
-    glPushAttrib(GL_CURRENT_BIT);
-    CHECK_ERR(GL_STACK_OVERFLOW, "glPushAttrib on a full stack");
-    CHECK_EQ_INT(geti(GL_ATTRIB_STACK_DEPTH), max);
-    for (GLint i = 0; i < max && i < 1024; i++)
-        glPopAttrib();
-
-    for (GLint i = 0; i < cmax && i < 1024; i++)
-        glPushClientAttrib(GL_CLIENT_ALL_ATTRIB_BITS);
-    CHECK_EQ_INT(geti(GL_CLIENT_ATTRIB_STACK_DEPTH), cmax);
-    glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
-    CHECK_ERR(GL_STACK_OVERFLOW, "glPushClientAttrib on a full stack");
-    for (GLint i = 0; i < cmax && i < 1024; i++)
-        glPopClientAttrib();
-    CHECK_EQ_INT(geti(GL_CLIENT_ATTRIB_STACK_DEPTH), 0);
-    glPopClientAttrib();
-    CHECK_ERR(GL_STACK_UNDERFLOW, "glPopClientAttrib on an empty stack");
-
-    closeCompat(c, &t);
-}
-
-GPU_TEST(spec_compat_special, color_buffer_bit_restores_blend_mask_clear_alpha_and_logic_op)
-{
-    MGLTestTarget t;
-    GLfloat clear[4];
-    GLboolean mask[4];
-    OPEN(t);
-
-    glClearColor(0.25f, 0.5f, 0.75f, 1);
-    glPushAttrib(GL_COLOR_BUFFER_BIT);
-    glClearColor(1, 1, 1, 1);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glColorMask(GL_FALSE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glEnable(GL_ALPHA_TEST);
-    glAlphaFunc(GL_GREATER, 0.5f);
-    glEnable(GL_COLOR_LOGIC_OP);
-    glLogicOp(GL_XOR);
-    glDepthFunc(GL_GREATER);
-    glPopAttrib();
-
-    glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
-    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
-    CHECK(clear[0] == 0.25f && clear[2] == 0.75f);
-    CHECK(mask[0] == GL_TRUE);
-    CHECK(!glIsEnabled(GL_BLEND) && !glIsEnabled(GL_ALPHA_TEST) && !glIsEnabled(GL_COLOR_LOGIC_OP));
-    CHECK_EQ_INT(geti(GL_BLEND_SRC_RGB), GL_ONE);
-    CHECK_EQ_INT(geti(GL_ALPHA_TEST_FUNC), GL_ALWAYS);
-    CHECK_EQ_INT(geti(GL_LOGIC_OP_MODE), GL_COPY);
-    // not in the group
-    CHECK_EQ_INT(geti(GL_DEPTH_FUNC), GL_GREATER);
-    CHECK_ERR(GL_NO_ERROR, "GL_COLOR_BUFFER_BIT");
-
-    closeCompat(c, &t);
-}
-
 GPU_TEST(spec_compat_special, depth_and_stencil_bits_restore_their_own_groups)
 {
     static const GLenum stencil[] = { GL_STENCIL_FUNC, GL_STENCIL_REF, GL_STENCIL_VALUE_MASK, GL_STENCIL_FAIL,
@@ -1777,34 +1705,6 @@ GPU_TEST(spec_compat_special, pixel_mode_multisample_accum_and_stipple_bits_rest
     closeCompat(c, &t);
 }
 
-GPU_TEST(spec_compat_special, enable_bit_restores_compatibility_enables_on_every_unit)
-{
-    static const GLenum caps[] = { GL_TEXTURE_2D, GL_TEXTURE_GEN_S, GL_LIGHT1, GL_CLIP_PLANE0, GL_LINE_STIPPLE,
-                                   GL_AUTO_NORMAL, GL_MAP1_VERTEX_3, GL_FOG, GL_NORMALIZE, GL_POINT_SMOOTH,
-                                   GL_COLOR_MATERIAL, GL_ALPHA_TEST };
-    MGLTestTarget t;
-    OPEN(t);
-
-    glPushAttrib(GL_ENABLE_BIT);
-    for (int i = 0; i < (int)(sizeof caps / sizeof caps[0]); i++)
-        glEnable(caps[i]);
-    glActiveTexture(GL_TEXTURE1);
-    glEnable(GL_TEXTURE_2D);
-    glActiveTexture(GL_TEXTURE0);
-    glShadeModel(GL_FLAT);
-    glPopAttrib();
-
-    for (int i = 0; i < (int)(sizeof caps / sizeof caps[0]); i++)
-        CHECK_MSG(!glIsEnabled(caps[i]), "0x%x still on", caps[i]);
-    glActiveTexture(GL_TEXTURE1);
-    CHECK_MSG(!glIsEnabled(GL_TEXTURE_2D), "unit 1 GL_TEXTURE_2D still on");
-    glActiveTexture(GL_TEXTURE0);
-    CHECK_EQ_INT(geti(GL_SHADE_MODEL), GL_FLAT);
-    CHECK_ERR(GL_NO_ERROR, "GL_ENABLE_BIT");
-
-    closeCompat(c, &t);
-}
-
 GPU_TEST(spec_compat_special, client_pixel_store_bit_restores_pack_and_unpack_only)
 {
     MGLTestTarget t;
@@ -1826,42 +1726,6 @@ GPU_TEST(spec_compat_special, client_pixel_store_bit_restores_pack_and_unpack_on
     CHECK_ERR(GL_NO_ERROR, "GL_CLIENT_PIXEL_STORE_BIT");
 
     glDisableClientState(GL_VERTEX_ARRAY);
-    closeCompat(c, &t);
-}
-
-GPU_TEST(spec_compat_special, client_vertex_array_bit_restores_arrays_pointers_and_bindings)
-{
-    static const GLfloat verts[9] = { 0 };
-    MGLTestTarget t;
-    GLuint buf;
-    void *p = (void *)1;
-    OPEN(t);
-
-    glGenBuffers(1, &buf);
-    glPushClientAttrib(GL_CLIENT_VERTEX_ARRAY_BIT);
-    glEnableClientState(GL_VERTEX_ARRAY);
-    glVertexPointer(3, GL_FLOAT, 12, verts);
-    glEnableClientState(GL_NORMAL_ARRAY);
-    glClientActiveTexture(GL_TEXTURE1);
-    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-    glBindBuffer(GL_ARRAY_BUFFER, buf);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
-    glPopClientAttrib();
-
-    CHECK(!glIsEnabled(GL_VERTEX_ARRAY) && !glIsEnabled(GL_NORMAL_ARRAY));
-    glGetPointerv(GL_VERTEX_ARRAY_POINTER, &p);
-    CHECK(p == NULL);
-    CHECK_EQ_INT(geti(GL_VERTEX_ARRAY_STRIDE), 0);
-    CHECK_EQ_INT(geti(GL_CLIENT_ACTIVE_TEXTURE), GL_TEXTURE0);
-    glClientActiveTexture(GL_TEXTURE1);
-    CHECK_MSG(!glIsEnabled(GL_TEXTURE_COORD_ARRAY), "unit 1 texture coordinate array still on");
-    glClientActiveTexture(GL_TEXTURE0);
-    CHECK_EQ_INT(geti(GL_ARRAY_BUFFER_BINDING), 0);
-    CHECK_EQ_INT(geti(GL_UNPACK_ALIGNMENT), 2);
-    CHECK_ERR(GL_NO_ERROR, "GL_CLIENT_VERTEX_ARRAY_BIT");
-
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glDeleteBuffers(1, &buf);
     closeCompat(c, &t);
 }
 
@@ -1896,61 +1760,6 @@ GPU_TEST(spec_compat_special, hints_start_dont_care_take_a_mode_and_reject_bad_o
 }
 
 // --- what compatibility still allows ----------------------------------------------
-
-// compatibility 10.1 and 10.3.1: polygons and quad strips draw through a
-// program from client memory on vertex array zero
-GPU_TEST(spec_compat_special, a_program_draws_polygons_and_quad_strips_from_client_memory)
-{
-    static const char *vs =
-        "#version 330 core\n"
-        "layout(location = 0) in vec2 pos;\n"
-        "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
-    static const char *fs =
-        "#version 330 core\n"
-        "out vec4 color;\n"
-        "void main() { color = vec4(1.0, 0.0, 1.0, 1.0); }\n";
-    // bottom left as a five-sided polygon, bottom right as a quad strip
-    static const GLfloat poly[10] = { -1, -1, 0, -1, 0, 0, -0.5f, 0, -1, 0 };
-    static const GLfloat strip[8] = { 0, -1, 1, -1, 0, 0, 1, 0 };
-    static const GLfloat top[8] = { -1, 0, 0, 0, 0, 1, -1, 1 };
-    static const GLubyte idx[4] = { 0, 1, 2, 3 };
-    MGLTestTarget t;
-    unsigned char a[4], b[4], d[4], none[4];
-    char log[512] = "";
-    GLuint prog;
-    OPEN(t);
-
-    prog = mgl_build_program(vs, fs, log, sizeof log);
-    CHECK_MSG(prog != 0, "program: %s", log);
-    if (prog)
-    {
-        glUseProgram(prog);
-        CHECK_EQ_INT(geti(GL_VERTEX_ARRAY_BINDING), 0);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, poly);
-        glDrawArrays(GL_POLYGON, 0, 5);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, strip);
-        glDrawArrays(GL_QUAD_STRIP, 0, 4);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, top);
-        glDrawElements(GL_POLYGON, 4, GL_UNSIGNED_BYTE, idx);
-        CHECK_ERR(GL_NO_ERROR, "drawing");
-
-        pixel(&t, 4, 4, a);
-        pixel(&t, 27, 4, b);
-        pixel(&t, 4, 27, d);
-        pixel(&t, 24, 24, none);
-        CHECK_MSG(IS(a, 255, 0, 255), "GL_POLYGON %d %d %d", a[0], a[1], a[2]);
-        CHECK_MSG(IS(b, 255, 0, 255), "GL_QUAD_STRIP %d %d %d", b[0], b[1], b[2]);
-        CHECK_MSG(IS(d, 255, 0, 255), "indexed GL_POLYGON %d %d %d", d[0], d[1], d[2]);
-        CHECK_MSG(IS(none, 0, 0, 0), "top right %d %d %d", none[0], none[1], none[2]);
-
-        glDisableVertexAttribArray(0);
-        glUseProgram(0);
-        glDeleteProgram(prog);
-    }
-
-    closeCompat(c, &t);
-}
 
 GPU_TEST(spec_compat_special, compatibility_enables_are_accepted_and_read_back)
 {

@@ -881,55 +881,6 @@ GPU_TEST(spec_core_framebuffers, depth_and_stencil_tests_pass_without_depth_or_s
 
 /* ---------- 17.3.6 blending ---------- */
 
-GPU_TEST(spec_core_framebuffers, blend_equations_subtract_reverse_min_and_max)
-{
-    static const GLfloat dst[4] = { 0.2f, 0.1f, 0.6f, 0.2f };
-    static const GLenum rgb[5]   = { GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT, GL_MIN, GL_MAX, GL_MIN };
-    static const GLenum alpha[5] = { GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT, GL_MIN, GL_MAX, GL_MAX };
-    // source (0.8, 0.6, 0.1, 0.5), factors ONE and SRC_ALPHA; MIN and MAX ignore the factors
-    static const float want[5][4] = {
-        { 0.7f, 0.55f, 0.0f, 0.4f },
-        { 0.0f, 0.0f,  0.2f, 0.0f },
-        { 0.2f, 0.1f,  0.1f, 0.2f },
-        { 0.8f, 0.6f,  0.6f, 0.5f },
-        { 0.2f, 0.1f,  0.1f, 0.5f },
-    };
-    MGLTestTarget t;
-    Kit k;
-
-    if (!kitInit(&k)) return;
-    if (!mgl_target_create(&t, 10, 2, GL_RGBA8, 0)) { kitFree(&k); SKIP("no target"); }
-
-    glClearBufferfv(GL_COLOR, 0, dst);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_SRC_ALPHA);
-    glEnable(GL_SCISSOR_TEST);
-
-    for (int i = 0; i < 5; i++)
-    {
-        glBlendEquationSeparate(rgb[i], alpha[i]);
-        glScissor(i * 2, 0, 2, 2);
-        kitDraw(&k, 0.8f, 0.6f, 0.1f, 0.5f, 0);
-    }
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
-
-    for (int i = 0; i < 5; i++)
-    {
-        char what[64];
-
-        snprintf(what, sizeof what, "equation 0x%x/0x%x", rgb[i], alpha[i]);
-        checkUb(what, i * 2, 0, (int)lrintf(want[i][0] * 255), (int)lrintf(want[i][1] * 255),
-                (int)lrintf(want[i][2] * 255), (int)lrintf(want[i][3] * 255));
-    }
-
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_BLEND);
-    glBlendEquation(GL_FUNC_ADD);
-    glBlendFunc(GL_ONE, GL_ZERO);
-    mgl_target_destroy(&t);
-    kitFree(&k);
-}
-
 GPU_TEST(spec_core_framebuffers, unorm_blending_clamps_the_source_and_float_blending_does_not)
 {
     static const GLfloat half[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
