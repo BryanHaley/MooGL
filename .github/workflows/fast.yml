@@ -22,8 +22,38 @@ jobs:
 
       - uses: actions/checkout@v7
 
+      - name: Fetch the dependencies
+        run: tools/build_deps.sh --fetch-only
+
+      # the dependency builds, keyed on the submodule commits
+      - name: Find the dependency cache key
+        id: deps
+        run: echo "key=deps-${{ runner.os }}-$(git ls-tree HEAD submodules tools/build_deps.sh | shasum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the dependency builds
+        id: restore
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            submodules/SPIRV-Tools/build
+            submodules/SPIRV-Cross/build
+            submodules/glslang/build
+            submodules/glfw/build
+          key: ${{ steps.deps.outputs.key }}
+
       - name: Build the dependencies
         run: tools/build_deps.sh
+
+      - name: Save the dependency builds
+        if: ${{ steps.restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            submodules/SPIRV-Tools/build
+            submodules/SPIRV-Cross/build
+            submodules/glslang/build
+            submodules/glfw/build
+          key: ${{ steps.deps.outputs.key }}
 
       - name: Fetch glm, which only the tests use
         run: git submodule update --init submodules/glm
