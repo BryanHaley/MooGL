@@ -92,7 +92,7 @@ This file maps the GL 4.6 core spec, and the compatibility features MooGL suppor
 | A Invariance | tessellator (unit), golden_frame, compat_coverage (depth_prepass_then_equal_additive_passes_with_masks) | ES31 tessellation.invariance, tessellation.common_edge | basic: the multi-pass check needs a compatibility context; no `invariant` output check |
 | C SPIR-V environment | spirv (a_spirv_program_draws_and_takes_a_specialization_constant) | KHR gl_spirv, spirv_extensions | basic: one program, one constant |
 | D Compressed formats | texture_compressed (RGTC, BPTC, S3TC, ASTC), core_advanced (rgtc_blocks_decode_and_gather_in_block_order) | spec_core_textures_a (a_bptc_block_decodes_to_its_endpoint) | basic: ETC2 and EAC are never sampled |
-| Extensions beyond core | bindless, sparse_texture, subgroups, fragment_interlock | mesh_shader (Metal on the hosted runner's virtual GPU crashes on mesh draws); KHR sparse_texture_tests, sparse_texture2_tests, sparse_texture_clamp_tests, fragment_shading_rate, shader_ballot_tests, shader_group_vote; Single meshShader.*, subgroups.* | basic |
+| Extensions beyond core | bindless, subgroups, fragment_interlock | mesh_shader (Metal on the hosted runner's virtual GPU crashes on mesh draws); sparse_texture (the virtual GPU has no sparse pages); KHR sparse_texture_tests, sparse_texture2_tests, sparse_texture_clamp_tests, fragment_shading_rate, shader_ballot_tests, shader_group_vote; Single meshShader.*, subgroups.* | basic |
 
 ## Compatibility profile
 

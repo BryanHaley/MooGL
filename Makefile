@@ -465,7 +465,7 @@ $(test_build_dir)/%.o: $(test_dir)/%.cpp | $(generated)
 	@mkdir -p $(dir $@)
 	$(CXX) -MMD $(filter-out -std=c11,$(TEST_CFLAGS)) -std=c++17 -Isubmodules/glm -c $< -o $@
 
-$(test_build_dir)/gpu/test_fsr2.o: TEST_CFLAGS += -DFFX_GCC -I$(fsr2_api_dir)
+$(test_build_dir)/gpu/test_fsr2.o $(test_build_dir)/spec/test_fsr2.o: TEST_CFLAGS += -DFFX_GCC -I$(fsr2_api_dir)
 
 # The bundle id gives the suite a Metal shader cache of its own. Without one it
 # shares the cache of every program that has none, which grows past a gigabyte
@@ -485,11 +485,11 @@ deps += $(spec_objs:.o=.d)
 $(spec_objs): $(flags_stamp)
 $(spec_objs): TEST_CFLAGS += -I$(test_dir)/gpu
 
-$(spec_exe): $(spec_objs) $(test_build_dir)/mgl_test.o $(test_build_dir)/harness.o $(mgl_lib) $(test_dir)/Info.plist
+$(spec_exe): $(spec_objs) $(test_build_dir)/mgl_test.o $(test_build_dir)/harness.o $(mgl_lib) $(fsr2_lib) $(test_dir)/Info.plist
 	@mkdir -p $(dir $@)
 	$(CC) -arch $(shell uname -m) -o $@ $(spec_objs) $(test_build_dir)/mgl_test.o $(test_build_dir)/harness.o \
 	  -Wl,-sectcreate,__TEXT,__info_plist,$(test_dir)/Info.plist \
-	  -L$(build_dir) -lmoogl -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/$(build_dir) \
+	  -L$(build_dir) -lmoogl -lffx_fsr2_api -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/$(build_dir) \
 	  -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore
 
 spec-tests: $(spec_exe)
