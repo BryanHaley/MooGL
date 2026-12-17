@@ -31,6 +31,10 @@ jobs:
       - name: Run the fast tier
         run: make -j"$(sysctl -n hw.ncpu)" test-fast
 
+      - name: Copy crash reports
+        if: ${{ failure() }}
+        run: cp ~/Library/Logs/DiagnosticReports/mgl_tests* tests/results/ 2>/dev/null || true
+
       - name: Keep the results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7

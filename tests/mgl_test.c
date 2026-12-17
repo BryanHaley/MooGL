@@ -385,10 +385,14 @@ int main(int argc, char **argv)
 
     {
         const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
+        static char alt[64 * 1024];
+        stack_t ss = { .ss_sp = alt, .ss_size = sizeof alt };
         struct sigaction sa = { 0 };
 
+        // its own stack, so it still runs after a stack overflow
+        sigaltstack(&ss, NULL);
         sa.sa_sigaction = on_crash;
-        sa.sa_flags = SA_SIGINFO;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
         for (int i = 0; i < 5; i++)
             sigaction(sigs[i], &sa, NULL);
     }
