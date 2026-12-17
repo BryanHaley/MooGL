@@ -25,7 +25,6 @@
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
 #import <AppKit/AppKit.h>
-#import <ImageIO/ImageIO.h>
 #import <OpenGL/gl.h>
 #include <dlfcn.h>
 
@@ -65,32 +64,31 @@ static NSWindow *window(NSRect frame)
     return w;
 }
 
-// the middle pixel of a window as it is on screen, BGRA
+static int captureFailed = 0;
+
+// The middle pixel of a window as it is on screen, BGRA. A program may capture
+// its own windows without Screen Recording permission. Looked up at run time
+// because the SDK no longer declares it.
 static uint32_t centrePixel(NSWindow *w)
 {
-    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                      [NSString stringWithFormat: @"moogl_dropin_%d.png", getpid()]];
-    NSString *cmd = [NSString stringWithFormat: @"screencapture -x -o -l%ld '%@'", (long)[w windowNumber], path];
+    typedef CGImageRef (*CreateImage)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
+    CreateImage create = (CreateImage)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
+    CGImageRef img = create ? create(CGRectNull, kCGWindowListOptionIncludingWindow,
+                                     (CGWindowID)[w windowNumber], kCGWindowImageBoundsIgnoreFraming) : NULL;
     uint32_t pixel = 0;
 
-    if (system([cmd UTF8String]) != 0)
-        return 0;
-
-    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath: path], NULL);
-    CGImageRef img = src ? CGImageSourceCreateImageAtIndex(src, 0, NULL) : NULL;
-
-    if (img)
+    if (!img)
     {
-        size_t width = CGImageGetWidth(img), height = CGImageGetHeight(img);
-        CGContextRef cg = CGBitmapContextCreate(&pixel, 1, 1, 8, 4, CGImageGetColorSpace(img),
-                                                kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-        CGContextDrawImage(cg, CGRectMake(-(CGFloat)(width / 2), -(CGFloat)(height / 2), width, height), img);
-        CGContextRelease(cg);
-        CGImageRelease(img);
+        captureFailed = 1;
+        return 0;
     }
-    if (src)
-        CFRelease(src);
-    unlink([path fileSystemRepresentation]);
+
+    size_t width = CGImageGetWidth(img), height = CGImageGetHeight(img);
+    CGContextRef cg = CGBitmapContextCreate(&pixel, 1, 1, 8, 4, CGImageGetColorSpace(img),
+                                            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGContextDrawImage(cg, CGRectMake(-(CGFloat)(width / 2), -(CGFloat)(height / 2), width, height), img);
+    CGContextRelease(cg);
+    CGImageRelease(img);
     return pixel;
 }
 
@@ -111,9 +109,13 @@ static void check(NSWindow *w1, NSWindow *w2, NSWindow *w3)
 {
     uint32_t p1 = centrePixel(w1), p2 = centrePixel(w2), p3 = centrePixel(w3);
 
-    CHECK((p1 & 0xffffff) == 0xff0000, "NSOpenGLView shows %06x, not red", p1 & 0xffffff);
-    CHECK((p2 & 0xffffff) == 0x00ff00, "setView: view shows %06x, not green", p2 & 0xffffff);
-    CHECK((p3 & 0xffffff) == 0x0000ff, "single buffered view shows %06x after glFlush, not blue", p3 & 0xffffff);
+    CHECK(!captureFailed, "could not capture the test's own windows");
+    if (!captureFailed)
+    {
+        CHECK((p1 & 0xffffff) == 0xff0000, "NSOpenGLView shows %06x, not red", p1 & 0xffffff);
+        CHECK((p2 & 0xffffff) == 0x00ff00, "setView: view shows %06x, not green", p2 & 0xffffff);
+        CHECK((p3 & 0xffffff) == 0x0000ff, "single buffered view shows %06x after glFlush, not blue", p3 & 0xffffff);
+    }
 
     // SDL finds GL this way; it must get MooGL's functions
     void *gl = dlopen("/System/Library/Frameworks/OpenGL.framework/Libraries/libGL.dylib", RTLD_LAZY);

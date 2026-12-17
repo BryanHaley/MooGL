@@ -1282,3 +1282,57 @@ GPU_TEST(mesh_shader, a_write_into_a_block_a_pending_mesh_draw_reads_is_staged)
     glDeleteProgram(prog);
     mgl_target_destroy(&t);
 }
+
+// Under FRONT_AND_BACK a mesh draw blends into each window buffer on its own
+GPU_TEST(mesh_shader, a_draw_under_front_and_back_writes_both_window_buffers)
+{
+    static const char *ms =
+        "#version 460\n#extension GL_EXT_mesh_shader : require\nlayout(local_size_x = 1) in;\n"
+        "layout(triangles, max_vertices = 3, max_primitives = 1) out;\n"
+        "void main() { SetMeshOutputsEXT(3u, 1u);\n"
+        "  gl_MeshVerticesEXT[0].gl_Position = vec4(-1.0, -1.0, 0.0, 1.0);\n"
+        "  gl_MeshVerticesEXT[1].gl_Position = vec4(3.0, -1.0, 0.0, 1.0);\n"
+        "  gl_MeshVerticesEXT[2].gl_Position = vec4(-1.0, 3.0, 0.0, 1.0);\n"
+        "  gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0u, 1u, 2u); }\n";
+    static const char *green =
+        "#version 460\nlayout(location = 0) out vec4 o;\nvoid main() { o = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    void (*draw)(GLuint, GLuint, GLuint) = (void (*)(GLuint, GLuint, GLuint))dlsym(RTLD_DEFAULT, "glDrawMeshTasksEXT");
+    GLubyte front[4] = { 0 }, back[4] = { 0 };
+    char log[4096];
+    GLuint prog = linkMesh(NULL, ms, green, log, sizeof log);
+
+    CHECK_MSG(prog != 0, "mesh program did not link: %s", log);
+    CHECK(draw != NULL);
+    if (!prog || !draw)
+        return;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 8, 8);
+    glDrawBuffer(GL_FRONT);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawBuffer(GL_BACK);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glDrawBuffer(GL_FRONT_AND_BACK);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    glUseProgram(prog);
+    draw(1, 1, 1);
+    glDisable(GL_BLEND);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glReadBuffer(GL_FRONT);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, front);
+    glReadBuffer(GL_BACK);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, back);
+    CHECK_MSG(front[0] > 250 && front[1] > 250 && front[2] < 5 && back[0] < 5 && back[1] > 250 && back[2] > 250,
+              "FRONT %u,%u,%u (want yellow), BACK %u,%u,%u (want cyan)",
+              front[0], front[1], front[2], back[0], back[1], back[2]);
+
+    glDrawBuffer(GL_BACK);
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glClearColor(0, 0, 0, 0);
+}

@@ -10,7 +10,6 @@
 #include "harness.h"
 #include "MGLContext.h"
 
-#include <dlfcn.h>
 #include <locale.h>
 #include <mach-o/dyld.h>
 #include <spawn.h>
@@ -3390,10 +3389,6 @@ GPU_TEST(framebuffer, reads_from_the_window_follow_glreadbuffer)
 // Each buffer is blended against its own contents under the same write mask
 // (GL 4.6 17.4.1, 17.3.6), whatever stages the program has.
 
-#ifndef GL_MESH_SHADER_EXT
-#define GL_MESH_SHADER_EXT 0x9559
-#endif
-
 static const char *both_vs =
     "#version 450 core\nlayout(location = 0) in vec2 p;\n"
     "out gl_PerVertex { vec4 gl_Position; };\n"
@@ -3438,7 +3433,7 @@ static GLuint both_link(const GLenum *types, const char **srcs, int count)
     return ok ? prog : 0;
 }
 
-typedef enum { BOTH_TRIANGLES, BOTH_PATCHES, BOTH_MESH } BothDraw;
+typedef enum { BOTH_TRIANGLES, BOTH_PATCHES } BothDraw;
 
 static void both_draw(BothDraw how)
 {
@@ -3446,15 +3441,6 @@ static void both_draw(BothDraw how)
     {
         glPatchParameteri(GL_PATCH_VERTICES, 3);
         glDrawArrays(GL_PATCHES, 0, 6);
-    }
-    else if (how == BOTH_MESH)
-    {
-        void (*draw)(GLuint, GLuint, GLuint) =
-            (void (*)(GLuint, GLuint, GLuint))dlsym(RTLD_DEFAULT, "glDrawMeshTasksEXT");
-
-        CHECK(draw != NULL);
-        if (draw)
-            draw(1, 1, 1);
     }
     else
         glDrawArrays(GL_TRIANGLES, 0, 6);
@@ -3585,30 +3571,6 @@ GPU_TEST(framebuffer, front_and_back_draws_write_both_window_buffers)
         {
             glUseProgram(prog);
             both_buffers_check("tessellating", prog, BOTH_PATCHES);
-            glUseProgram(0);
-            glDeleteProgram(prog);
-        }
-    }
-
-    // a mesh stage
-    {
-        static const char *ms =
-            "#version 460\n#extension GL_EXT_mesh_shader : require\nlayout(local_size_x = 1) in;\n"
-            "layout(triangles, max_vertices = 3, max_primitives = 1) out;\n"
-            "void main() { SetMeshOutputsEXT(3u, 1u);\n"
-            "  gl_MeshVerticesEXT[0].gl_Position = vec4(-1.0, -1.0, 0.0, 1.0);\n"
-            "  gl_MeshVerticesEXT[1].gl_Position = vec4(3.0, -1.0, 0.0, 1.0);\n"
-            "  gl_MeshVerticesEXT[2].gl_Position = vec4(-1.0, 3.0, 0.0, 1.0);\n"
-            "  gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0u, 1u, 2u); }\n";
-        static const char *mfs =
-            "#version 460\nuniform vec4 colour;\nlayout(location = 0) out vec4 o;\nvoid main() { o = colour; }\n";
-        const GLenum t[] = { GL_MESH_SHADER_EXT, GL_FRAGMENT_SHADER };
-        const char *s[] = { ms, mfs };
-
-        if ((prog = both_link(t, s, 2)))
-        {
-            glUseProgram(prog);
-            both_buffers_check("a mesh stage", prog, BOTH_MESH);
             glUseProgram(0);
             glDeleteProgram(prog);
         }
