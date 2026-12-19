@@ -585,8 +585,9 @@ void bufferStorage(GLMContext ctx, Buffer *ptr, GLenum target, GLuint index, GLs
     ptr->size = size;
     if (usage == 0)
     {
+        // GL 4.6 table 6.3
         ptr->immutable_storage = BUFFER_IMMUTABLE_STORAGE_FLAG;
-        ptr->usage = usage;
+        ptr->usage = GL_DYNAMIC_DRAW;
     }
     else
     {
@@ -1208,7 +1209,7 @@ void mglBusyNoteDraw(GLMContext ctx, const MGLDrawUse *u)
     }
 
     // vertex buffers
-    for (GLuint b = 0; b < MAX_BINDABLE_BUFFERS; b++)
+    for (GLuint b = 0; b < MAX_ATTRIBS; b++)
     {
         const BufferBinding *bind = &vao->bindings[b];
         Buffer *buf = bind->buffer;
@@ -1716,12 +1717,15 @@ void mglDeleteBuffers(GLMContext ctx, GLsizei n, const GLuint *buffers)
                     STATE(buffers[t]) = NULL;
             }
 
+            if (STATE(element_array_no_vao) == ptr)
+                STATE(element_array_no_vao) = NULL;
+
             // whether a binding the next draw reads lost the buffer
             bool unbound = false;
 
             if (VAO())
             {
-                for(int a=0; a<MAX_BINDABLE_BUFFERS; a++)
+                for(int a=0; a<MAX_ATTRIBS; a++)
                 {
                     if (VAO_STATE(bindings[a]).buffer == ptr)
                     {
@@ -1747,6 +1751,12 @@ void mglDeleteBuffers(GLMContext ctx, GLsizei n, const GLuint *buffers)
                     }
                 }
             }
+
+            // the bound feedback object's own bindings are this context's too
+            if (ctx->state.transform_feedback)
+                for (int i = 0; i < MAX_TF_BUFFERS; i++)
+                    if (ctx->state.transform_feedback->buffers[i].buf == ptr)
+                        bzero(&ctx->state.transform_feedback->buffers[i], sizeof(BufferBaseTarget));
 
             // the per-stage maps hand these straight to Metal on the next draw,
             // so a deleted buffer left in one is bound after it is freed
@@ -1802,6 +1812,21 @@ GLboolean mglIsBuffer(GLMContext ctx, GLuint buffer)
     return GL_FALSE;
 }
 
+// core GL binds only names from glGenBuffers (GL 4.6 core 6.1);
+// compatibility and ES bind any name
+static bool bufferNameBinds(GLMContext ctx, GLuint buffer)
+{
+    bool any_name = false;
+#ifdef MGL_COMPAT_CONTEXTS
+    any_name = ctx->compat != NULL;
+#endif
+#ifdef MGL_OGL_ES
+    any_name = any_name || ctx->es != NULL;
+#endif
+    return any_name || isBuffer(ctx, buffer) ||
+           (buffer < SHARED(buffer_table.current_name) && !isFreeName(&SHARED(buffer_table), buffer));
+}
+
 void mglBindBuffer(GLMContext ctx, GLenum target, GLuint buffer)
 {
     GLint index;
@@ -1812,18 +1837,7 @@ void mglBindBuffer(GLMContext ctx, GLenum target, GLuint buffer)
 
     if (buffer)
     {
-        // core GL binds only names from glGenBuffers (GL 4.6 core 6.1);
-        // compatibility and ES bind any name
-        bool any_name = false;
-#ifdef MGL_COMPAT_CONTEXTS
-        any_name = ctx->compat != NULL;
-#endif
-#ifdef MGL_OGL_ES
-        any_name = any_name || ctx->es != NULL;
-#endif
-        ERROR_CHECK_RETURN(any_name || isBuffer(ctx, buffer) ||
-                           (buffer < SHARED(buffer_table.current_name) && !isFreeName(&SHARED(buffer_table), buffer)),
-                           GL_INVALID_OPERATION);
+        ERROR_CHECK_RETURN(bufferNameBinds(ctx, buffer), GL_INVALID_OPERATION);
 
         ptr = getBuffer(ctx, target, buffer);
         ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
@@ -1842,6 +1856,9 @@ void mglBindBuffer(GLMContext ctx, GLenum target, GLuint buffer)
     }
 
     // the element array binding belongs to the VAO, not the context
+    if (target == GL_ELEMENT_ARRAY_BUFFER && !VAO())
+        STATE(element_array_no_vao) = ptr;
+
     if (target == GL_ELEMENT_ARRAY_BUFFER && VAO())
     {
         if (VAO()->element_array.buffer != ptr)
@@ -1933,8 +1950,8 @@ void mglBindBufferBase(GLMContext ctx, GLenum target, GLuint index, GLuint buffe
 
     if (buffer)
     {
-        // "Buffer objects may be created and bound to indexed targets": a name
-        // straight out of glGenBuffers is fine here, and getBuffer makes it real.
+        // a name straight out of glGenBuffers is fine here, and getBuffer makes it real
+        ERROR_CHECK_RETURN(bufferNameBinds(ctx, buffer), GL_INVALID_OPERATION);
         ptr = getBuffer(ctx, target, buffer);
         ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
 
@@ -1982,6 +1999,9 @@ void mglBindBuffersBase(GLMContext ctx, GLenum target, GLuint first, GLsizei cou
     ERROR_CHECK_RETURN(count >= 0, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(checkBindBuffersSpan(ctx, target, first, count), GL_INVALID_OPERATION);
 
+    // the general binding for target stays as it is
+    Buffer *general = STATE(buffers[bufferIndexFromTarget(ctx, target)]);
+
     for (GLsizei i = 0; i < count; i++)
     {
         // a bad name is an error for its own binding only; the rest still bind
@@ -1994,6 +2014,7 @@ void mglBindBuffersBase(GLMContext ctx, GLenum target, GLuint first, GLsizei cou
         // a null array unbinds the whole span
         mglBindBufferBase(ctx, target, first + i, buffers ? buffers[i] : 0);
     }
+    STATE(buffers[bufferIndexFromTarget(ctx, target)]) = general;
 }
 
 void mglBindBufferRange(GLMContext ctx, GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size)
@@ -2054,6 +2075,7 @@ void mglBindBufferRange(GLMContext ctx, GLenum target, GLuint index, GLuint buff
         ERROR_CHECK_RETURN(align <= 1 || (offset % align) == 0, GL_INVALID_VALUE);
     }
 
+    ERROR_CHECK_RETURN(bufferNameBinds(ctx, buffer), GL_INVALID_OPERATION);
     ptr = getBuffer(ctx, target, buffer);
     ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
 
@@ -2183,6 +2205,8 @@ kern_return_t initBufferData(GLMContext ctx, Buffer *ptr, GLsizeiptr size, const
     return err;
 }
 
+GLboolean mglUnmapNamedBuffer(GLMContext ctx, GLuint buffer);
+
 void mglBufferData(GLMContext ctx, GLenum target, GLsizeiptr size, const void *data, GLenum usage)
 {
     GLuint index;
@@ -2206,15 +2230,10 @@ void mglBufferData(GLMContext ctx, GLenum target, GLsizeiptr size, const void *d
     // some apps call this with nothing bound; it still does nothing, but says so
     ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
 
-    // buffer was created via buffer storage call for immutable storage
-    if (ptr->immutable_storage)
-    {
-        // ERROR_RETURN(GL_INVALID_OPERATION);
-        // return;
-        // Workaround: Allow re-allocation even if immutable, to support guests that violate spec
-        // MGL_ERR("MGL WARNING: glBufferData called on immutable buffer %d\n", ptr->name);
-    }
+    ERROR_CHECK_RETURN(!ptr->immutable_storage, GL_INVALID_OPERATION);
 
+    if (ptr->mapped)
+        mglUnmapNamedBuffer(ctx, ptr->name);
     initBufferData(ctx, ptr, size, data, false);
 
     // init fields local to buffer data
@@ -2247,6 +2266,8 @@ void mglNamedBufferData(GLMContext ctx, GLuint buffer, GLsizeiptr size, const vo
         ERROR_RETURN(GL_INVALID_OPERATION);
     }
 
+    if (ptr->mapped)
+        mglUnmapNamedBuffer(ctx, ptr->name);
     initBufferData(ctx, ptr, size, data,false);
 
     // init fields local to buffer data
@@ -2639,10 +2660,8 @@ void mglClearBufferData(GLMContext ctx, GLenum target, GLenum internalformat, GL
     index = bufferIndexFromTarget(ctx, target);
     ptr = STATE(buffers[index]);
 
-    if (ptr == NULL)
-    {
-        ERROR_RETURN(GL_INVALID_OPERATION);
-    }
+    // GL 4.6 6.2.1: zero bound is INVALID_VALUE here
+    ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
 
     clearBufferData(ctx, ptr, internalformat, 0, ptr->size, format, type, data);
 }
@@ -2658,10 +2677,8 @@ void mglClearBufferSubData(GLMContext ctx, GLenum target, GLenum internalformat,
     index = bufferIndexFromTarget(ctx, target);
     ptr = STATE(buffers[index]);
 
-    if (ptr == NULL)
-    {
-        ERROR_RETURN(GL_INVALID_OPERATION);
-    }
+    // GL 4.6 6.2.1: zero bound is INVALID_VALUE here
+    ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
 
     clearBufferData(ctx, ptr, internalformat, offset, size, format, type, data);
 }
@@ -2815,6 +2832,9 @@ void *mglMapNamedBuffer(GLMContext ctx, GLuint buffer, GLenum access)
 static void noteMappedWrite(GLMContext ctx, Buffer *ptr)
 {
     mglBufferContentsChanged(ctx, ptr);
+    // bytes already sent for a draw are stale now
+    if (ptr->access_flags & GL_MAP_WRITE_BIT)
+        ptr->data.dirty_bits |= DIRTY_BUFFER_DATA;
 }
 
 GLboolean mglUnmapBuffer(GLMContext ctx, GLenum target)
@@ -3085,6 +3105,9 @@ void mglBindBuffersRange(GLMContext ctx, GLenum target, GLuint first, GLsizei co
     ERROR_CHECK_RETURN(count >= 0, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(checkBindBuffersSpan(ctx, target, first, count), GL_INVALID_OPERATION);
 
+    // the general binding for target stays as it is
+    Buffer *general = STATE(buffers[bufferIndexFromTarget(ctx, target)]);
+
     for (GLsizei i = 0; i < count; i++)
     {
         // a null array unbinds the whole span
@@ -3105,6 +3128,7 @@ void mglBindBuffersRange(GLMContext ctx, GLenum target, GLuint first, GLsizei co
                            offsets ? offsets[i] : 0,
                            sizes ? sizes[i] : 0);
     }
+    STATE(buffers[bufferIndexFromTarget(ctx, target)]) = general;
 }
 
 #pragma mark GL Buffer Storage Functions
@@ -3180,7 +3204,7 @@ void mglInvalidateBufferData(GLMContext ctx, GLuint buffer)
     Buffer *ptr = findBuffer(ctx, buffer);
 
     ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
-    ERROR_CHECK_RETURN(ptr->mapped == GL_FALSE, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(!writeHitsMapping(ptr, 0, ptr->size), GL_INVALID_OPERATION);
 
     // contents become undefined; keeping them is a legal choice
     ptr->data.dirty_bits |= DIRTY_BUFFER_DATA;
@@ -3193,7 +3217,7 @@ void mglInvalidateBufferSubData(GLMContext ctx, GLuint buffer, GLintptr offset, 
     ERROR_CHECK_RETURN(ptr, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(offset >= 0 && length >= 0, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(offset + length <= ptr->size, GL_INVALID_VALUE);
-    ERROR_CHECK_RETURN(ptr->mapped == GL_FALSE, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(!writeHitsMapping(ptr, offset, length), GL_INVALID_OPERATION);
 
     ptr->data.dirty_bits |= DIRTY_BUFFER_DATA;
 }

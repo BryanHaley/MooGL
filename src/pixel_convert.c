@@ -28,6 +28,7 @@ typedef struct {
     GLint   i[4];
     GLboolean is_uint;   // value lives in u[]
     GLboolean is_sint;   // value lives in i[]
+    GLboolean is_snorm;  // keeps negatives when read into a signed type
 } MGLTexel;
 
 /* ---------- small helpers ---------- */
@@ -326,6 +327,7 @@ static void texel_zero(MGLTexel *t)
     t->i[0] = t->i[1] = t->i[2] = 0;    t->i[3] = 1;
     t->is_uint = GL_FALSE;
     t->is_sint = GL_FALSE;
+    t->is_snorm = GL_FALSE;
 }
 
 static GLboolean decode_native(const GLubyte *p, MGLNativeFormat fmt, MGLTexel *t)
@@ -373,6 +375,7 @@ static GLboolean decode_native(const GLubyte *p, MGLNativeFormat fmt, MGLTexel *
         s8:
             for (k = 0; k < n; k++) t->f[k] = snorm_to_float((GLint)(GLbyte)p[k], 8);
             if (n < 4) t->f[3] = 1.0f;
+            t->is_snorm = GL_TRUE;
             return GL_TRUE;
 
         /* 8 bit integer */
@@ -407,6 +410,7 @@ static GLboolean decode_native(const GLubyte *p, MGLNativeFormat fmt, MGLTexel *
         s16:
             for (k = 0; k < n; k++) t->f[k] = snorm_to_float((GLshort)rd16(p + 2*k), 16);
             if (n < 4) t->f[3] = 1.0f;
+            t->is_snorm = GL_TRUE;
             return GL_TRUE;
 
         case MGL_NF_R16_UINT:    n = 1; goto ui16;
@@ -1044,6 +1048,9 @@ static GLboolean encode_plain(GLubyte *d, GLenum format, GLenum type, const MGLT
             store_norm(d + k*tsz, type, (GLfloat)uo[k]);
         else if (t->is_sint)
             store_norm(d + k*tsz, type, (GLfloat)io[k]);
+        // GL 4.6 18.2.8: only a snorm buffer keeps negatives
+        else if (!t->is_snorm && (type == GL_BYTE || type == GL_SHORT || type == GL_INT))
+            store_norm(d + k*tsz, type, clampf(fo[k], 0.0f, 1.0f));
         else
             store_norm(d + k*tsz, type, fo[k]);
     }
@@ -1426,7 +1433,7 @@ static GLboolean encode_native(GLubyte *d, MGLNativeFormat fmt, const MGLTexel *
             return GL_TRUE;
 
         case MGL_NF_STENCIL8:
-            d[0] = (GLubyte)(t->u[1] > 255u ? 255u : t->u[1]);
+            d[0] = (GLubyte)(t->u[1] & 0xFFu);
             return GL_TRUE;
 
         case MGL_NF_RGB9E5_FLOAT:
@@ -1477,7 +1484,7 @@ static GLboolean encode_native(GLubyte *d, MGLNativeFormat fmt, const MGLTexel *
 
         case MGL_NF_DEPTH32_FLOAT_STENCIL8:
             wrf(d, t->f[0]);
-            d[4] = (GLubyte)(t->u[1] > 255u ? 255u : t->u[1]);
+            d[4] = (GLubyte)(t->u[1] & 0xFFu);
             return GL_TRUE;
 
         default:

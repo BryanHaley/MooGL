@@ -1,3 +1,4 @@
+#include <stdio.h>
 /*
  * test_program_introspect.c
  * MGL
@@ -130,7 +131,7 @@ GPU_TEST(prog_introspect, frag_data_binding)
 
     /* invalid program */
     glBindFragDataLocation(999123, 0, "mgl_frag");
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
 
     /* NULL name */
     glBindFragDataLocation(p, 0, NULL);
@@ -140,6 +141,37 @@ GPU_TEST(prog_introspect, frag_data_binding)
 }
 
 /* ---------- glCreateShaderProgramv ---------- */
+
+// GL 4.6 7.3.1.1: a bound colour index shows in the output's LOCATION_INDEX
+GPU_TEST(prog_introspect, bound_colour_index_is_the_outputs_location_index)
+{
+    static const char *fs =
+        "#version 460 core\n"
+        "out vec4 colour;\n"
+        "void main() { colour = vec4(1.0); }\n";
+    GLuint v = glCreateShader(GL_VERTEX_SHADER), f = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+    GLenum prop = GL_LOCATION_INDEX;
+    GLint got = -1;
+
+    glShaderSource(v, 1, &VS_EMPTY, NULL);
+    glShaderSource(f, 1, &fs, NULL);
+    glCompileShader(v);
+    glCompileShader(f);
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glBindFragDataLocationIndexed(p, 0, 1, "colour");
+    glLinkProgram(p);
+
+    GLuint idx = glGetProgramResourceIndex(p, GL_PROGRAM_OUTPUT, "colour");
+    glGetProgramResourceiv(p, GL_PROGRAM_OUTPUT, idx, 1, &prop, 1, NULL, &got);
+    CHECK_EQ_INT(got, 1);
+    CHECK_EQ_INT(glGetProgramResourceLocationIndex(p, GL_PROGRAM_OUTPUT, "colour"), 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteShader(v);
+    glDeleteShader(f);
+}
 
 GPU_TEST(prog_introspect, create_shader_programv)
 {
@@ -463,4 +495,78 @@ GPU_TEST(program_introspect, shaders_link_again_with_new_partners)
     glDeleteShader(v2);
     glDeleteShader(f1);
     glDeleteShader(f2);
+}
+
+// ARB_ES3_compatibility: a desktop context links GLSL ES 3.00, and keeps its
+// __VERSION__ although it compiles it as 3.10
+GPU_TEST(prog_introspect, glsl_es_300_links_in_a_desktop_context)
+{
+    static const char *vs =
+        "#version 300 es\n"
+        "void main (void) { gl_Position = vec4(float(__VERSION__ == 300)); }\n";
+    static const char *fs =
+        "#version 300 es\n"
+        "layout(location = 0) out mediump vec4 fragColor;\n"
+        "uniform mediump vec4 tint;\n"
+        "void main (void) { fragColor = tint; }\n";
+    char err[2048] = { 0 };
+    GLuint p = mgl_build_program(vs, fs, err, sizeof err);
+    GLint n = 0;
+
+    CHECK_MSG(p != 0, "link failed: %s", err);
+    if (!p)
+        return;
+
+    glGetProgramiv(p, GL_ACTIVE_UNIFORMS, &n);
+    CHECK_EQ_INT(n, 1);
+    glDeleteProgram(p);
+}
+
+// GLSL ES 3.00 has no layout(binding), which 3.10 brought
+GPU_TEST(prog_introspect, glsl_es_300_keeps_its_own_rules)
+{
+    static const char *fs =
+        "#version 300 es\n"
+        "layout(binding = 0) uniform mediump sampler2D t;\n"
+        "out mediump vec4 o;\n"
+        "void main (void) { o = texture(t, vec2(0.0)); }\n";
+    GLuint sh = glCreateShader(GL_FRAGMENT_SHADER);
+    GLint ok = GL_TRUE;
+
+    glShaderSource(sh, 1, &fs, NULL);
+    glCompileShader(sh);
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    CHECK(ok == GL_FALSE);
+    glDeleteShader(sh);
+}
+
+// GLSL ES 3.10 3.4: an extension's built-ins need its #extension line
+GPU_TEST(prog_introspect, glsl_es_needs_the_extension_for_its_built_ins)
+{
+    // each use, then the extension it needs
+    static const struct { const char *use, *ext; } cases[] = {
+        { "o = vec4(float(gl_SampleMaskIn[0]));", "GL_OES_sample_variables" },
+        { "o = vec4(float(gl_NumSamples));", "GL_OES_sample_variables" },
+        { "o = textureGatherOffsets(t, vec2(0.0), ivec2[4](ivec2(0), ivec2(1, 0), ivec2(0, 1), ivec2(1)));",
+          "GL_EXT_gpu_shader5" },
+    };
+
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++)
+        for (int i = 0; i < 2; i++)
+        {
+            char src[512];
+            const char *p = src;
+            GLuint sh = glCreateShader(GL_FRAGMENT_SHADER);
+            GLint ok = -1;
+
+            snprintf(src, sizeof src, "#version 310 es\n%s%s%s"
+                     "uniform mediump sampler2D t;\nout mediump vec4 o;\nvoid main (void) { %s }\n",
+                     i ? "#extension " : "", i ? cases[c].ext : "", i ? " : require\n" : "", cases[c].use);
+            glShaderSource(sh, 1, &p, NULL);
+            glCompileShader(sh);
+            glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+            CHECK_MSG(ok == (i ? GL_TRUE : GL_FALSE), "%s %s %s: compile status %d", cases[c].use,
+                      i ? "with" : "without", cases[c].ext, ok);
+            glDeleteShader(sh);
+        }
 }

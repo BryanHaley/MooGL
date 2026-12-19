@@ -253,11 +253,12 @@ GPU_TEST(nocrash, indexed_draw_without_an_element_buffer)
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     mgl_drain_errors();
 
+    // an undefined result, not an error (GL 4.6 10.3.10)
     glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, NULL);
-    CHECK_EQ_UINT(GL_INVALID_OPERATION, mgl_drain_errors());
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
     glDrawElementsInstanced(GL_TRIANGLES, 3, GL_UNSIGNED_INT, NULL, 1);
-    CHECK_EQ_UINT(GL_INVALID_OPERATION, mgl_drain_errors());
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
     glDeleteVertexArrays(1, &vao);
 }
@@ -317,10 +318,14 @@ GPU_TEST(nocrash, framebuffer_texture_1d_and_3d_reject_wrong_targets)
     glGenTextures(1, &tex);
     mgl_drain_errors();
 
+    // GL 4.6 9.2.8: a real target the command doesn't take, with a texture
     glFramebufferTexture1D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-    CHECK_EQ_UINT(GL_INVALID_ENUM, mgl_drain_errors());
+    CHECK_EQ_UINT(GL_INVALID_OPERATION, mgl_drain_errors());
 
     glFramebufferTexture3D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0, 0);
+    CHECK_EQ_UINT(GL_INVALID_OPERATION, mgl_drain_errors());
+
+    glFramebufferTexture1D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, 0x1234, tex, 0);
     CHECK_EQ_UINT(GL_INVALID_ENUM, mgl_drain_errors());
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);

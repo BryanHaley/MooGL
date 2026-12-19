@@ -434,7 +434,7 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
     STATE(color_clear_value[0]) = 0.0f;
     STATE(color_clear_value[1]) = 0.0f;
     STATE(color_clear_value[2]) = 0.0f;
-    STATE(color_clear_value[3]) = 1.0f;
+    STATE(color_clear_value[3]) = 0.0f;
 
 #ifdef MGL_COMPAT_PROFILE
     STATE(var.alpha_test_func) = GL_ALWAYS;
@@ -442,6 +442,7 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
 #endif
 
     STATE(var.logic_op) = GL_COPY;
+    STATE(var.sample_mask_value) = 0xFFFFFFFFu;
     STATE(var.stencil_func) = GL_ALWAYS;
 
     STATE(var.stencil_fail) = GL_KEEP;

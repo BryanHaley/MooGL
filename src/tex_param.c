@@ -128,6 +128,11 @@ bool setTexParmi(GLMContext ctx, TextureParameter *tex_params, GLenum pname, con
             }
             break;
 
+        case GL_TEXTURE_SRGB_DECODE_EXT:
+            ERROR_CHECK_RETURN_VALUE(*param == GL_DECODE_EXT || *param == GL_SKIP_DECODE_EXT, GL_INVALID_ENUM, false);
+            tex_params->srgb_decode = *param;
+            break;
+
         case GL_TEXTURE_MIN_FILTER:
             switch(*param)
             {
@@ -222,13 +227,25 @@ static void setBorder(TextureParameter *p, int n, GLfloat f, GLint i, GLuint ui)
     p->border_color_ui[n] = ui;
 }
 
+// GL 4.6 equation 2.2: a plain integer border colour is signed normalized
+GLfloat mglBorderFromInt(GLint v)
+{
+    return (GLfloat)fmax((double)v / 2147483647.0, -1.0);
+}
+
+// GL 4.6 2.2.2: an integer query of a colour uses the INT entry of table 18.2
+GLint mglBorderToInt(GLfloat f)
+{
+    return (GLint)llround(fmin(fmax(f, -1.0), 1.0) * 2147483647.0);
+}
+
 bool setTexParamsi(GLMContext ctx, TextureParameter *tex_params, GLenum pname, const GLint *params)
 {
     switch(pname)
     {
         case GL_TEXTURE_BORDER_COLOR:
             for(int i=0; i<4; i++)
-                setBorder(tex_params, i, (GLfloat)params[i], params[i], (GLuint)params[i]);
+                setBorder(tex_params, i, mglBorderFromInt(params[i]), params[i], (GLuint)params[i]);
             break;
 
         case GL_TEXTURE_SWIZZLE_RGBA:
@@ -360,6 +377,10 @@ static bool getTexParmi(GLMContext ctx, TextureParameter *tex_params, const GLen
             *ret = tex_params->compare_mode;
             break;
 
+        case GL_TEXTURE_SRGB_DECODE_EXT:
+            *ret = tex_params->srgb_decode;
+            break;
+
         case GL_TEXTURE_MIN_FILTER:
             *ret = tex_params->min_filter;
             break;
@@ -422,7 +443,7 @@ bool getTexParamsi(GLMContext ctx, TextureParameter *tex_params, GLenum pname, G
     {
         case GL_TEXTURE_BORDER_COLOR:
             for(int i=0; i<4; i++)
-                ret[i] = tex_params->border_color[i];
+                ret[i] = mglBorderToInt(tex_params->border_color[i]);
             break;
 
         case GL_TEXTURE_SWIZZLE_RGBA:
@@ -725,7 +746,9 @@ static GLenum dsaParamError(Texture *tex, GLenum pname, GLint v)
     {
         case GL_TEXTURE_WRAP_S: case GL_TEXTURE_WRAP_T: case GL_TEXTURE_WRAP_R:
             if (ms) return GL_INVALID_OPERATION;
-            if (tex->target == GL_TEXTURE_RECTANGLE && v != GL_CLAMP_TO_EDGE && v != GL_CLAMP_TO_BORDER)
+            // GL 4.6 8.10: only S and T are limited for a rectangle
+            if (tex->target == GL_TEXTURE_RECTANGLE && pname != GL_TEXTURE_WRAP_R &&
+                v != GL_CLAMP_TO_EDGE && v != GL_CLAMP_TO_BORDER)
                 return GL_INVALID_ENUM;
             break;
 
@@ -737,7 +760,7 @@ static GLenum dsaParamError(Texture *tex, GLenum pname, GLint v)
 
         case GL_TEXTURE_MAG_FILTER: case GL_TEXTURE_MIN_LOD: case GL_TEXTURE_MAX_LOD:
         case GL_TEXTURE_LOD_BIAS: case GL_TEXTURE_COMPARE_MODE: case GL_TEXTURE_COMPARE_FUNC:
-        case GL_TEXTURE_BORDER_COLOR: case GL_TEXTURE_MAX_ANISOTROPY:
+        case GL_TEXTURE_BORDER_COLOR: case GL_TEXTURE_MAX_ANISOTROPY: case GL_TEXTURE_SRGB_DECODE_EXT:
             if (ms) return GL_INVALID_OPERATION;
             break;
 
@@ -1110,7 +1133,7 @@ void mglGetTexParameteriv(GLMContext ctx, GLenum target, GLenum pname, GLint *pa
         getTexParamiv(ctx, &tex->params, pname, params);
 }
 
-static bool getTexLevelParameter(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLenum pname, GLint *out)
+bool mglTexLevelParameter(GLMContext ctx, Texture *tex, GLuint face, GLint level, GLenum pname, GLint *out)
 {
     TextureLevel *lvl;
 
@@ -1156,12 +1179,43 @@ static bool getTexLevelParameter(GLMContext ctx, Texture *tex, GLuint face, GLin
 
     lvl = &tex->faces[face].levels[level];
 
+#ifdef MGL_COMPAT_CONTEXTS
+    // GL 4.6 compatibility 8.11.3: the old formats answer by their own components
+    if (ctx->compat && (pname == 0x8060 || pname == 0x8061 || pname == GL_TEXTURE_RED_SIZE ||
+                        pname == GL_TEXTURE_GREEN_SIZE || pname == GL_TEXTURE_BLUE_SIZE ||
+                        pname == GL_TEXTURE_ALPHA_SIZE))
+    {
+        int legacy = mglLegacyFormatClass(tex->internalformat);
+        GLint r = bitcountForInternalFormat(tex->internalformat, GL_RED);
+        GLint g = bitcountForInternalFormat(tex->internalformat, GL_GREEN);
+        GLint a = bitcountForInternalFormat(tex->internalformat, GL_ALPHA);
+
+        if (legacy >= 2)
+        {
+            GLint lum = legacy == 3 || legacy == 4 ? r : 0;
+            GLint inten = legacy == 5 ? r : 0;
+            GLint alpha = legacy == 2 ? (a ? a : r) : legacy == 4 ? (a ? a : g) : 0;
+
+            *out = pname == 0x8060 ? lum : pname == 0x8061 ? inten : pname == GL_TEXTURE_ALPHA_SIZE ? alpha : 0;
+            return true;
+        }
+        if (pname == 0x8060 || pname == 0x8061)
+        {
+            *out = 0;
+            return true;
+        }
+    }
+#endif
+
     switch(pname)
     {
         case GL_TEXTURE_WIDTH:           *out = lvl->width;  return true;
         case GL_TEXTURE_HEIGHT:          *out = lvl->height; return true;
         case GL_TEXTURE_DEPTH:           *out = lvl->depth;  return true;
-        case GL_TEXTURE_INTERNAL_FORMAT: *out = tex->internalformat; return true;
+        // GL 4.6 8.5: a generic compressed format MGL can't compress becomes its base format
+        case GL_TEXTURE_INTERNAL_FORMAT:
+            *out = tex->generic_compressed ? mglFormatDesc(tex->internalformat)->base_format : tex->internalformat;
+            return true;
         case GL_TEXTURE_SAMPLES:         *out = tex->samples; return true;
 
         case GL_TEXTURE_FIXED_SAMPLE_LOCATIONS:
@@ -1254,6 +1308,30 @@ static bool proxyLevelParameter(GLMContext ctx, GLenum target, GLint level, GLen
     ERROR_RETURN_VALUE(GL_INVALID_ENUM, false);
 }
 
+// the highest level a target can have
+static GLint levelLimit(GLMContext ctx, GLenum target)
+{
+    GLuint size = ctx->state.var.max_texture_size;
+
+    switch (target)
+    {
+        case GL_TEXTURE_RECTANGLE: case GL_TEXTURE_BUFFER:
+        case GL_TEXTURE_2D_MULTISAMPLE: case GL_TEXTURE_2D_MULTISAMPLE_ARRAY:
+            return 0;
+        case GL_TEXTURE_3D:
+            size = ctx->state.var.max_3d_texture_size;
+            break;
+        case GL_TEXTURE_CUBE_MAP_ARRAY:
+            size = ctx->state.var.max_cube_map_texture_size;
+            break;
+        default:
+            if (target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z)
+                size = ctx->state.var.max_cube_map_texture_size;
+            break;
+    }
+    return (GLint)log2((double)size);
+}
+
 void mglGetTexLevelParameteriv(GLMContext ctx, GLenum target, GLint level, GLenum pname, GLint *params)
 {
     GLuint index;
@@ -1263,6 +1341,8 @@ void mglGetTexLevelParameteriv(GLMContext ctx, GLenum target, GLint level, GLenu
 
     if (mglProxyBase(target))
     {
+        // GL 4.6 8.11.3
+        ERROR_CHECK_RETURN(pname != GL_TEXTURE_COMPRESSED_IMAGE_SIZE, GL_INVALID_OPERATION);
         if (proxyLevelParameter(ctx, target, level, pname, &value))
             *params = value;
         return;
@@ -1270,12 +1350,14 @@ void mglGetTexLevelParameteriv(GLMContext ctx, GLenum target, GLint level, GLenu
 
     index = textureIndexFromTarget(ctx, target);
 
-    ERROR_CHECK_RETURN(index != _MAX_TEXTURE_TYPES, GL_INVALID_ENUM);
+    ERROR_CHECK_RETURN(index != _MAX_TEXTURE_TYPES && target != GL_TEXTURE_CUBE_MAP && target != GL_RENDERBUFFER,
+                       GL_INVALID_ENUM);
+    ERROR_CHECK_RETURN(level >= 0 && level <= levelLimit(ctx, target), GL_INVALID_VALUE);
 
     GLuint face = target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z
                 ? target - GL_TEXTURE_CUBE_MAP_POSITIVE_X : 0;
 
-    if (getTexLevelParameter(ctx, currentTexture(ctx, index), face, level, pname, &value))
+    if (mglTexLevelParameter(ctx, currentTexture(ctx, index), face, level, pname, &value))
         *params = value;
 }
 

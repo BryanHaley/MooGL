@@ -50,6 +50,7 @@ Sampler *newSampler(GLMContext ctx, GLuint sampler)
     ptr->params.max_anisotropy = 1.0f;
     ptr->params.compare_mode = GL_NONE;
     ptr->params.compare_func = GL_LEQUAL;
+    ptr->params.srgb_decode = GL_DECODE_EXT;
 
     // not sampler state, but the struct is shared with textures
     ptr->params.depth_stencil_mode = GL_DEPTH_COMPONENT;
@@ -280,6 +281,9 @@ static bool sampler_value_ok(GLenum pname, GLint value)
         case GL_TEXTURE_COMPARE_MODE:
             return (value == GL_NONE) || (value == GL_COMPARE_REF_TO_TEXTURE);
 
+        case GL_TEXTURE_SRGB_DECODE_EXT:
+            return value == GL_DECODE_EXT || value == GL_SKIP_DECODE_EXT;
+
         case GL_TEXTURE_COMPARE_FUNC:
             switch(value)
             {
@@ -321,6 +325,7 @@ static bool setSamplerScalar(GLMContext ctx, Sampler *ptr, GLenum pname, GLint i
         case GL_TEXTURE_MAG_FILTER:
         case GL_TEXTURE_COMPARE_MODE:
         case GL_TEXTURE_COMPARE_FUNC:
+        case GL_TEXTURE_SRGB_DECODE_EXT:
             if (sampler_value_ok(pname, iv) == false)
                 ERROR_RETURN_VALUE(GL_INVALID_ENUM, false);
             break;
@@ -348,6 +353,7 @@ static bool setSamplerScalar(GLMContext ctx, Sampler *ptr, GLenum pname, GLint i
         case GL_TEXTURE_MAG_FILTER: params->mag_filter = iv; break;
         case GL_TEXTURE_COMPARE_MODE: params->compare_mode = iv; break;
         case GL_TEXTURE_COMPARE_FUNC: params->compare_func = iv; break;
+        case GL_TEXTURE_SRGB_DECODE_EXT: params->srgb_decode = iv; break;
         case GL_TEXTURE_MIN_LOD: params->min_lod = fv; break;
         case GL_TEXTURE_MAX_LOD: params->max_lod = fv; break;
         case GL_TEXTURE_LOD_BIAS: params->lod_bias = fv; break;
@@ -361,6 +367,9 @@ static bool setSamplerScalar(GLMContext ctx, Sampler *ptr, GLenum pname, GLint i
 
 // the border colour is one piece of state with a float, a signed and an
 // unsigned reading; keep all three in step
+GLfloat mglBorderFromInt(GLint v);
+GLint mglBorderToInt(GLfloat f);
+
 static void setSamplerBorderColor(GLMContext ctx, Sampler *ptr, const GLfloat *f, const GLint *i, const GLuint *ui)
 {
     TextureParameter *params = &ptr->params;
@@ -388,6 +397,7 @@ static bool getSamplerScalar(GLMContext ctx, Sampler *ptr, GLenum pname, GLfloat
         case GL_TEXTURE_MAG_FILTER: *fv = params->mag_filter; break;
         case GL_TEXTURE_COMPARE_MODE: *fv = params->compare_mode; break;
         case GL_TEXTURE_COMPARE_FUNC: *fv = params->compare_func; break;
+        case GL_TEXTURE_SRGB_DECODE_EXT: *fv = params->srgb_decode; break;
         case GL_TEXTURE_MIN_LOD: *fv = params->min_lod; break;
         case GL_TEXTURE_MAX_LOD: *fv = params->max_lod; break;
         case GL_TEXTURE_LOD_BIAS: *fv = params->lod_bias; break;
@@ -472,7 +482,11 @@ void mglSamplerParameteriv(GLMContext ctx, GLuint sampler, GLenum pname, const G
 
     if (pname == GL_TEXTURE_BORDER_COLOR)
     {
-        setSamplerBorderColor(ctx, ptr, NULL, param, NULL);
+        GLfloat f[4];
+
+        for (int n = 0; n < 4; n++)
+            f[n] = mglBorderFromInt(param[n]);
+        setSamplerBorderColor(ctx, ptr, f, NULL, NULL);
 
         return;
     }
@@ -555,7 +569,7 @@ void mglGetSamplerParameteriv(GLMContext ctx, GLuint sampler, GLenum pname, GLin
     if (pname == GL_TEXTURE_BORDER_COLOR)
     {
         for (int i = 0; i < 4; i++)
-            params[i] = roundToInt(ptr->params.border_color[i]);
+            params[i] = mglBorderToInt(ptr->params.border_color[i]);
 
         return;
     }

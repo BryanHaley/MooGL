@@ -6,6 +6,7 @@
  * come from the host clock.
  */
 
+#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 #include <mach/mach_time.h>
@@ -163,6 +164,14 @@ void mglCountDrawStatistics(GLMContext ctx, GLuint64 vertices, GLuint64 primitiv
     }
 }
 
+// GL 4.6 4.2.2: these two objects may swap targets
+static bool anySamples(GLenum target)
+{
+    return target == GL_ANY_SAMPLES_PASSED || target == GL_ANY_SAMPLES_PASSED_CONSERVATIVE;
+}
+
+GLuint64 mglQueryTimeNS(void);
+
 static GLuint64 hostTimeNS(void)
 {
     static mach_timebase_info_data_t timebase;
@@ -171,6 +180,11 @@ static GLuint64 hostTimeNS(void)
         mach_timebase_info(&timebase);
 
     return (GLuint64)(mach_absolute_time() * timebase.numer / timebase.denom);
+}
+
+GLuint64 mglQueryTimeNS(void)
+{
+    return hostTimeNS();
 }
 
 void mglGenQueries(GLMContext ctx, GLsizei n, GLuint *ids)
@@ -267,6 +281,12 @@ void mglBeginQueryIndexed(GLMContext ctx, GLenum target, GLuint index, GLuint id
     ERROR_CHECK_RETURN(targetAllowsStream(t, index), GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(ctx->state.active_query[t][index] == NULL, GL_INVALID_OPERATION);
 
+    // GL 4.6 4.2.1: the three occlusion targets share one active query
+    if (t == _QUERY_SAMPLES_PASSED || t == _QUERY_ANY_SAMPLES_PASSED || t == _QUERY_ANY_SAMPLES_PASSED_CONSERVATIVE)
+        ERROR_CHECK_RETURN(!ctx->state.active_query[_QUERY_SAMPLES_PASSED][0] &&
+                           !ctx->state.active_query[_QUERY_ANY_SAMPLES_PASSED][0] &&
+                           !ctx->state.active_query[_QUERY_ANY_SAMPLES_PASSED_CONSERVATIVE][0], GL_INVALID_OPERATION);
+
     // the same object cannot be running twice
     for (int i = 0; i < _MAX_QUERY_TARGETS; i++)
         for (int j = 0; j < MAX_QUERY_STREAMS; j++)
@@ -277,7 +297,9 @@ void mglBeginQueryIndexed(GLMContext ctx, GLenum target, GLuint index, GLuint id
 
     // zero, a name glGenQueries never gave (core), or one since deleted
     ERROR_CHECK_RETURN(q, GL_INVALID_OPERATION);
-    ERROR_CHECK_RETURN(q->target == 0 || q->target == target, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(q->target == 0 || q->target == target || (anySamples(q->target) && anySamples(target)),
+                       GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(id != ctx->state.var.conditional_render_query, GL_INVALID_OPERATION);
 
     // counter slots from a run nobody read the answer of go back first
     if (q->visibility_offset >= 0 && ctx->mtl_funcs.mtlQueryResult)
@@ -405,6 +427,9 @@ static bool queryObjectValue(GLMContext ctx, GLuint id, GLenum pname, GLuint64 *
             {
                 if (pname == GL_QUERY_RESULT)
                     ctx->mtl_funcs.mtlFlush(ctx, true);
+                // GL 4.6 4.2.3: no value is written until the result is there
+                else if (ctx->idle_epoch < ctx->gpu_epoch)
+                    return false;
 
                 ctx->mtl_funcs.mtlQueryResult(ctx, q);
             }
@@ -455,8 +480,9 @@ void mglGetQueryObjectiv(GLMContext ctx, GLuint id, GLenum pname, GLint *params)
 
     ERROR_CHECK_RETURN(params, GL_INVALID_VALUE);
 
+    // GL 4.6 4.2.3: a result too large for the type reads as its largest value
     if (queryObjectValue(ctx, id, pname, &value))
-        *params = (GLint)value;
+        *params = value > INT_MAX ? INT_MAX : (GLint)value;
 }
 
 void mglGetQueryObjectuiv(GLMContext ctx, GLuint id, GLenum pname, GLuint *params)
@@ -469,7 +495,7 @@ void mglGetQueryObjectuiv(GLMContext ctx, GLuint id, GLenum pname, GLuint *param
     ERROR_CHECK_RETURN(params, GL_INVALID_VALUE);
 
     if (queryObjectValue(ctx, id, pname, &value))
-        *params = (GLuint)value;
+        *params = value > UINT_MAX ? UINT_MAX : (GLuint)value;
 }
 
 void mglGetQueryObjecti64v(GLMContext ctx, GLuint id, GLenum pname, GLint64 *params)

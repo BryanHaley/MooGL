@@ -298,3 +298,137 @@ GPU_TEST(subgroups, vertex_shaders_know_their_lane)
     glDeleteProgram(prog);
     mgl_target_destroy(&t);
 }
+
+GPU_TEST(subgroups, vertex_shaders_scan_over_the_lanes_below)
+{
+    static const char *vs =
+        "#version 450 core\n"
+        "#extension GL_KHR_shader_subgroup_ballot : require\n"
+        "#extension GL_KHR_shader_subgroup_arithmetic : require\n"
+        "layout(location = 0) in vec2 p;\n"
+        "flat out uint ok;\n"
+        "ivec4 laneValue(uint i) { return ivec4(i + 1u, 3, int(i) * 7, -1); }\n"
+        "void main() {\n"
+        "    ivec4 v = laneValue(gl_SubgroupInvocationID);\n"
+        "    uvec4 b = subgroupBallot(true);\n"
+        "    ivec4 want = ivec4(0);\n"
+        "    for (uint i = 0u; i < gl_SubgroupInvocationID; i++)\n"
+        "        if (subgroupBallotBitExtract(b, i))\n"
+        "            want ^= laneValue(i);\n"
+        "    ok = uint(subgroupExclusiveXor(v) == want);\n"
+        "    gl_Position = vec4(p, 0.0, 1.0);\n"
+        "}\n";
+    static const char *fs =
+        "#version 450 core\n"
+        "flat in uint ok;\n"
+        "out vec4 o;\n"
+        "void main() { o = ok == 1u ? vec4(0, 1, 0, 1) : vec4(1, 0, 0, 1); }\n";
+    MGLTestTarget t;
+    GLuint prog, vao, vbo;
+    unsigned char *px;
+    char log[4096];
+    int green = 0;
+
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "program did not link: %s", log);
+    if (!prog || !mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 64, 64);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(prog);
+    vao = mgl_fullscreen_quad(&vbo);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        for (int i = 0; i < 64 * 64; i++)
+            green += px[i * 4 + 1] == 255 && px[i * 4] == 0;
+        free(px);
+    }
+    CHECK_EQ_INT(green, 64 * 64);
+
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+GPU_TEST(subgroups, vertex_shaders_reduce_clusters_of_a_uniform_block)
+{
+    static const char *vs =
+        "#version 450 core\n"
+        "#extension GL_KHR_shader_subgroup_ballot : require\n"
+        "#extension GL_KHR_shader_subgroup_clustered : require\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(std140, binding = 0) uniform Data { vec4 data[128]; };\n"
+        "flat out uint ok;\n"
+        "void main() {\n"
+        "    uvec4 b = subgroupBallot(true);\n"
+        "    uint id = gl_SubgroupInvocationID;\n"
+        "    bool good = true;\n"
+        "#define CHECK(N) {\\\n"
+        "        vec4 got = subgroupClusteredMax(data[id], N);\\\n"
+        "        for (uint c = 0u; c < gl_SubgroupSize; c += N) {\\\n"
+        "            vec4 want = vec4(-1.0e30);\\\n"
+        "            for (uint i = c; i < c + N; i++)\\\n"
+        "                if (subgroupBallotBitExtract(b, i)) want = max(want, data[i]);\\\n"
+        "            if (c <= id && id < c + N && got != want) good = false;\\\n"
+        "        } }\n"
+        "    CHECK(1u) CHECK(2u) CHECK(4u) CHECK(8u) CHECK(16u) CHECK(32u)\n"
+        "    ok = uint(good);\n"
+        "    gl_Position = vec4(p, 0.0, 1.0);\n"
+        "}\n";
+    static const char *fs =
+        "#version 450 core\n"
+        "flat in uint ok;\n"
+        "out vec4 o;\n"
+        "void main() { o = ok == 1u ? vec4(0, 1, 0, 1) : vec4(1, 0, 0, 1); }\n";
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, ubo;
+    float data[128 * 4];
+    unsigned char *px;
+    char log[4096];
+    int green = 0;
+
+    for (int i = 0; i < 128 * 4; i++)
+        data[i] = (float)((i * 37) % 101) - 50.0f;
+
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "program did not link: %s", log);
+    if (!prog || !mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+        return;
+
+    glGenBuffers(1, &ubo);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof data, data, GL_STATIC_DRAW);
+    mgl_target_bind(&t);
+    glViewport(0, 0, 64, 64);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(prog);
+    vao = mgl_fullscreen_quad(&vbo);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        for (int i = 0; i < 64 * 64; i++)
+            green += px[i * 4 + 1] == 255 && px[i * 4] == 0;
+        free(px);
+    }
+    CHECK_EQ_INT(green, 64 * 64);
+
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ubo);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}

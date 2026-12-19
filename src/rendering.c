@@ -22,6 +22,7 @@
 #include <mach/mach_init.h>
 #include <mach/vm_map.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdint.h>
 
@@ -431,6 +432,8 @@ void mglDrawBuffers(GLMContext ctx, GLsizei n, const GLenum *bufs)
         // buffer, so a list may not use them for either kind of framebuffer
         ERROR_CHECK_RETURN(drawBufferKnown(b) && b != GL_FRONT && b != GL_LEFT &&
                            b != GL_RIGHT && b != GL_FRONT_AND_BACK, GL_INVALID_ENUM);
+        // BACK is not in tables 17.5 or 17.6; only the default framebuffer takes it
+        ERROR_CHECK_RETURN(b != GL_BACK || !fbo, GL_INVALID_ENUM);
     }
 
     for (GLsizei i = 0; i < n; ++i)
@@ -783,6 +786,8 @@ static bool readClamps(GLMContext ctx, GLenum src_format)
            d->upload_type != GL_UNSIGNED_INT_10F_11F_11F_REV && d->upload_type != GL_UNSIGNED_INT_5_9_9_9_REV;
 }
 
+GLenum mglCheckFramebufferStatus(GLMContext ctx, GLenum target);
+
 void mglReadPixels(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels)
 {
     GLuint pixel_size;
@@ -845,6 +850,9 @@ void mglReadPixels(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei heig
         MGL_ERR("MGL Error: mglReadPixels: height < 0 (%d)\n", height);
         ERROR_RETURN(GL_INVALID_VALUE);
     }
+
+    ERROR_CHECK_RETURN(mglCheckFramebufferStatus(ctx, GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+                       GL_INVALID_FRAMEBUFFER_OPERATION);
 
     // GL 4.6 18.2.1: a multisampled framebuffer is resolved with a blit, not read
     ERROR_CHECK_RETURN(mglFramebufferSamples(ctx->state.readbuffer) == 0, GL_INVALID_OPERATION);
@@ -974,6 +982,26 @@ void mglReadPixels(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei heig
     // the renderer converts straight into the caller's buffer
     pixels = (GLubyte *)pixels + mglPixelStoreSkipBytes2D(&ctx->state.pack, pixel_size, pitch);
 
+    // GL 4.6 18.2.9: pixels left of or below the window are not written, and
+    // the rest stay where the full rectangle puts them
+    if (x < 0 || y < 0)
+    {
+        if ((GLint64)x + width <= 0 || (GLint64)y + height <= 0)
+            return;
+        if (x < 0)
+        {
+            pixels = (GLubyte *)pixels + (size_t)(-(GLint64)x) * pixel_size;
+            width += x;
+            x = 0;
+        }
+        if (y < 0)
+        {
+            pixels = (GLubyte *)pixels + (size_t)(-(GLint64)y) * pitch;
+            height += y;
+            y = 0;
+        }
+    }
+
     GLuint fixups = 0;
 
     // an RGB buffer is kept in RGBA, and its alpha reads as 1 whatever is stored there
@@ -982,7 +1010,9 @@ void mglReadPixels(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei heig
                                   mglFormatDesc(src_format)->bits[3] == 0)))
         fixups |= MGL_READ_ALPHA_ONE;
 
-    if (type == GL_FLOAT && format != GL_DEPTH_COMPONENT && format != GL_DEPTH_STENCIL &&
+    // unsigned types are clamped by the conversion itself
+    if ((type == GL_FLOAT || type == GL_HALF_FLOAT || type == GL_BYTE || type == GL_SHORT || type == GL_INT) &&
+        !mglClientFormatIsInteger(format) && format != GL_DEPTH_COMPONENT && format != GL_DEPTH_STENCIL &&
         format != GL_STENCIL_INDEX && readClamps(ctx, src_format))
         fixups |= MGL_READ_CLAMP;
 
@@ -1049,10 +1079,37 @@ void mglReadPixelsFixups(void *pixels, GLuint pitch, GLenum format, GLenum type,
     {
         for (GLsizei r = 0; r < height; r++)
         {
-            GLfloat *row = (GLfloat *)((GLubyte *)pixels + (size_t)r * pitch);
+            void *row = (GLubyte *)pixels + (size_t)r * pitch;
+            size_t n = (size_t)width * pixel_size;
 
-            for (size_t i = 0; i < (size_t)width * pixel_size / sizeof(GLfloat); i++)
-                row[i] = row[i] < 0.0f ? 0.0f : row[i] > 1.0f ? 1.0f : row[i];
+            // signed normalized values are already within [-1, 1]
+            switch (type)
+            {
+                case GL_FLOAT:
+                    for (size_t i = 0; i < n / 4; i++)
+                        ((GLfloat *)row)[i] = fminf(fmaxf(((GLfloat *)row)[i], 0.0f), 1.0f);
+                    break;
+                case GL_HALF_FLOAT:
+                    for (size_t i = 0; i < n / 2; i++)
+                    {
+                        GLushort *h = (GLushort *)row + i;
+
+                        *h = (*h & 0x8000) ? 0 : *h > 0x3C00 ? 0x3C00 : *h;
+                    }
+                    break;
+                case GL_BYTE:
+                    for (size_t i = 0; i < n; i++)
+                        ((GLbyte *)row)[i] = ((GLbyte *)row)[i] < 0 ? 0 : ((GLbyte *)row)[i];
+                    break;
+                case GL_SHORT:
+                    for (size_t i = 0; i < n / 2; i++)
+                        ((GLshort *)row)[i] = ((GLshort *)row)[i] < 0 ? 0 : ((GLshort *)row)[i];
+                    break;
+                case GL_INT:
+                    for (size_t i = 0; i < n / 4; i++)
+                        ((GLint *)row)[i] = ((GLint *)row)[i] < 0 ? 0 : ((GLint *)row)[i];
+                    break;
+            }
         }
     }
 
@@ -1082,14 +1139,16 @@ void mglReadnPixels(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei hei
 
 // integer attachments are cleared with the value as written, not normalized
 static void clearBufferInteger(GLMContext ctx, GLenum buffer, GLint drawbuffer,
-                               const GLfloat *v, bool allow_stencil)
+                               const GLdouble *v, bool allow_stencil)
 {
     Framebuffer *fbo = ctx->state.framebuffer;
     FBOAttachment *fboa;
 
     if (fbo == NULL)
     {
-        clearDefaultFramebuffer(ctx, buffer, drawbuffer, v);
+        GLfloat f[4] = { (GLfloat)v[0], (GLfloat)v[1], (GLfloat)v[2], (GLfloat)v[3] };
+
+        clearDefaultFramebuffer(ctx, buffer, drawbuffer, f);
         return;
     }
 
@@ -1104,7 +1163,7 @@ static void clearBufferInteger(GLMContext ctx, GLenum buffer, GLint drawbuffer,
             if (fboa == NULL)
                 break;
             fboa->clear_bitmask |= GL_COLOR_BUFFER_BIT;
-            memcpy(fboa->clear_color, v, 4 * sizeof(GLfloat));
+            memcpy(fboa->clear_color, v, sizeof fboa->clear_color);
             break;
 
         case GL_STENCIL:
@@ -1125,7 +1184,7 @@ static void clearBufferInteger(GLMContext ctx, GLenum buffer, GLint drawbuffer,
 
 void mglClearBufferiv(GLMContext ctx, GLenum buffer, GLint drawbuffer, const GLint *value)
 {
-    GLfloat v[4];
+    GLdouble v[4];
 
     ERROR_CHECK_RETURN(value, GL_INVALID_VALUE);
 
@@ -1133,14 +1192,14 @@ void mglClearBufferiv(GLMContext ctx, GLenum buffer, GLint drawbuffer, const GLi
         return;
 
     for (int i = 0; i < 4; i++)
-        v[i] = (GLfloat)value[i];
+        v[i] = (GLdouble)value[i];
 
     clearBufferInteger(ctx, buffer, drawbuffer, v, true);
 }
 
 void mglClearBufferuiv(GLMContext ctx, GLenum buffer, GLint drawbuffer, const GLuint *value)
 {
-    GLfloat v[4];
+    GLdouble v[4];
 
     ERROR_CHECK_RETURN(value, GL_INVALID_VALUE);
 
@@ -1148,7 +1207,7 @@ void mglClearBufferuiv(GLMContext ctx, GLenum buffer, GLint drawbuffer, const GL
         return;
 
     for (int i = 0; i < 4; i++)
-        v[i] = (GLfloat)value[i];
+        v[i] = (GLdouble)value[i];
 
     clearBufferInteger(ctx, buffer, drawbuffer, v, false);
 }

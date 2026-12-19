@@ -325,6 +325,27 @@ void mglCompatDrawRecords(GLMContext ctx, GLenum mode, const GLfloat *records, c
     STATE(dirty_bits) |= DIRTY_VAO;
 }
 
+// Draws the whole primitives given since glBegin, so state set now (a
+// material) reaches only the vertices after it. Only modes whose primitives
+// stand alone are split.
+void mglCompatDrawSoFar(GLMContext ctx)
+{
+    GLsizei per = C->begin_mode == GL_POINTS ? 1 : C->begin_mode == GL_LINES ? 2 :
+                  C->begin_mode == GL_TRIANGLES ? 3 : C->begin_mode == GL_QUADS ? 4 : 0;
+    GLsizei n = per ? (GLsizei)C->imm_count / per * per : 0;
+
+    if (!C->in_begin || n == 0 || mglCompatRecording(ctx))
+        return;
+
+    // the draw path refuses to run inside glBegin
+    C->in_begin = GL_FALSE;
+    mglCompatDrawRecords(ctx, C->begin_mode, C->imm, C->imm_edges, n);
+    C->in_begin = GL_TRUE;
+    memmove(C->imm, C->imm + (size_t)n * IMM_STRIDE, (C->imm_count - (size_t)n) * IMM_STRIDE * sizeof(GLfloat));
+    memmove(C->imm_edges, C->imm_edges + n, C->imm_count - (size_t)n);
+    C->imm_count -= (size_t)n;
+}
+
 static void cEnd(GLMContext ctx)
 {
     ERROR_CHECK_RETURN(C->in_begin, GL_INVALID_OPERATION);

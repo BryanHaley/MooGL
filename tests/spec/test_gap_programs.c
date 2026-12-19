@@ -1009,3 +1009,64 @@ GPU_TEST(gap_programs, shader_source_joins_strings_by_their_lengths)
     glDeleteShader(fs);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
+
+// GLSL 4.60 4.1.4: double arithmetic keeps double precision however long the shader.
+GPU_TEST(gap_programs, a_shader_with_hundreds_of_double_operations_keeps_double_precision)
+{
+    static const char *cs =
+        "#version 450 core\n"
+        "layout(local_size_x = 32) in;\n"
+        "layout(std430, binding = 0) buffer B { dvec4 d[32]; dvec4 sum[32]; };\n"
+        "#define S(k) acc = acc * dvec4(1.0 + 1.0e-9 * double(k)) + d[(id + uint(k)) & 31u];\n"
+        "#define S8(k) S(k) S(k + 1) S(k + 2) S(k + 3) S(k + 4) S(k + 5) S(k + 6) S(k + 7)\n"
+        "#define S64(k) S8(k) S8(k + 8) S8(k + 16) S8(k + 24) S8(k + 32) S8(k + 40) S8(k + 48) S8(k + 56)\n"
+        "void main() {\n"
+        "    uint id = gl_LocalInvocationID.x;\n"
+        "    dvec4 acc = dvec4(0.0);\n"
+        "    S64(0) S64(64) S64(128) S64(192)\n"
+        "    sum[id] = acc;\n"
+        "}\n";
+    double data[64 * 4], *got;
+    GLuint sh, prog, buf;
+    GLint ok = 0;
+    int bad = 0;
+
+    for (int i = 0; i < 32 * 4; i++)
+        data[i] = 1.0 + (double)i * 1.0e-12;
+    memset(data + 32 * 4, 0, 32 * 4 * sizeof(double));
+
+    sh = compileShader(GL_COMPUTE_SHADER, cs);
+    prog = linkWith(sh, 0);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK_MSG(ok, "compute program did not link");
+    if (!ok)
+        return;
+
+    glGenBuffers(1, &buf);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof data, data, GL_DYNAMIC_READ);
+    glUseProgram(prog);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    got = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 32 * 4 * sizeof(double), 32 * 4 * sizeof(double), GL_MAP_READ_BIT);
+    CHECK_MSG(got != NULL, "could not map the result");
+
+    for (int id = 0; got && id < 32; id++)
+        for (int c = 0; c < 4; c++)
+        {
+            double acc = 0.0;
+
+            for (int k = 0; k < 256; k++)
+                acc = acc * (1.0 + 1.0e-9 * (double)k) + data[((id + k) & 31) * 4 + c];
+            if (got[id * 4 + c] != got[id * 4 + c] || (got[id * 4 + c] - acc) / acc > 1e-13 ||
+                (acc - got[id * 4 + c]) / acc > 1e-13)
+                bad++;
+        }
+    CHECK_EQ_INT(bad, 0);
+
+    glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+    glUseProgram(0);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    glDeleteShader(sh);
+}

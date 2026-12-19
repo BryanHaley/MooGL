@@ -109,10 +109,11 @@ GPU_TEST(framebuffer_dsa, draw_buffers)
     glDrawBuffers(2, bufs);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
-    /* GL_BACK is a real buffer name, just not one an FBO has (GL 4.6 17.4.1) */
+    /* GL 4.6 17.4.1 gives GL_BACK on an FBO two errors; either may be the one */
     static const GLenum bad_bufs[] = { GL_BACK };
     glDrawBuffers(1, bad_bufs);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    GLenum back_err = mgl_drain_errors();
+    CHECK_MSG(back_err == GL_INVALID_ENUM || back_err == GL_INVALID_OPERATION, "GL_BACK gave 0x%x", back_err);
 
     /* GL_FRONT is also invalid for an FBO */
     static const GLenum bad_bufs2[] = { GL_FRONT };

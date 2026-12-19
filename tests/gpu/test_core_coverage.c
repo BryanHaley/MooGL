@@ -261,6 +261,97 @@ GPU_TEST(core_coverage, srgb_texels_are_decoded_to_linear)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 
+// EXT_texture_sRGB_decode: GL_SKIP_DECODE_EXT reads the stored bytes as they
+// are, and a bound sampler's setting wins over the texture's
+GPU_TEST(core_coverage, skip_decode_reads_srgb_texels_as_stored)
+{
+    static const char *FS =
+        "#version 460 core\n"
+        "layout(binding = 0) uniform sampler2D a;\n"
+        "layout(binding = 1) uniform sampler2D b;\n"
+        "out vec4 o;\n"
+        "void main() { o = int(gl_FragCoord.x) == 0 ? texture(a, vec2(0.5)) : texture(b, vec2(0.5)); }\n";
+    static const GLubyte texel[4] = { 128, 64, 255, 255 };
+    float px[ROW][4];
+    GLuint tex, sampler;
+    GLint got = 0;
+
+    mgl_drain_errors();
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, &got);
+    CHECK_EQ_INT(got, GL_DECODE_EXT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    // unit 1 has the same texture with a sampler that decodes
+    glGenSamplers(1, &sampler);
+    glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glSamplerParameteri(sampler, GL_TEXTURE_SRGB_DECODE_EXT, GL_DECODE_EXT);
+    glBindTextureUnit(0, tex);
+    glBindTextureUnit(1, tex);
+    glBindSampler(1, sampler);
+
+    if (drawRow8(FS, px))
+    {
+        checkPx(px, 0, (const float[4]){ 128 / 255.0f, 64 / 255.0f, 1.0f, 1.0f }, 0.003f);
+        checkPx(px, 1, (const float[4]){ srgbToLinear(texel[0]), srgbToLinear(texel[1]), 1.0f, 1.0f }, 0.003f);
+    }
+
+    glBindSampler(1, 0);
+    glDeleteSamplers(1, &sampler);
+    glDeleteTextures(1, &tex);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// EXT_texture_sRGB_decode: texelFetch decodes whatever the decode setting
+GPU_TEST(core_coverage, texel_fetch_decodes_srgb_even_when_decoding_is_skipped)
+{
+    static const char *FS =
+        "#version 460 core\n"
+        "layout(binding = 0) uniform sampler2D a;\n"
+        "out vec4 o;\n"
+        "void main() { o = texelFetch(a, ivec2(0), 0); }\n";
+    static const GLubyte texel[4] = { 128, 64, 255, 255 };
+    float px[ROW][4];
+    GLuint tex;
+
+    mgl_drain_errors();
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+    glBindTextureUnit(0, tex);
+
+    if (drawRow8(FS, px))
+        checkPx(px, 0, (const float[4]){ srgbToLinear(texel[0]), srgbToLinear(texel[1]), 1.0f, 1.0f }, 0.003f);
+
+    glDeleteTextures(1, &tex);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// EXT_texture_format_BGRA8888: GL_BGRA names an unsized four-channel format
+GPU_TEST(core_coverage, bgra_is_an_internal_format)
+{
+    static const GLubyte bgra[4] = { 10, 20, 30, 40 };
+    GLubyte rgba[4] = { 0 };
+    GLuint tex;
+
+    mgl_drain_errors();
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA, 1, 1, 0, GL_BGRA, GL_UNSIGNED_BYTE, bgra);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    CHECK_MSG(rgba[0] == 30 && rgba[1] == 20 && rgba[2] == 10 && rgba[3] == 40, "read %d,%d,%d,%d",
+              rgba[0], rgba[1], rgba[2], rgba[3]);
+    glDeleteTextures(1, &tex);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
 #define W 16
 
 // Draws fs over a 16x1 RGBA32F target and reads the row back. 0 on failure.

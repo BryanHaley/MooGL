@@ -177,8 +177,8 @@ deps += $(mgl_core_obj:.o=.d)
 
 mgl_lib := $(build_dir)/libmoogl.dylib
 
-# a rebuilt SPIRV-Cross has to relink the driver, or it keeps the old one
-spirv_cross_archives := $(wildcard submodules/SPIRV-Cross/build/libspirv-cross-*.a)
+# a rebuilt SPIRV-Cross or glslang has to relink the driver, or it keeps the old one
+spirv_cross_archives := $(wildcard submodules/SPIRV-Cross/build/libspirv-cross-*.a $(glslang_lib_path)/*.a)
 
 mgl_toolchain_obj := $(build_dir)/src/mgl_toolchain.o
 mgl_toolchain_lib := $(build_dir)/libmoogl_toolchain.a

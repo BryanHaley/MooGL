@@ -143,10 +143,14 @@ GPU_TEST(texture_copy, clear_tex_sub_image_region)
 
 GPU_TEST(texture_copy, compressed_tex_image_rejects_bad_border)
 {
-    // border must be 0
+    // border must be 0; RGTC also makes it INVALID_OPERATION (GL 4.6 8.7), and
+    // either may be the one reported
+    GLenum err;
+
     glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RED_RGTC1,
                            4, 4, 1, 16, NULL);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
+    err = mgl_drain_errors();
+    CHECK_MSG(err == GL_INVALID_VALUE || err == GL_INVALID_OPERATION, "got 0x%x", err);
 
     glCompressedTexImage1D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RED_RGTC1,
                            4, 1, 16, NULL);
@@ -154,7 +158,8 @@ GPU_TEST(texture_copy, compressed_tex_image_rejects_bad_border)
 
     glCompressedTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_COMPRESSED_RED_RGTC1,
                            4, 4, 1, 1, 16, NULL);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
+    err = mgl_drain_errors();
+    CHECK_MSG(err == GL_INVALID_VALUE || err == GL_INVALID_OPERATION, "got 0x%x", err);
 }
 
 GPU_TEST(texture_copy, compressed_tex_image_rejects_generic_format)
@@ -415,15 +420,15 @@ GPU_TEST(texture_copy, generate_texture_mipmap_rejects_bad_texture)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
 }
 
-GPU_TEST(texture_copy, generate_texture_mipmap_needs_level_zero)
+GPU_TEST(texture_copy, generate_texture_mipmap_without_level_zero_does_nothing)
 {
     GLuint t = 0;
     glGenTextures(1, &t);
     glBindTexture(GL_TEXTURE_2D, t);
 
-    // No image defined yet
+    // GL 4.6 8.14.4: no base level is not an error
     glGenerateTextureMipmap(t);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
     glDeleteTextures(1, &t);
 }
@@ -561,13 +566,13 @@ GPU_TEST(texture_copy, generate_mipmap_fills_the_levels_of_a_depth_texture)
 GPU_TEST(texture_copy, invalidate_tex_image_rejects_bad_texture)
 {
     glInvalidateTexImage(9999, 0);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
 }
 
 GPU_TEST(texture_copy, invalidate_tex_sub_image_rejects_bad_texture)
 {
     glInvalidateTexSubImage(9999, 0, 0, 0, 0, 4, 4, 1);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
 }
 
 GPU_TEST(texture_copy, invalidate_tex_image_does_not_crash)

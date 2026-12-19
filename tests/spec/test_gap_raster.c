@@ -636,6 +636,55 @@ GPU_TEST(gap_raster, polygon_mode_point_draws_only_the_vertices)
     mgl_target_destroy(&t);
 }
 
+// GL 4.6 core 14.6.4: a polygon is culled before point mode draws its vertices
+GPU_TEST(gap_raster, polygon_mode_point_culls_the_triangle_first)
+{
+    GLuint prog = build(SMOOTH_VS, SMOOTH_FS);
+    MGLTestTarget t;
+    Verts s = { .n = 0 };
+    Mesh m;
+
+    if (!prog || !mgl_target_create(&t, 16, 16, GL_RGBA8, 0))
+        return;
+
+    // counter-clockwise in the window, so it faces the front
+    putWin(&s, 2.5f, 2.5f, 16, 0, 1, 0, 1);
+    putWin(&s, 12.5f, 2.5f, 16, 0, 1, 0, 1);
+    putWin(&s, 2.5f, 12.5f, 16, 0, 1, 0, 1);
+
+    meshCreate(&m, &s);
+    mgl_target_bind(&t);
+    glUseProgram(prog);
+    glClearColor(0, 0, 0, 1);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_POINT);
+    glEnable(GL_CULL_FACE);
+
+    glCullFace(GL_BACK);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_MSG(countLit(&t, 1) == 3, "front face, back culled: %d pixels, want 3", countLit(&t, 1));
+
+    glCullFace(GL_FRONT);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_MSG(countLit(&t, 1) == 0, "front face, front culled: %d pixels, want 0", countLit(&t, 1));
+
+    glFrontFace(GL_CW);
+    glCullFace(GL_BACK);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_MSG(countLit(&t, 1) == 0, "clockwise front, back culled: %d pixels, want 0", countLit(&t, 1));
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glFrontFace(GL_CCW);
+    glDisable(GL_CULL_FACE);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    glUseProgram(0);
+    meshDestroy(&m);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
 /* ---------- 14.6.5 polygon offset ---------- */
 
 // GL 4.6 core 14.6.5: o = m * factor + r * units, then limited by the clamp

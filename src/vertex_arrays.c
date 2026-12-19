@@ -75,7 +75,7 @@ GLsizei genStrideFromTypeSize(GLenum type, GLint size)
         type == GL_UNSIGNED_INT_10F_11F_11F_REV)
         return typeSize(type);
 
-    return typeSize(type) * size;
+    return typeSize(type) * (size == GL_BGRA ? 4 : size);
 }
 
 
@@ -95,7 +95,7 @@ VertexArray *newVAO(GLMContext ctx, GLuint vao)
 
     ptr->name = vao;
     ptr->dirty_bits = DIRTY_VAO_ATTRIB | DIRTY_VAO_BUFFER_BASE;
-    for(int i=0; i<MAX_BINDABLE_BUFFERS; i++) {
+    for(int i=0; i<MAX_ATTRIBS; i++) {
         ptr->bindings[i].stride = 16;
     }
 
@@ -182,6 +182,10 @@ void mglBindVertexArray(GLMContext ctx, GLuint array)
         STATE(vao) = ptr;
         STATE(dirty_bits) |= DIRTY_VAO;
     }
+
+    // GL_ELEMENT_ARRAY_BUFFER names the new VAO's buffer
+    STATE(buffers[_ELEMENT_ARRAY_BUFFER]) = ptr ? ptr->element_array.buffer : STATE(element_array_no_vao);
+    STATE(dirty_bits) |= DIRTY_BUFFER;
 }
 
 void mglDeleteVertexArrays(GLMContext ctx, GLsizei n, const GLuint *arrays)
@@ -379,7 +383,7 @@ void setVertexAttrib(GLMContext ctx, GLuint index, GLint size, GLenum type, GLbo
 
     ERROR_CHECK_RETURN(walk_stride, GL_INVALID_ENUM);
 
-    ERROR_CHECK_RETURN(index < MAX_BINDABLE_BUFFERS, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
 
     // the same pointer again: nothing to rebind
     {
@@ -445,7 +449,17 @@ static GLenum attribFormatError(GLMContext ctx, GLint size, GLenum type, GLboole
     return GL_NO_ERROR;
 }
 
+void mglSlotAttribPointer(GLMContext ctx, GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer);
+
 void mglVertexAttribPointer(GLMContext ctx, GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer)
+{
+    ERROR_CHECK_RETURN(index < ctx->state.max_vertex_attribs, GL_INVALID_VALUE);
+
+    mglSlotAttribPointer(ctx, index, size, type, normalized, stride, pointer);
+}
+
+// any attribute slot, the compatibility profile's own included
+void mglSlotAttribPointer(GLMContext ctx, GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer)
 {
     ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
 
@@ -498,7 +512,7 @@ void mglVertexAttribPointer(GLMContext ctx, GLuint index, GLint size, GLenum typ
 
 void mglVertexAttribIPointer(GLMContext ctx, GLuint index, GLint size, GLenum type, GLsizei stride, const void *pointer)
 {
-    ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(index < ctx->state.max_vertex_attribs, GL_INVALID_VALUE);
 
     ERROR_CHECK_RETURN(VAO(), GL_INVALID_OPERATION);
 
@@ -544,7 +558,7 @@ void mglVertexAttribIPointer(GLMContext ctx, GLuint index, GLint size, GLenum ty
 
 void mglVertexAttribLPointer(GLMContext ctx, GLuint index, GLint size, GLenum type, GLsizei stride, const void *pointer)
 {
-    ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(index < ctx->state.max_vertex_attribs, GL_INVALID_VALUE);
 
     ERROR_CHECK_RETURN(VAO(), GL_INVALID_OPERATION);
 
@@ -578,8 +592,8 @@ void mglVertexAttribLPointer(GLMContext ctx, GLuint index, GLint size, GLenum ty
 
 void mglGetVertexAttribPointerv(GLMContext ctx, GLuint index, GLenum pname, void **pointer)
 {
-    ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
-
+    ERROR_CHECK_RETURN(index < ctx->state.max_vertex_attribs, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(pname == GL_VERTEX_ATTRIB_ARRAY_POINTER, GL_INVALID_ENUM);
     ERROR_CHECK_RETURN(VAO(), GL_INVALID_OPERATION);
 
     switch(pname)
@@ -608,7 +622,7 @@ void mglEnableVertexArrayAttrib(GLMContext ctx, GLuint vaobj, GLuint index)
 {
     VertexArray *ptr;
 
-    ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(index < ctx->state.max_vertex_attribs, GL_INVALID_VALUE);
 
     ptr = namedVAO(ctx, vaobj);
 
@@ -623,7 +637,7 @@ void mglDisableVertexArrayAttrib(GLMContext ctx, GLuint vaobj, GLuint index)
 {
     VertexArray *ptr;
 
-    ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(index < ctx->state.max_vertex_attribs, GL_INVALID_VALUE);
 
     ptr = namedVAO(ctx, vaobj);
 
@@ -634,38 +648,31 @@ void mglDisableVertexArrayAttrib(GLMContext ctx, GLuint vaobj, GLuint index)
     ptr->dirty_bits |= DIRTY_VAO_ATTRIB;
 }
 
-void mglEnableVertexAttribArray(GLMContext ctx, GLuint index)
+void mglSlotAttribArray(GLMContext ctx, GLuint index, bool on)
 {
-    ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
-
     // with no array object bound there is nothing to change; the conformance
     // suite expects this to pass quietly, as other drivers do
-    if (!VAO())
+    if (!VAO() || index >= MAX_ATTRIBS || !(STATE(vao)->enabled_attribs & (1u << index)) == !on)
         return;
 
-    if (STATE(vao)->enabled_attribs & (0x1 << index))
-        return;
-
-    STATE(vao)->enabled_attribs |= (0x1 << index);
+    if (on)
+        STATE(vao)->enabled_attribs |= 1u << index;
+    else
+        STATE(vao)->enabled_attribs &= ~(1u << index);
 
     VAO_STATE(dirty_bits) |= DIRTY_VAO;
 }
 
+void mglEnableVertexAttribArray(GLMContext ctx, GLuint index)
+{
+    ERROR_CHECK_RETURN(index < ctx->state.max_vertex_attribs, GL_INVALID_VALUE);
+    mglSlotAttribArray(ctx, index, true);
+}
+
 void mglDisableVertexAttribArray(GLMContext ctx, GLuint index)
 {
-    ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
-
-    // with no array object bound there is nothing to change; the conformance
-    // suite expects this to pass quietly, as other drivers do
-    if (!VAO())
-        return;
-
-    if (!(STATE(vao)->enabled_attribs & (0x1 << index)))
-        return;
-
-    STATE(vao)->enabled_attribs &= ~(0x1 << index);
-
-    VAO_STATE(dirty_bits) |= DIRTY_VAO;
+    ERROR_CHECK_RETURN(index < ctx->state.max_vertex_attribs, GL_INVALID_VALUE);
+    mglSlotAttribArray(ctx, index, false);
 }
 
 /*
@@ -718,7 +725,7 @@ void mglVertexArrayElementBuffer(GLMContext ctx, GLuint vaobj, GLuint buffer)
 
 void setVertexBindingIndex(GLMContext ctx, VertexArray *vao, GLuint attribindex, GLuint bindingindex)
 {
-    ERROR_CHECK_RETURN(attribindex < MAX_ATTRIBS, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(attribindex < ctx->state.max_vertex_attribs, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(bindingindex < MAX_BINDABLE_BUFFERS, GL_INVALID_VALUE);
 
     vao->attrib[attribindex].buffer_bindingindex = bindingindex;
@@ -750,7 +757,7 @@ void mglVertexArrayAttribBinding(GLMContext ctx, GLuint vaobj, GLuint attribinde
 
 void setAttribFormat(GLMContext ctx, VertexArray *vao, GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset)
 {
-    ERROR_CHECK_RETURN(attribindex < MAX_ATTRIBS, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(attribindex < ctx->state.max_vertex_attribs, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(relativeoffset <= STATE_VAR(max_vertex_attrib_relative_offset), GL_INVALID_VALUE);
 
     // BGRA order exists only for bytes and the packed 10-bit types, normalised
@@ -832,7 +839,7 @@ void mglVertexArrayAttribFormat(GLMContext ctx, GLuint vaobj, GLuint attribindex
 
 void setAttribIFormat(GLMContext ctx, VertexArray *vao, GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset)
 {
-    ERROR_CHECK_RETURN(attribindex < MAX_ATTRIBS, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(attribindex < ctx->state.max_vertex_attribs, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(relativeoffset <= STATE_VAR(max_vertex_attrib_relative_offset), GL_INVALID_VALUE);
 
     switch(type)
@@ -889,7 +896,7 @@ void mglVertexArrayAttribIFormat(GLMContext ctx, GLuint vaobj, GLuint attribinde
 
 void setAttribLFormat(GLMContext ctx, VertexArray *vao, GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset)
 {
-    ERROR_CHECK_RETURN(attribindex < MAX_ATTRIBS, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(attribindex < ctx->state.max_vertex_attribs, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(relativeoffset <= STATE_VAR(max_vertex_attrib_relative_offset), GL_INVALID_VALUE);
 
     switch(type)
@@ -938,7 +945,7 @@ void mglVertexAttribDivisor(GLMContext ctx, GLuint index, GLuint divisor)
 {
     VertexArray *ptr;
 
-    ERROR_CHECK_RETURN(index < MAX_ATTRIBS, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(index < ctx->state.max_vertex_attribs, GL_INVALID_VALUE);
 
     ptr = ctx->state.vao;
 
@@ -998,7 +1005,7 @@ static bool vertexArrayIndexedParam(GLMContext ctx, VertexArray *vao, GLuint ind
     VertexAttrib *att;
 
     ERROR_CHECK_RETURN_VALUE(vao, GL_INVALID_OPERATION, false);
-    ERROR_CHECK_RETURN_VALUE(index < MAX_ATTRIBS, GL_INVALID_VALUE, false);
+    ERROR_CHECK_RETURN_VALUE(index < ctx->state.max_vertex_attribs, GL_INVALID_VALUE, false);
 
     att = &vao->attrib[index];
 
@@ -1090,11 +1097,25 @@ void mglGetVertexArrayIndexed64iv(GLMContext ctx, GLuint vaobj, GLuint index, GL
 
 // GL feeds these to the shader when an attribute array is disabled. Missing
 // components default to 0, except the fourth which defaults to 1.
+static void writeAttribConstant(GLMContext ctx, GLuint index, AttribConstType type, const void *src, int comps);
+
 static void setAttribConstant(GLMContext ctx, GLuint index, AttribConstType type, const void *src, int comps)
 {
-    AttribConstant *ac;
-
     ERROR_CHECK_RETURN(index < ctx->state.max_vertex_attribs, GL_INVALID_VALUE);
+    writeAttribConstant(ctx, index, type, src, comps);
+}
+
+void mglSlotAttrib4f(GLMContext ctx, GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
+{
+    GLfloat f[4] = { x, y, z, w };
+
+    if (index < MAX_ATTRIBS)
+        writeAttribConstant(ctx, index, _ATTRIB_CONST_FLOAT, f, 4);
+}
+
+static void writeAttribConstant(GLMContext ctx, GLuint index, AttribConstType type, const void *src, int comps)
+{
+    AttribConstant *ac;
 
     ctx->state.attrib_constant[index].d_valid = GL_FALSE;
 
@@ -1126,7 +1147,7 @@ static void setAttribConstant(GLMContext ctx, GLuint index, AttribConstType type
         ctx->state.dirty_bits |= DIRTY_STATE;
 
     ac->type = type;
-    ctx->state.attrib_constant_dirty |= (1 << index);
+    ctx->state.attrib_constant_dirty |= (1u << index);
 }
 
 static void setAttribFloats(GLMContext ctx, GLuint index, const GLfloat *v, int comps)
@@ -1854,6 +1875,8 @@ void mglVertexAttribP4ui(GLMContext ctx, GLuint index, GLenum type, GLboolean no
 {
     GLfloat t[4];
 
+    // GL 4.6 10.2.1: the 11/11/10 float type is for P3 only
+    ERROR_CHECK_RETURN(type != GL_UNSIGNED_INT_10F_11F_11F_REV, GL_INVALID_ENUM);
     ERROR_CHECK_RETURN(unpackPackedAttrib(value, type, normalized, t), GL_INVALID_ENUM);
 
     setAttribConstant(ctx, index, _ATTRIB_CONST_FLOAT, t, 4);

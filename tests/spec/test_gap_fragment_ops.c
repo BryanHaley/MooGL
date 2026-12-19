@@ -1087,8 +1087,8 @@ GPU_TEST(gap_fragment_ops, fragment_op_setters_refuse_wrong_enums_and_indices_an
     EXPECT_ERR(glBlendFunc(GL_FUNC_ADD, GL_ONE), GL_INVALID_ENUM);
     EXPECT_ERR(glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_LESS), GL_INVALID_ENUM);
     CHECK_EQ_INT(getInt(GL_BLEND_DST_ALPHA), GL_ZERO);
-    EXPECT_ERR(glLogicOp(GL_ZERO), GL_INVALID_ENUM);
-    EXPECT_ERR(glLogicOp(GL_FUNC_ADD), GL_INVALID_ENUM);
+    EXPECT_ERR(glLogicOp(GL_ZERO), GL_INVALID_VALUE);
+    EXPECT_ERR(glLogicOp(GL_FUNC_ADD), GL_INVALID_VALUE);
     CHECK_EQ_INT(getInt(GL_LOGIC_OP_MODE), GL_COPY);
 
     EXPECT_ERR(b = glIsEnabledi(GL_BLEND, (GLuint)most), GL_INVALID_VALUE);

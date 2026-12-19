@@ -1615,3 +1615,82 @@ GPU_TEST(atomics, a_draw_whose_counter_binding_is_empty_still_draws)
     CHECK_MSG(mgl_draw_three_ways(prog, green, why, sizeof why) == 0, "unbound counters: %s", why);
     glDeleteProgram(prog);
 }
+
+// GLSL 4.60 8.12: imageAtomicExchange takes an r32f image, returning the value
+// it replaced
+GPU_TEST(atomics, image_exchange_works_on_a_float_image)
+{
+    static const char *cs =
+        "#version 450\nlayout(local_size_x = 1) in;\n"
+        "layout(r32f, binding = 0) coherent uniform image2D img;\n"
+        "layout(std430, binding = 0) buffer O { float old; };\n"
+        "void main() { old = imageAtomicExchange(img, ivec2(1, 0), 2.5); }\n";
+    static const GLfloat start[2] = { 0.25f, 0.75f };
+    GLfloat got[2] = { 0 }, old = 0;
+    char log[1024];
+    GLuint prog = mgl_build_compute_program(cs, log, sizeof log), tex, buf;
+
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog)
+        return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 2, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RED, GL_FLOAT, start);
+    glBindImageTexture(0, tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32F);
+    glCreateBuffers(1, &buf);
+    glNamedBufferData(buf, sizeof old, NULL, GL_STATIC_READ);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glUseProgram(prog);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+    glGetNamedBufferSubData(buf, 0, sizeof old, &old);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, got);
+    CHECK_MSG(old == 0.75f, "returned %g, want 0.75", old);
+    CHECK_MSG(got[0] == 0.25f && got[1] == 2.5f, "image holds %g %g, want 0.25 2.5", got[0], got[1]);
+
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// GLSL 4.60 4.10: one invocation's own image accesses happen in order, so an
+// atomic after its store sees the stored value
+GPU_TEST(atomics, image_add_after_a_store_in_the_same_invocation_sees_it)
+{
+    static const char *cs =
+        "#version 450\nlayout(local_size_x = 1) in;\n"
+        "layout(r32ui, binding = 1) uniform uimage2D img;\n"
+        "void main() { ivec2 p = ivec2(gl_WorkGroupID.xy);\n"
+        "  imageStore(img, p, uvec4(0)); imageAtomicAdd(img, p, uint(p.x + 1)); }\n";
+    GLuint start[64 * 64], got[64 * 64];
+    char log[1024];
+    GLuint prog = mgl_build_compute_program(cs, log, sizeof log), tex;
+    int bad = -1;
+
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog)
+        return;
+
+    for (int i = 0; i < 64 * 64; i++)
+        start[i] = 1000u + (GLuint)i;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, 64, 64);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 64, 64, GL_RED_INTEGER, GL_UNSIGNED_INT, start);
+    glBindImageTexture(1, tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+    glUseProgram(prog);
+    glDispatchCompute(64, 64, 1);
+    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+    for (int i = 0; i < 64 * 64 && bad < 0; i++)
+        if (got[i] != (GLuint)(i % 64 + 1))
+            bad = i;
+    CHECK_MSG(bad < 0, "texel %d holds %u, want %d", bad, bad < 0 ? 0 : got[bad], bad % 64 + 1);
+
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}

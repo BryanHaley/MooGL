@@ -1,6 +1,6 @@
 # CTS cases the full tier does not run, one per line: a case name (or a glob)
-# and the reason after a #. Only cases that hang or crash the machine belong
-# here; a case that just fails stays in, and fails the run.
-
-# Froze an M1 Pro hard on 2026-11-24 (forced power-off), likely a GPU hang
-KHR-Single-GL46.subgroups.arithmetic.framebuffer.subgroupexclusivexor_ivec4_vertex  # GPU hang, froze the machine
+# and the reason after a #. Two kinds belong here: cases that hang or crash
+# the machine, until their cause is fixed, and compatibility cases that fail
+# only on a feature in the "Left out" list of coverage.md, marked "outside
+# MooGL's compatibility subset" with the feature. Any other failing case stays
+# in, and fails the run.

@@ -262,6 +262,8 @@ Pick one:
 
 Write `#version 460 core` GLSL, or pass SPIR-V with `glShaderBinary` and `glSpecializeShader` (`ARB_gl_spirv`). MooGL compiles GLSL to SPIR-V with glslang, then SPIR-V to Metal with SPIRV-Cross, so compile and link errors read like glslang's. The first link of each program costs a Metal compile, so link your programs at load time, not mid-frame.
 
+In a compatibility context, a shader of `#version 420` or later that names no profile may still use `texture2D`, `gl_FragColor`, `attribute` and `varying`, as NVIDIA's driver allows, though GLSL says such a shader is core. `MGL_LENIENT_GLSL=0` refuses them, as the spec does.
+
 ### 4. Draw at the right size
 
 On a Retina screen the framebuffer has more pixels than the window has points. Size your viewport and render targets from `glfwGetFramebufferSize` or `SDL_GL_GetDrawableSize`, not the window size. GLFW draws at Retina resolution unless `GLFW_COCOA_RETINA_FRAMEBUFFER` is off; SDL2 only does with `SDL_WINDOW_ALLOW_HIGHDPI`. A new context's viewport already covers the whole framebuffer.

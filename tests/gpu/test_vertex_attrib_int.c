@@ -361,7 +361,7 @@ GPU_TEST(vertex_attrib_int, packed_float_11_11_10)
     // 1.0 in 10-bit float (5 mantissa, 5 exponent): 0x1E0
     GLuint packed = (0x1E0u << 22) | (0x3C0u << 11) | 0x3C0u;
 
-    glVertexAttribP4ui(3, GL_UNSIGNED_INT_10F_11F_11F_REV, GL_FALSE, packed);
+    glVertexAttribP3ui(3, GL_UNSIGNED_INT_10F_11F_11F_REV, GL_FALSE, packed);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
     glGetVertexAttribfv(3, GL_CURRENT_VERTEX_ATTRIB, f);

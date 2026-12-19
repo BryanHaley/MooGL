@@ -29,6 +29,8 @@
 #define MGL_MODELVIEW_DEPTH  32
 #define MGL_PROJECTION_DEPTH 4
 #define MGL_TEXTURE_DEPTH    10
+#define MGL_PROGRAM_MATRICES 8    // GL_MATRIX0_ARB and on
+#define MGL_PROGRAM_MATRIX_DEPTH 4
 #define MGL_NAME_DEPTH       64
 #define MGL_ATTRIB_DEPTH     16
 #define MGL_LIST_NESTING     64
@@ -113,7 +115,7 @@ struct MGLCompat_t {
 
     // --- transform ---
     GLenum matrix_mode;
-    MGLMatrixStack modelview, projection, texture[MGL_COMPAT_UNITS];
+    MGLMatrixStack modelview, projection, texture[MGL_COMPAT_UNITS], program_m[MGL_PROGRAM_MATRICES];
     GLboolean normalize, rescale_normal;
     GLfloat clip_planes[MGL_COMPAT_PLANES][4];   // in eye space
     // bumped when a matrix changes, so uniforms are rewritten only then
@@ -129,7 +131,7 @@ struct MGLCompat_t {
     GLuint client_active_texture;
     struct VertexArray_t *default_vao;
     // where client arrays are copied for a draw, one per binding
-    struct Buffer_t *staging[16];
+    struct Buffer_t *staging[MAX_ATTRIBS];
     struct Buffer_t *stream;   // big staged copies, one after another
     size_t stream_used;
     GLboolean edge_flag;
@@ -145,6 +147,8 @@ struct MGLCompat_t {
     MGLMaterial material[2];
     GLfloat model_ambient[4];
     GLboolean local_viewer, two_side;
+    GLboolean vp_two_side;      // VERTEX_PROGRAM_TWO_SIDE
+    struct Program_t *arb_ff_vertex;   // the last ARB pair drawn whose vertex stage is fixed function
     GLenum color_control;
     GLboolean color_material;
     GLenum color_material_face, color_material_mode;
@@ -280,6 +284,8 @@ bool mglMatInvert(const GLfloat *m, GLfloat *out);
 GLfloat *mglCompatModelview(GLMContext ctx);
 GLfloat *mglCompatProjection(GLMContext ctx);
 GLfloat *mglCompatTextureMatrix(GLMContext ctx, GLuint unit);
+GLfloat *mglCompatProgramMatrix(GLMContext ctx, GLuint i);
+int mglCompatCurrentStackDepth(GLMContext ctx);
 GLint mglCompatNumExtensions(GLMContext ctx);
 
 // compat_arrays.c
@@ -319,7 +325,13 @@ void mglCompatFreeFF(GLMContext ctx);
 // compat_arb.c
 // the program for the enabled ARB programs with their parameters written,
 // or NULL when none is enabled
-struct Program_t *mglCompatArbProgram(GLMContext ctx);
+struct Program_t *mglCompatArbProgram(GLMContext ctx, GLenum mode);
+size_t mglCompatFFKeyBytes(void);
+void mglCompatFFBridgeKey(GLMContext ctx, GLenum mode, bool vertex, void *out);
+char *mglCompatFFBridgeSource(GLMContext ctx, const void *key);
+MGLFFProgram *mglCompatFFBridge(GLMContext ctx, const void *key, GLuint name, struct Program_t *prog);
+void mglCompatFFBridgeWrite(GLMContext ctx, MGLFFProgram *ff);
+bool mglCompatArbInvalid(GLMContext ctx);
 // glEnable (set 1), glDisable (0) or glIsEnabled (-1) of an ARB program
 // target; false for any other cap
 bool mglCompatArbCap(GLMContext ctx, GLenum cap, int set, GLboolean *out);
@@ -330,6 +342,9 @@ void mglCompatFreeArb(GLMContext ctx);
 // compat_immediate.c
 void mglCompatInstallImmediate(GLMContext ctx);
 void mglCompatEmitVertex(GLMContext ctx, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
+void mglCompatDrawSoFar(GLMContext ctx);
+void mglCompatTrackColor(GLMContext ctx);
+void mglCompatLight(GLMContext ctx, const GLfloat *eye, const GLfloat *obj_normal, GLfloat *color, GLfloat *secondary);
 
 // draws records of 16 vec4 a vertex, the layout immediate mode keeps
 void mglCompatDrawRecords(GLMContext ctx, GLenum mode, const GLfloat *records, const GLboolean *edges,

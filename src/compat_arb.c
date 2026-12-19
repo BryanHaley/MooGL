@@ -97,7 +97,8 @@ typedef struct MGLArbLink_t {
     struct MGLArbLink_t *next;
     MGLArbProgram *stage[2];
     GLuint serial[2];
-    GLuint ff_key;             // the fixed-function stand-in's state, when a stage has none
+    uint8_t ff_key[512];       // the fixed-function stage's key, when one stage has no program
+    MGLFFProgram *ff;
     GLuint name;
     Program *prog;
     GLint loc_local[2], loc_env[2];
@@ -171,6 +172,8 @@ typedef struct {
     GLuint generic;
     GLuint outputs;            // which of out_names the program writes
     int instructions, alu, tex, temps, params, attribs, address;
+    GLuint conv_slots, gen_slots;  // vertex attributes bound by name and as vertex.attrib[n]
+    GLuint frag_slots;             // fragment attributes used
     bool need_lit, need_log;
 } Parser;
 
@@ -414,7 +417,7 @@ static void matrixRow(char *out, size_t cap, const char *m, bool columns, int ro
 }
 
 typedef struct {
-    char e[4][160];   // up to four vec4 expressions
+    char e[4][640];   // up to four vec4 expressions
     int n;
 } Items;
 
@@ -466,8 +469,10 @@ static void bindingMatrix(Parser *ps, Items *it, bool single)
         snprintf(m, sizeof(m), "gl_ModelViewProjectionMatrix%s", inv);
     else if (!strcmp(what, "texture"))
         snprintf(m, sizeof(m), "gl_TextureMatrix%s[%d]", inv, unit & 7);
+    else if (!strcmp(what, "program"))
+        snprintf(m, sizeof(m), "gl_MGLProgramMatrix%s[%d]", inv, unit & 7);
     else
-        snprintf(m, sizeof(m), "mat4(1.0)");   // palette and program matrices are not kept
+        snprintf(m, sizeof(m), "mat4(1.0)");   // palette matrices are not kept
 
     if (single && first != last)
         fail(ps, "a single parameter can't hold several rows");
@@ -619,7 +624,7 @@ static void bindingState(Parser *ps, Items *it, bool single)
     {
         expect(ps, '.');
         word(ps, v, sizeof(v));
-        snprintf(e, cap, "vec4(0.0, 1.0, 1.0, 1.0)");
+        snprintf(e, cap, "vec4(gl_DepthRange.near, gl_DepthRange.far, gl_DepthRange.diff, 1.0)");
         return;
     }
 
@@ -679,10 +684,12 @@ static bool bindingAttrib(Parser *ps, const char *w, char *e, size_t cap)
     {
         expect(ps, '.');
         word(ps, v, sizeof(v));
+        int slot = -1;
+
         if (!strcmp(v, "position"))
-            snprintf(e, cap, "gl_Vertex");
+            snprintf(e, cap, "gl_Vertex"), slot = 0;
         else if (!strcmp(v, "normal"))
-            snprintf(e, cap, "vec4(gl_Normal, 1.0)");
+            snprintf(e, cap, "vec4(gl_Normal, 1.0)"), slot = 2;
         else if (!strcmp(v, "color"))
         {
             bool secondary = false;
@@ -692,20 +699,24 @@ static bool bindingAttrib(Parser *ps, const char *w, char *e, size_t cap)
                 secondary = !strcmp(v, "secondary");
             }
             snprintf(e, cap, secondary ? "gl_SecondaryColor" : "gl_Color");
+            slot = secondary ? 4 : 3;
         }
         else if (!strcmp(v, "fogcoord"))
-            snprintf(e, cap, "vec4(gl_FogCoord, 0.0, 0.0, 1.0)");
+            snprintf(e, cap, "vec4(gl_FogCoord, 0.0, 0.0, 1.0)"), slot = 5;
         else if (!strcmp(v, "texcoord"))
-            snprintf(e, cap, "gl_MultiTexCoord%d", optIndex(ps, 0) & 7);
+        {
+            int n = optIndex(ps, 0) & 7;
+            snprintf(e, cap, "gl_MultiTexCoord%d", n);
+            slot = 8 + n;
+        }
         else if (!strcmp(v, "attrib"))
         {
             int n = optIndex(ps, 0) & 15;
-            static const char *alias[16] = { "gl_Vertex", NULL, "vec4(gl_Normal, 1.0)", "gl_Color",
-                                             "gl_SecondaryColor", "vec4(gl_FogCoord, 0.0, 0.0, 1.0)", NULL, NULL };
-            if (n >= 8)
-                snprintf(e, cap, "gl_MultiTexCoord%d", n - 8);
-            else if (alias[n])
-                snprintf(e, cap, "%s", alias[n]);
+            ps->gen_slots |= 1u << n;
+            // only attribute 0 is shared, with the vertex; the rest are
+            // generic attributes of their own (GL 4.6 compatibility 10.2)
+            if (n == 0)
+                snprintf(e, cap, "gl_Vertex");
             else
             {
                 ps->generic |= 1u << n;
@@ -716,9 +727,16 @@ static bool bindingAttrib(Parser *ps, const char *w, char *e, size_t cap)
         {
             optIndex(ps, 0);
             snprintf(e, cap, "vec4(1.0, 0.0, 0.0, 0.0)");
+            slot = 1;
         }
         else
             fail(ps, "unknown vertex attribute '%s'", v);
+        if (slot >= 0)
+            ps->conv_slots |= 1u << slot;
+        // ARB_vertex_program 2.14.3: a name and the generic attribute it aliases can't both be bound
+        if (ps->conv_slots & ps->gen_slots)
+            fail(ps, "vertex.attrib[%d] aliases an attribute already bound",
+                 __builtin_ctz(ps->conv_slots & ps->gen_slots));
         return true;
     }
 
@@ -735,13 +753,18 @@ static bool bindingAttrib(Parser *ps, const char *w, char *e, size_t cap)
                 secondary = !strcmp(v, "secondary");
             }
             snprintf(e, cap, secondary ? "gl_SecondaryColor" : "gl_Color");
+            ps->frag_slots |= secondary ? 2u : 1u;
         }
         else if (!strcmp(v, "texcoord"))
-            snprintf(e, cap, "gl_TexCoord[%d]", optIndex(ps, 0) & 7);
+        {
+            int n = optIndex(ps, 0) & 7;
+            snprintf(e, cap, "gl_TexCoord[%d]", n);
+            ps->frag_slots |= 4u << n;
+        }
         else if (!strcmp(v, "fogcoord"))
-            snprintf(e, cap, "vec4(gl_FogFragCoord, 0.0, 0.0, 1.0)");
+            snprintf(e, cap, "vec4(gl_FogFragCoord, 0.0, 0.0, 1.0)"), ps->frag_slots |= 1u << 10;
         else if (!strcmp(v, "position"))
-            snprintf(e, cap, "gl_FragCoord");
+            snprintf(e, cap, "gl_FragCoord"), ps->frag_slots |= 1u << 11;
         else
             fail(ps, "unknown fragment attribute '%s'", v);
         return true;
@@ -761,7 +784,12 @@ static int bindingResult(Parser *ps)
     if (ps->stage == VP)
     {
         if (!strcmp(v, "position"))
+        {
+            // ARB_vertex_program 2.14.4.5.1: the GL computes it
+            if (ps->position_invariant)
+                fail(ps, "result.position is written under ARB_position_invariant");
             return O_POS;
+        }
         if (!strcmp(v, "fogcoord"))
             return O_FOG;
         if (!strcmp(v, "pointsize"))
@@ -830,7 +858,8 @@ static bool paramBinding(Parser *ps, Items *it, bool single, bool allow_range)
     char w[32];
 
     it->n = 1;
-    if (constant(ps, it->e[0], sizeof(it->e[0]), single))
+    // a bare scalar is {s, s, s, s} wherever it appears
+    if (constant(ps, it->e[0], sizeof(it->e[0]), true))
         return true;
 
     if (!word(ps, w, sizeof(w)))
@@ -918,7 +947,6 @@ static void declare(Parser *ps)
                 return;
             if (!bindingAttrib(ps, target, s->expr, sizeof(s->expr)))
                 fail(ps, "expected an attribute");
-            ps->attribs++;
             return;
         }
         if (t == NULL)
@@ -948,7 +976,6 @@ static void declare(Parser *ps)
             return;
         if (!bindingAttrib(ps, w, s->expr, sizeof(s->expr)))
             fail(ps, "expected an attribute");
-        ps->attribs++;
         return;
     }
 
@@ -1111,7 +1138,7 @@ static void suffix(Parser *ps, char *out, bool mask)
 static void source(Parser *ps, char *out, size_t cap)
 {
     bool neg = false;
-    char base[200], sw[8];
+    char base[700], sw[8];
     Items it;
     char w[64];
 
@@ -1294,7 +1321,7 @@ static const char *swz(int n)
 
 static void instruction(Parser *ps, const char *op_in)
 {
-    char op[16], dst[96] = "", mask[8] = "", a[256] = "", b[256] = "", c[256] = "", expr[900];
+    char op[16], dst[96] = "", mask[8] = "", a[1024] = "", b[1024] = "", c[1024] = "", expr[3400];
     bool sat = false;
     int nsrc;
     bool scalar = false, address = false, kil = false;
@@ -1381,7 +1408,7 @@ static void instruction(Parser *ps, const char *op_in)
     source(ps, a, sizeof(a));
     if (!strcmp(op, "SWZ"))
     {
-        char src[256];
+        char src[1024];
         // SWZ takes a plain operand: drop the swizzle source() may have read
         snprintf(src, sizeof(src), "%s", a);
         expect(ps, ',');
@@ -1628,7 +1655,7 @@ static char *translate(const char *text, int len, int stage, MGLArbProgram *info
     info->tex = ps->tex;
     info->temps = ps->temps;
     info->params = ps->params;
-    info->attribs = ps->attribs;
+    info->attribs = __builtin_popcount(ps->stage == VP ? ps->conv_slots | ps->gen_slots : ps->frag_slots);
     info->address = ps->address;
     info->samplers = ps->samplers;
     info->generic = ps->generic;
@@ -1640,48 +1667,6 @@ static char *translate(const char *text, int len, int stage, MGLArbProgram *info
 }
 
 // --- the stand-ins for a stage without a program ------------------------------------
-
-static GLuint ffKey(GLMContext ctx, bool vertex_missing, bool fragment_missing)
-{
-    GLuint key = (vertex_missing ? 1u : 0) | (fragment_missing ? 2u : 0);
-
-    if (fragment_missing)
-        for (int u = 0; u < 4; u++)
-            if (C->tex[u].enabled & MGL_TEX_2D)
-                key |= 4u << u;
-    return key;
-}
-
-static char *ffVertex(void)
-{
-    Str b = { 0 };
-
-    add(&b, "#version 120\nvoid main() {\n"
-            "    gl_Position = ftransform();\n"
-            "    gl_FrontColor = gl_Color;\n"
-            "    gl_FrontSecondaryColor = gl_SecondaryColor;\n"
-            "    gl_FogFragCoord = abs((gl_ModelViewMatrix * gl_Vertex).z);\n");
-    for (int u = 0; u < 8; u++)
-        add(&b, "    gl_TexCoord[%d] = gl_TextureMatrix[%d] * gl_MultiTexCoord%d;\n", u, u, u);
-    add(&b, "}\n");
-    return b.s;
-}
-
-static char *ffFragment(GLuint key)
-{
-    Str b = { 0 };
-
-    add(&b, "#version 120\n");
-    for (int u = 0; u < 4; u++)
-        if (key & (4u << u))
-            add(&b, "uniform sampler2D mgl_arbS%d;\n", u);
-    add(&b, "void main() {\n    vec4 c = gl_Color;\n");
-    for (int u = 0; u < 4; u++)
-        if (key & (4u << u))
-            add(&b, "    c *= texture2D(mgl_arbS%d, gl_TexCoord[%d].xy);\n", u, u);
-    add(&b, "    gl_FragColor = c;\n}\n");
-    return b.s;
-}
 
 // --- objects ------------------------------------------------------------------------
 
@@ -1738,6 +1723,7 @@ static void dropLinks(GLMContext ctx, MGLArbProgram *p)
             MGLArbLink *gone = *l;
             *l = gone->next;
             mglDeleteProgram(ctx, gone->name);
+            free(gone->ff);
             free(gone);
         }
         else
@@ -2091,9 +2077,9 @@ int mglCompatArbGet(GLMContext ctx, GLenum pname, GLdouble *out)
         case GL_PROGRAM_ERROR_POSITION_ARB: out[0] = C->arb_error_pos; return 1;
         case GL_VERTEX_PROGRAM_ARB: out[0] = C->arb_enabled[VP]; return 1;
         case GL_FRAGMENT_PROGRAM_ARB: out[0] = C->arb_enabled[FP]; return 1;
-        case GL_MAX_PROGRAM_MATRICES_ARB: out[0] = 8; return 1;
-        case GL_MAX_PROGRAM_MATRIX_STACK_DEPTH_ARB: out[0] = 1; return 1;
-        case GL_CURRENT_MATRIX_STACK_DEPTH_ARB: out[0] = 1; return 1;
+        case GL_MAX_PROGRAM_MATRICES_ARB: out[0] = MGL_PROGRAM_MATRICES; return 1;
+        case GL_MAX_PROGRAM_MATRIX_STACK_DEPTH_ARB: out[0] = MGL_PROGRAM_MATRIX_DEPTH; return 1;
+        case GL_CURRENT_MATRIX_STACK_DEPTH_ARB: out[0] = mglCompatCurrentStackDepth(ctx); return 1;
         case GL_MAX_TEXTURE_COORDS_ARB: out[0] = 8; return 1;
     }
     return 0;
@@ -2115,9 +2101,9 @@ static GLuint compile(GLMContext ctx, GLenum type, const char *src)
     return s;
 }
 
-static MGLArbLink *link(GLMContext ctx, MGLArbProgram *vp, MGLArbProgram *fp, GLuint key)
+static MGLArbLink *link(GLMContext ctx, MGLArbProgram *vp, MGLArbProgram *fp, const uint8_t *key)
 {
-    char *vs = vp ? NULL : ffVertex(), *fs = fp ? NULL : ffFragment(key);
+    char *vs = vp ? NULL : mglCompatFFBridgeSource(ctx, key), *fs = fp ? NULL : mglCompatFFBridgeSource(ctx, key);
     const char *vsrc = vp ? vp->glsl : vs, *fsrc = fp ? fp->glsl : fs;
     GLenum err = STATE(error);
     MGLArbLink *l = NULL;
@@ -2165,9 +2151,11 @@ static MGLArbLink *link(GLMContext ctx, MGLArbProgram *vp, MGLArbProgram *fp, GL
     l->stage[FP] = fp;
     l->serial[VP] = vp ? vp->serial : 0;
     l->serial[FP] = fp ? fp->serial : 0;
-    l->ff_key = key;
+    memcpy(l->ff_key, key, sizeof(l->ff_key));
     l->name = p;
     l->prog = prog;
+    if (!vp || !fp)
+        l->ff = mglCompatFFBridge(ctx, key, p, prog);
     l->loc_local[VP] = mglGetUniformLocation(ctx, p, "mgl_arbVL");
     l->loc_env[VP] = mglGetUniformLocation(ctx, p, "mgl_arbVE");
     l->loc_local[FP] = mglGetUniformLocation(ctx, p, "mgl_arbFL");
@@ -2190,7 +2178,17 @@ out:
     return l;
 }
 
-Program *mglCompatArbProgram(GLMContext ctx)
+// ARB_vertex_program 2.14.1, ARB_fragment_program 3.11.1: an enabled stage
+// whose program has no valid string can't draw
+bool mglCompatArbInvalid(GLMContext ctx)
+{
+    for (int s = 0; ctx->compat && s < 2; s++)
+        if (C->arb_enabled[s] && (current(ctx, s) == NULL || current(ctx, s)->glsl == NULL))
+            return true;
+    return false;
+}
+
+Program *mglCompatArbProgram(GLMContext ctx, GLenum mode)
 {
     MGLArbProgram *vp = NULL, *fp = NULL;
     MGLArbLink *l;
@@ -2209,10 +2207,13 @@ Program *mglCompatArbProgram(GLMContext ctx)
     if (vp == NULL && fp == NULL)
         return NULL;
 
-    GLuint key = ffKey(ctx, vp == NULL, fp == NULL);
+    uint8_t key[sizeof(((MGLArbLink *)0)->ff_key)] = { 0 };
+
+    if (!vp || !fp)
+        mglCompatFFBridgeKey(ctx, mode, vp == NULL, key);
 
     for (l = C->arb_links; l; l = l->next)
-        if (l->stage[VP] == vp && l->stage[FP] == fp && l->ff_key == key &&
+        if (l->stage[VP] == vp && l->stage[FP] == fp && !memcmp(l->ff_key, key, sizeof(key)) &&
             (!vp || l->serial[VP] == vp->serial) && (!fp || l->serial[FP] == fp->serial))
             break;
 
@@ -2240,6 +2241,10 @@ Program *mglCompatArbProgram(GLMContext ctx)
         l->written = C->arb_serial;
     }
 
+    if (l->ff)
+        mglCompatFFBridgeWrite(ctx, l->ff);
+    C->arb_ff_vertex = vp ? NULL : l->prog;
+
     return l->prog;
 }
 
@@ -2251,6 +2256,7 @@ void mglCompatFreeArb(GLMContext ctx)
     {
         next = l->next;
         mglDeleteProgram(ctx, l->name);
+        free(l->ff);
         free(l);
     }
     C->arb_links = NULL;

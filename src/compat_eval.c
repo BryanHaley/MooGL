@@ -32,7 +32,6 @@
 
 #define C (ctx->compat)
 
-void mglVertexAttrib4f(GLMContext ctx, GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
 
 enum { MAP_COLOR, MAP_INDEX, MAP_NORMAL, MAP_TC1, MAP_TC2, MAP_TC3, MAP_TC4, MAP_V3, MAP_V4 };
 
@@ -118,6 +117,7 @@ static void setMap(GLMContext ctx, MGLEvalMap *m, GLfloat u1, GLfloat u2, GLint 
     ERROR_CHECK_RETURN(vorder >= 1 && vorder <= MGL_MAX_EVAL_ORDER, GL_INVALID_VALUE);               \
     ERROR_CHECK_RETURN(ustride >= k && vstride >= k, GL_INVALID_VALUE);                              \
     ERROR_CHECK_RETURN(points != NULL, GL_INVALID_VALUE);                                            \
+    ERROR_CHECK_RETURN(STATE(active_texture) == 0, GL_INVALID_OPERATION);                            \
                                                                                                      \
     GLfloat *packed = (GLfloat *)malloc((size_t)uorder * vorder * k * sizeof(GLfloat));              \
     if (packed == NULL)                                                                              \
@@ -169,12 +169,13 @@ static void cMap2d(GLMContext ctx, GLenum target, GLdouble u1, GLdouble u2, GLin
 
 static void grid1(GLMContext ctx, GLint n, GLfloat u1, GLfloat u2)
 {
-    ERROR_CHECK_RETURN(!C->in_begin, GL_INVALID_OPERATION);
-    ERROR_CHECK_RETURN(n > 0, GL_INVALID_VALUE);
-
+    // a compiled call reports its errors when the list runs
     GLuint args[4] = { OP_GRID1, (GLuint)n, bitsOf(u1), bitsOf(u2) };
     if (!listed(ctx, args, 4, NULL, 0))
         return;
+
+    ERROR_CHECK_RETURN(!C->in_begin, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(n > 0, GL_INVALID_VALUE);
 
     C->grid1_n = n;
     C->grid1[0] = u1;
@@ -183,12 +184,12 @@ static void grid1(GLMContext ctx, GLint n, GLfloat u1, GLfloat u2)
 
 static void grid2(GLMContext ctx, GLint un, GLfloat u1, GLfloat u2, GLint vn, GLfloat v1, GLfloat v2)
 {
-    ERROR_CHECK_RETURN(!C->in_begin, GL_INVALID_OPERATION);
-    ERROR_CHECK_RETURN(un > 0 && vn > 0, GL_INVALID_VALUE);
-
     GLuint args[7] = { OP_GRID2, (GLuint)un, bitsOf(u1), bitsOf(u2), (GLuint)vn, bitsOf(v1), bitsOf(v2) };
     if (!listed(ctx, args, 7, NULL, 0))
         return;
+
+    ERROR_CHECK_RETURN(!C->in_begin, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(un > 0 && vn > 0, GL_INVALID_VALUE);
 
     C->grid2_n[0] = un;
     C->grid2_n[1] = vn;
@@ -300,7 +301,7 @@ static void evalCoord(GLMContext ctx, int dims, double u, double v)
     if (on & (1u << MAP_COLOR))
     {
         evalMap(&maps[MAP_COLOR], MAP_COLOR, u, v, p, du, dv);
-        mglVertexAttrib4f(ctx, MGL_ATTR_COLOR, (GLfloat)p[0], (GLfloat)p[1], (GLfloat)p[2], (GLfloat)p[3]);
+        mglSlotAttrib4f(ctx, MGL_ATTR_COLOR, (GLfloat)p[0], (GLfloat)p[1], (GLfloat)p[2], (GLfloat)p[3]);
     }
 
     for (int t = MAP_TC4; t >= MAP_TC1; t--)
@@ -312,7 +313,7 @@ static void evalCoord(GLMContext ctx, int dims, double u, double v)
 
         evalMap(&maps[t], t, u, v, p, du, dv);
         memcpy(tc, p, (size_t)map_size[t] * sizeof(double));
-        mglVertexAttrib4f(ctx, MGL_ATTR_TEXCOORD0, (GLfloat)tc[0], (GLfloat)tc[1], (GLfloat)tc[2], (GLfloat)tc[3]);
+        mglSlotAttrib4f(ctx, MGL_ATTR_TEXCOORD0, (GLfloat)tc[0], (GLfloat)tc[1], (GLfloat)tc[2], (GLfloat)tc[3]);
         break;
     }
 
@@ -321,7 +322,7 @@ static void evalCoord(GLMContext ctx, int dims, double u, double v)
         if (on & (1u << MAP_NORMAL))
         {
             evalMap(&maps[MAP_NORMAL], MAP_NORMAL, u, v, p, du, dv);
-            mglVertexAttrib4f(ctx, MGL_ATTR_NORMAL, (GLfloat)p[0], (GLfloat)p[1], (GLfloat)p[2], 1);
+            mglSlotAttrib4f(ctx, MGL_ATTR_NORMAL, (GLfloat)p[0], (GLfloat)p[1], (GLfloat)p[2], 1);
         }
     }
 
@@ -346,14 +347,14 @@ static void evalCoord(GLMContext ctx, int dims, double u, double v)
         double len = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
 
         if (len > 0)
-            mglVertexAttrib4f(ctx, MGL_ATTR_NORMAL, (GLfloat)(n[0] / len), (GLfloat)(n[1] / len),
+            mglSlotAttrib4f(ctx, MGL_ATTR_NORMAL, (GLfloat)(n[0] / len), (GLfloat)(n[1] / len),
                               (GLfloat)(n[2] / len), 1);
     }
 
     mglCompatEmitVertex(ctx, (GLfloat)p[0], (GLfloat)p[1], (GLfloat)p[2], vmap == MAP_V4 ? (GLfloat)p[3] : 1);
 
     for (int s = 0; s < 3; s++)
-        mglVertexAttrib4f(ctx, slots[s], saved[s][0], saved[s][1], saved[s][2], saved[s][3]);
+        mglSlotAttrib4f(ctx, slots[s], saved[s][0], saved[s][1], saved[s][2], saved[s][3]);
 }
 
 // grid step i of n between a and b, landing exactly on b at the end

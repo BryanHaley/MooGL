@@ -421,6 +421,49 @@ GPU_TEST(spec_core_textures_a, border_colour_set_with_iv_is_normalized)
     glDeleteSamplers(1, &s);
 }
 
+// GL 4.6 core 2.2.2: an iv query gives the colour back through table 18.2
+GPU_TEST(spec_core_textures_a, border_colour_read_with_iv_comes_back_as_set)
+{
+    static const GLint ib[4] = { 0, 1, 2, 4 };
+    GLint got[4] = { 0 };
+    GLuint s = 0, t;
+
+    glCreateSamplers(1, &s);
+    glSamplerParameteriv(s, GL_TEXTURE_BORDER_COLOR, ib);
+    glGetSamplerParameteriv(s, GL_TEXTURE_BORDER_COLOR, got);
+    CHECK_MSG(!memcmp(got, ib, sizeof ib), "sampler gave %d %d %d %d", got[0], got[1], got[2], got[3]);
+
+    t = newTex(GL_TEXTURE_3D);
+    glTexParameteriv(GL_TEXTURE_3D, GL_TEXTURE_BORDER_COLOR, ib);
+    memset(got, 0, sizeof got);
+    glGetTexParameteriv(GL_TEXTURE_3D, GL_TEXTURE_BORDER_COLOR, got);
+    CHECK_MSG(!memcmp(got, ib, sizeof ib), "texture gave %d %d %d %d", got[0], got[1], got[2], got[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    dropTex(GL_TEXTURE_3D, t);
+    glDeleteSamplers(1, &s);
+}
+
+// GL 4.6 core 8.11.4: a level past the largest a texture can have is INVALID_VALUE
+GPU_TEST(spec_core_textures_a, get_texture_image_refuses_a_level_no_texture_can_have)
+{
+    GLuint t = 0;
+    GLint max_size = 0;
+    GLubyte px[16];
+
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
+    glCreateTextures(GL_TEXTURE_2D, 1, &t);
+    glTextureStorage2D(t, 1, GL_RGBA8, 2, 2);
+    mgl_drain_errors();
+
+    glGetTextureImage(t, max_size, GL_RGBA, GL_UNSIGNED_BYTE, sizeof px, px);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
+    glGetTextureImage(t, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof px, px);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteTextures(1, &t);
+}
+
 GPU_TEST(spec_core_textures_a, tex_parameter_leaves_the_bound_sampler_alone)
 {
     GLuint s = 0, t;

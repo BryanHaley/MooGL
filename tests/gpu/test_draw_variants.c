@@ -604,9 +604,10 @@ GPU_TEST(draw_variants, client_side_indices_reach_the_draw)
         glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &bound);
         CHECK_EQ_INT(bound, 0);
 
-        // with nothing bound, a null offset has no indices to read
+        // with nothing bound, a null offset has no indices to read: an
+        // undefined result, not an error (GL 4.6 10.3.10)
         glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, NULL);
-        CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
     }
 
     glUseProgram(0);

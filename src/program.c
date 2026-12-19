@@ -19,6 +19,7 @@
  */
 
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -502,6 +503,7 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
             memset(variant[c], 0, sizeof(*variant[c]));
         }
     }
+    mglFreeFragmentVariants(ptr);
 
     for (GLsizei i = 0; i < ptr->xfb_varying_count; i++)
         free(ptr->xfb_varyings[i]);
@@ -1857,17 +1859,27 @@ static void addStructUniformLeaves(spvc_compiler compiler, Program *ptr, int sta
         if (!st)
             continue;
 
-        // "uniform S s[3]" is s[0].a, s[1].a and so on, one struct after another
+        // "uniform S s[3]" is s[0].a, s[1].a and so on, one struct after
+        // another; "s[2][3]" is s[0][0] to s[1][2], the last subscript fastest
         GLint elems = 1;
         unsigned es = 0, ea = 1;
+        unsigned nd = spvc_type_get_num_array_dimensions(t);
+        GLint dims[4] = { 1, 1, 1, 1 };
 
-        if (spvc_type_get_num_array_dimensions(t) > 0)
+        if (nd > 4)
+            continue;
+
+        // SPIRV-Cross keeps the innermost size first
+        for (unsigned d = 0; d < nd; d++)
         {
-            unsigned dim = spvc_type_get_array_dimension(t, 0);
+            unsigned dim = spvc_type_get_array_dimension(t, d);
 
-            elems = dim ? (GLint)dim : 1;
-            mslTypeLayout(compiler, st_id, &es, &ea, 0);
+            dims[nd - 1 - d] = dim ? (GLint)dim : 1;
+            elems *= dims[nd - 1 - d];
         }
+
+        if (nd > 0)
+            mslTypeLayout(compiler, st_id, &es, &ea, 0);
 
         total = countStructLeaves(compiler, st, 0) * (GLuint)elems;
 
@@ -1883,10 +1895,17 @@ static void addStructUniformLeaves(spvc_compiler compiler, Program *ptr, int sta
         {
             char name[256];
 
-            if (spvc_type_get_num_array_dimensions(t) > 0)
-                snprintf(name, sizeof name, "%s[%d]", list->list[i].name, e);
-            else
-                snprintf(name, sizeof name, "%s", list->list[i].name);
+            size_t len = (size_t)snprintf(name, sizeof name, "%s", list->list[i].name);
+
+            for (unsigned d = 0, rest = (unsigned)e; d < nd && len < sizeof name; d++)
+            {
+                GLint below = 1;
+
+                for (unsigned k = d + 1; k < nd; k++)
+                    below *= dims[k];
+                len += (size_t)snprintf(name + len, sizeof name - len, "[%u]", rest / (unsigned)below);
+                rest %= (unsigned)below;
+            }
 
             flattenStructLeaves(compiler, ptr, stage, st, st_id, name,
                                 0, e * (GLint)es, leaves, &n, total);
@@ -2435,9 +2454,25 @@ static const struct { const char *name, *sig, *plain; } texWrapHelpers[] = {
       "Tex t, float2 c, int2 o0, int2 o1, int2 o2, int2 o3, uint comp, bool each) {",
       "template<typename T, typename Tex> inline vec<T, 4> spvGatherBorder(vec<T, 4> v, constant spvTexParam&, "
       "Tex, float2, int2, int2, int2, int2, uint, bool) { return v; }" },
+    { " spvTexBorderDref(",
+      "static inline float spvTexBorderDref(float v, constant spvTexParam& p, float r, float3 c, float3 sz, "
+      "float lod, float levels) {",
+      "static inline float spvTexBorderDref(float v, constant spvTexParam&, float, float3, float3, float, float) "
+      "{ return v; }" },
+    { " spvGatherBorderDref(",
+      "template<typename T, typename Tex> inline vec<T, 4> spvGatherBorderDref(vec<T, 4> v, constant spvTexParam& p, "
+      "Tex t, float2 c, int2 o0, int2 o1, int2 o2, int2 o3, float r, bool each) {",
+      "template<typename T, typename Tex> inline vec<T, 4> spvGatherBorderDref(vec<T, 4> v, constant spvTexParam&, "
+      "Tex, float2, int2, int2, int2, int2, float, bool) { return v; }" },
     { " spvCubeClamp(",
       "template<typename T> inline float3 spvCubeClamp(float3 d, constant spvTexParam& p, T t, float lod) {",
       "template<typename T> inline float3 spvCubeClamp(float3 d, constant spvTexParam&, T, float) { return d; }" },
+    { " spvFetchDecode(",
+      "static inline float4 spvFetchDecode(float4 v, constant spvTexParam& p) {",
+      "static inline float4 spvFetchDecode(float4 v, constant spvTexParam&) { return v; }" },
+    { " spvDrefClamp(",
+      "static inline float spvDrefClamp(float d, constant spvTexParam& p) {",
+      "static inline float spvDrefClamp(float d, constant spvTexParam&) { return d; }" },
 };
 
 // The names SPIRV-Cross declares as parameter records (spvTexParams,
@@ -2453,7 +2488,7 @@ static bool texParamNamesAdd(TexParamNames *names, const char *line, size_t ll)
     {
         size_t dl = strlen(decl[d]);
 
-        for (const char *at = line; (at = strstr(at, decl[d])) && at + dl <= line + ll; at += dl)
+        for (const char *at = line; (at = memmem(at, (size_t)(line + ll - at), decl[d], dl)); at += dl)
         {
             const char *n = at + dl, *e = n;
 
@@ -2573,6 +2608,9 @@ char *mglFenceTexWrap(const char *msl)
     size_t len = strlen(msl), helpers = 0, biases = 0, extra = 0;
     TexParamNames names = { .count = 0 };
 
+    if (!strstr(msl, "spvTexParam"))
+        goto unfenced;
+
     // the record names, from every line but the helpers' own
     for (const char *line = msl; *line; )
     {
@@ -2604,7 +2642,7 @@ char *mglFenceTexWrap(const char *msl)
         }
 
         if (!helper && strncmp(line, "struct spvTexParam ", 19))
-            for (const char *b = line; (b = strstr(b, bias)) && b < line + ll; b += sizeof bias - 1)
+            for (const char *b = line; (b = memmem(b, (size_t)(line + ll - b), bias, sizeof bias - 1)); b += sizeof bias - 1)
             {
                 if (isalnum((unsigned char)b[sizeof bias - 1]) || b[sizeof bias - 1] == '_')
                     continue;
@@ -2646,7 +2684,7 @@ char *mglFenceTexWrap(const char *msl)
         {
             const char *from = line;
 
-            for (const char *b = line; (b = strstr(b, bias)) && b < line + ll; b += sizeof bias - 1)
+            for (const char *b = line; (b = memmem(b, (size_t)(line + ll - b), bias, sizeof bias - 1)); b += sizeof bias - 1)
             {
                 if (isalnum((unsigned char)b[sizeof bias - 1]) || b[sizeof bias - 1] == '_')
                     continue;
@@ -3016,6 +3054,7 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
         spvc_compiler_options_set_uint(options, SPVC_COMPILER_OPTION_MSL_TEXTURE_PARAMS_BUFFER_INDEX,
                                        own_slot ? MGL_TEX_PARAM_MSL_SLOT : MGL_VERTEX_TEX_PARAM_MSL_SLOT);
         spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_MSL_SPARSE_IMAGE_GUARDS, SPVC_TRUE);
+        spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_MSL_IMAGE_BOUNDS_GUARDS, SPVC_TRUE);
     }
 
     if (stage == _VERTEX_SHADER || stage == _TESS_EVALUATION_SHADER || stage == _FRAGMENT_SHADER)
@@ -3210,8 +3249,9 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
                 spvc_compiler_options_set_uint(options, SPVC_COMPILER_OPTION_MSL_SHADER_INPUT_BUFFER_INDEX, MGL_TESS_CONTROL_OUT_INDEX);
                 spvc_compiler_options_set_uint(options, SPVC_COMPILER_OPTION_MSL_SHADER_PATCH_INPUT_BUFFER_INDEX, MGL_TESS_PATCH_OUT_INDEX);
                 spvc_compiler_options_set_uint(options, SPVC_COMPILER_OPTION_MSL_SHADER_TESS_FACTOR_OUTPUT_BUFFER_INDEX, MGL_TESS_LEVEL_INDEX);
-                spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_MSL_TESS_DOMAIN_ORIGIN_LOWER_LEFT,
-                                               ptr->tess.lower_left ? SPVC_TRUE : SPVC_FALSE);
+                // no domain flip: GL's quad edges then match Metal's one for one,
+                // and the winding is turned round instead (mtlWindingFor)
+                spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_MSL_TESS_DOMAIN_ORIGIN_LOWER_LEFT, SPVC_FALSE);
 
                 // the evaluation shader's SPIR-V does not say how many control
                 // points a patch has; that is the control shader's business
@@ -3508,7 +3548,7 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
             case _MESH_SHADER: snprintf(entry_point, sizeof(entry_point), "mgl_mesh_main"); break;
             default: // CRITICAL FIX: Handle error gracefully instead of crashing
             MGL_ERR("MGL ERROR: Critical error in program.c at line %d\n", __LINE__);
-            STATE(error) = GL_INVALID_OPERATION;
+            ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
         }
     }
 
@@ -4480,6 +4520,57 @@ static bool mglInternalBlock(const char *name)
     return name && (!strncmp(name, "mgl", 3) || !strncmp(name, "Mgl", 3)) && isupper((unsigned char)name[3]);
 }
 
+static int wordCount(const char *src, const char *word)
+{
+    size_t n = strlen(word);
+    int count = 0;
+
+    for (const char *at = src ? strstr(src, word) : NULL; at; at = strstr(at + n, word))
+        if ((at == src || !(isalnum((unsigned char)at[-1]) || at[-1] == '_')) &&
+            !(isalnum((unsigned char)at[n]) || at[n] == '_'))
+            count++;
+
+    return count;
+}
+
+// GL 4.6 7.4.1: in one program, a fragment input the shader reads needs a
+// vertex output of the same name, or of the same declared location
+static const char *interfaceProblem(Program *ptr)
+{
+    Shader *vs = ptr->shader_slots[_VERTEX_SHADER], *fs = ptr->shader_slots[_FRAGMENT_SHADER];
+
+    if (!vs || !fs || vs->stand_in || fs->stand_in || ptr->separable || vs->spirv_binary || fs->spirv_binary || ptr->geom_shader ||
+        ptr->shader_slots[_TESS_CONTROL_SHADER] || ptr->shader_slots[_TESS_EVALUATION_SHADER])
+        return NULL;
+
+    const char *fsrc = fs->pp_src ? fs->pp_src : fs->src;
+    const char *vsrc = vs->pp_src ? vs->pp_src : vs->src;
+    SpirvResourceList *in = &ptr->spirv_resources_list[_FRAGMENT_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT];
+    SpirvResourceList *out = &ptr->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_OUTPUT];
+
+    for (GLuint i = 0; i < in->count; i++)
+    {
+        const char *name = in->list[i].name;
+        GLint loc = explicitLayout(fsrc, name, "location", "in");
+        bool matched = false;
+
+        if (!name || !name[0] || !strncmp(name, "gl_", 3) || !strncasecmp(name, "mgl", 3) ||
+            in->list[i].gl_type == 0 || wordCount(fsrc, name) < 2)
+            continue;
+
+        // a block's members take locations of their own, which this does not follow
+        for (GLuint o = 0; o < out->count && !matched; o++)
+            matched = (out->list[o].name && !strcmp(out->list[o].name, name)) ||
+                      (loc >= 0 && out->list[o].gl_type == 0) ||
+                      (loc >= 0 && out->list[o].name && explicitLayout(vsrc, out->list[o].name, "location", "out") == loc);
+
+        if (!matched)
+            return "link failed: a fragment shader input has no matching vertex shader output";
+    }
+
+    return NULL;
+}
+
 // GL 4.6 7.6.2 and 7.8, 19.1: a program over a stage's block, shared memory or
 // work group limits does not link
 static const char *limitProblem(GLMContext ctx, Program *ptr)
@@ -4542,6 +4633,13 @@ static const char *limitProblem(GLMContext ctx, Program *ptr)
             if (!in->list[i].name || mglInternalBlock(in->list[i].name))
                 continue;
 
+            // a compatibility built-in such as gl_Color has its own slot past the generic ones
+            if (!strncmp(in->list[i].name, "mgl_", 4))
+                continue;
+
+            if (loc != MGL_NO_LOCATION && loc + n > (GLuint)ctx->state.max_vertex_attribs)
+                return "link failed: a vertex input runs past GL_MAX_VERTEX_ATTRIBS";
+
             // inputs bound to the same location (ES 1.00 aliasing) count once
             if (loc != MGL_NO_LOCATION && loc + n <= 64)
             {
@@ -4557,6 +4655,9 @@ static const char *limitProblem(GLMContext ctx, Program *ptr)
         if (used > (GLuint)ctx->state.max_vertex_attribs)
             return "link failed: the vertex inputs need more than GL_MAX_VERTEX_ATTRIBS locations";
     }
+
+    if (interfaceProblem(ptr))
+        return interfaceProblem(ptr);
 
     if (ptr->shader_slots[_COMPUTE_SHADER])
     {
@@ -5313,6 +5414,17 @@ static void linkGeometryCapture(Program *pptr)
 
     if (gs == NULL)
         return;
+
+    // GLSL 4.60 8.12: more than one stream needs points out
+    for (int i = 0; !pptr->synthetic_gs && pptr->geom.out_primitive != GL_POINTS && i < pptr->geom.out_count; i++)
+        if (pptr->geom.out_streams[i] != 0)
+        {
+            pptr->link_status = GL_FALSE;
+            pptr->validate_status = GL_FALSE;
+            free(pptr->log);
+            pptr->log = strdup("link failed: a geometry shader writes a stream other than 0 but does not output points\n");
+            return;
+        }
 
     glslang_shader_t *gs_glsl = pptr->synthetic_gs ? stageGlsl(pptr, writer, 0)
                               : gs == pptr->shader_slots[_GEOMETRY_SHADER] ? stageGlsl(pptr, _GEOMETRY_SHADER, 0)
@@ -6594,6 +6706,32 @@ static bool blockElementsUsed(const Spirv *sp, const char *name, uint64_t *used)
 
 // glslang marks every element of a block array as used by a stage that uses
 // any of them; GL asks which elements that stage actually reads
+// an output with no index in the shader takes the one glBindFragDataLocationIndexed gave
+static void applyFragDataIndexBinds(Program *p)
+{
+    Shader *fs = p->shader_slots[_FRAGMENT_SHADER];
+
+    for (GLint r = 0; r < p->resources.count[MGL_RES_PROGRAM_OUTPUT]; r++)
+    {
+        MglResource *o = &p->resources.list[MGL_RES_PROGRAM_OUTPUT][r];
+        char base[256];
+
+        if (!o->name || !strncmp(o->name, "gl_", 3))
+            continue;
+
+        snprintf(base, sizeof(base), "%s", o->name);
+        if (strchr(base, '['))
+            *strchr(base, '[') = 0;
+
+        if (fs && fs->src && explicitLayout(fs->src, base, "index", "out") >= 0)
+            continue;
+
+        for (GLint b = 0; b < p->frag_bind_count; b++)
+            if (p->frag_binds[b].name && !strcmp(p->frag_binds[b].name, base))
+                o->location_index = (GLint)p->frag_binds[b].index;
+    }
+}
+
 static void markBlockElementUse(Program *pptr, int kind)
 {
     for (GLint b = 0; b < pptr->resources.count[kind]; b++)
@@ -6734,6 +6872,9 @@ static void reflectProgram(GLMContext ctx, Program *pptr)
     }
 
     mglBlobFree(&cached);
+    applyFragDataIndexBinds(pptr);
+    pptr->blend_support = mglBlendSupportOf(pptr->stage_pp_src[_FRAGMENT_SHADER] ? pptr->stage_pp_src[_FRAGMENT_SHADER]
+                                                                                : pptr->stage_src[_FRAGMENT_SHADER]);
     markBlockElementUse(pptr, MGL_RES_UNIFORM_BLOCK);
     markBlockElementUse(pptr, MGL_RES_STORAGE_BLOCK);
     dropInactiveStructMembers(pptr);
@@ -6743,6 +6884,72 @@ static void reflectProgram(GLMContext ctx, Program *pptr)
 
 static bool xfbSpecial(const char *name, GLint *skip);
 static GLint glTypeComponents(GLenum type);
+static GLint numericComponents(GLenum type);
+
+// GL 4.6 7.6: a stage's default-block uniforms have to fit its
+// MAX_*_UNIFORM_COMPONENTS, and its samplers its texture units
+GLenum mglSamplerTarget(GLenum type);
+
+static const char *uniformComponentsProblem(GLMContext ctx, Program *p)
+{
+    const GLuint limit[_MAX_SHADER_TYPES] = {
+        [_VERTEX_SHADER] = STATE_VAR(max_vertex_uniform_components),
+        [_TESS_CONTROL_SHADER] = STATE_VAR(max_tess_control_uniform_components),
+        [_TESS_EVALUATION_SHADER] = STATE_VAR(max_tess_evaluation_uniform_components),
+        [_GEOMETRY_SHADER] = STATE_VAR(max_geometry_uniform_components),
+        [_FRAGMENT_SHADER] = STATE_VAR(max_fragment_uniform_components),
+        [_COMPUTE_SHADER] = STATE_VAR(max_compute_uniform_components),
+    };
+    const MglResource *u = p->resources.list[MGL_RES_UNIFORM];
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+    {
+        GLuint used = 0;
+
+        if (limit[s] == 0 || p->shader_slots[s] == NULL)
+            continue;
+
+        for (GLint i = 0; i < p->resources.count[MGL_RES_UNIFORM]; i++)
+        {
+            // samplers, images and atomic counters have their own limits
+            if (u[i].block_index >= 0 || !((u[i].stages >> s) & 1u) || !strncmp(u[i].name, "mgl", 3))
+                continue;
+
+            used += (GLuint)numericComponents(u[i].type) * (GLuint)(u[i].array_size > 0 ? u[i].array_size : 1);
+        }
+
+        if (used > limit[s])
+            return "link failed: a stage's uniforms need more components than it has";
+    }
+
+    // 7.6.1: each active sampler counts against its stage's texture units
+    const GLuint units[_MAX_SHADER_TYPES] = {
+        [_VERTEX_SHADER] = STATE_VAR(max_vertex_texture_image_units),
+        [_TESS_CONTROL_SHADER] = STATE_VAR(max_tess_control_texture_image_units),
+        [_TESS_EVALUATION_SHADER] = STATE_VAR(max_tess_evaluation_texture_image_units),
+        [_GEOMETRY_SHADER] = STATE_VAR(max_geometry_texture_image_units),
+        [_FRAGMENT_SHADER] = STATE_VAR(max_texture_image_units),
+        [_COMPUTE_SHADER] = STATE_VAR(max_compute_texture_image_units),
+    };
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+    {
+        GLuint used = 0;
+
+        if (units[s] == 0 || p->shader_slots[s] == NULL)
+            continue;
+
+        for (GLint i = 0; i < p->resources.count[MGL_RES_UNIFORM]; i++)
+            if (u[i].block_index < 0 && ((u[i].stages >> s) & 1u) && strncmp(u[i].name, "mgl", 3) &&
+                mglSamplerTarget(u[i].type))
+                used += (GLuint)(u[i].array_size > 0 ? u[i].array_size : 1);
+
+        if (used > units[s])
+            return "link failed: a stage uses more samplers than it has texture units";
+    }
+
+    return NULL;
+}
 
 // GL 4.6 section 11.1.2.1: every name given for feedback has to be something
 // the last stage before the rasteriser writes, and none may be given twice.
@@ -7142,6 +7349,539 @@ bool mglBuildBothBuffersFragment(GLMContext ctx, Program *pptr)
     pthread_mutex_unlock(&variant_lock);
 
     return true;
+}
+
+/* ---------- logic op (GL 4.6 17.3.9) ---------- */
+
+// Metal has no logic op: the fragment stage reads each attachment's colour
+// ([[color(n)]]) and combines the two as integers of the attachment's width.
+struct MGLFragVariant {
+    Spirv *base;
+    const char *base_msl;
+    MGLFragKey key;
+    Spirv fs;                           // msl_str NULL: the stage needs no change
+    struct MGLFragVariant *next;
+};
+
+static const char *logicOpExpr(GLenum op)
+{
+    switch (op)
+    {
+        case GL_CLEAR:          return "uint4(0)";
+        case GL_AND:            return "s & d";
+        case GL_AND_REVERSE:    return "s & ~d";
+        case GL_AND_INVERTED:   return "~s & d";
+        case GL_NOOP:           return "d";
+        case GL_XOR:            return "s ^ d";
+        case GL_OR:             return "s | d";
+        case GL_NOR:            return "~(s | d)";
+        case GL_EQUIV:          return "~(s ^ d)";
+        case GL_INVERT:         return "~d";
+        case GL_OR_REVERSE:     return "s | ~d";
+        case GL_COPY_INVERTED:  return "~s";
+        case GL_OR_INVERTED:    return "~s | d";
+        case GL_NAND:           return "~(s & d)";
+        case GL_SET:            return "uint4(0xFFFFFFFFu)";
+        default:                return "s";
+    }
+}
+
+// KHR_blend_equation_advanced, on premultiplied colours: f is the equation's
+// blend of the unpremultiplied colours
+static const char *kAdvancedHelpers =
+    "static inline float mgl_adv_lum(float3 c) { return dot(c, float3(0.30, 0.59, 0.11)); }\n"
+    "static inline float3 mgl_adv_clip(float3 c)\n"
+    "{\n"
+    "    float l = mgl_adv_lum(c), lo = min(c.r, min(c.g, c.b)), hi = max(c.r, max(c.g, c.b));\n"
+    "    if (lo < 0.0) c = l + (c - l) * l / (l - lo);\n"
+    "    if (hi > 1.0) c = l + (c - l) * (1.0 - l) / (hi - l);\n"
+    "    return c;\n"
+    "}\n"
+    "static inline float3 mgl_adv_setlum(float3 c, float3 l) { return mgl_adv_clip(c + (mgl_adv_lum(l) - mgl_adv_lum(c))); }\n"
+    "static inline float mgl_adv_sat(float3 c) { return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)); }\n"
+    "static inline float3 mgl_adv_setlumsat(float3 c, float3 s, float3 l)\n"
+    "{\n"
+    "    float sb = mgl_adv_sat(c);\n"
+    "    float3 r = sb > 0.0 ? (c - min(c.r, min(c.g, c.b))) * mgl_adv_sat(s) / sb : float3(0.0);\n"
+    "    return mgl_adv_setlum(r, l);\n"
+    "}\n"
+    "static inline float3 mgl_adv_f(float3 s, float3 d) { %s }\n"
+    "static inline float4 mgl_adv_blend(float4 src, float4 dst)\n"
+    "{\n"
+    "    float3 s = src.a > 0.0 ? src.rgb / src.a : float3(0.0);\n"
+    "    float3 d = dst.a > 0.0 ? dst.rgb / dst.a : float3(0.0);\n"
+    "    float p0 = src.a * dst.a, p1 = src.a * (1.0 - dst.a), p2 = dst.a * (1.0 - src.a);\n"
+    "    return float4(mgl_adv_f(s, d) * p0 + s * p1 + d * p2, p0 + p1 + p2);\n"
+    "}\n";
+
+static const char *advancedExpr(GLenum eq)
+{
+    switch (eq)
+    {
+        case 0x9294: return "return s * d;";
+        case 0x9295: return "return s + d - s * d;";
+        case 0x9296: return "return select(1.0 - 2.0 * (1.0 - s) * (1.0 - d), 2.0 * s * d, d <= 0.5);";
+        case 0x9297: return "return min(s, d);";
+        case 0x9298: return "return max(s, d);";
+        case 0x9299: return "return select(select(min(float3(1.0), d / max(1.0 - s, float3(1e-30))), float3(1.0), s >= 1.0), float3(0.0), d <= 0.0);";
+        case 0x929A: return "return select(select(1.0 - min(float3(1.0), (1.0 - d) / max(s, float3(1e-30))), float3(0.0), s <= 0.0), float3(1.0), d >= 1.0);";
+        case 0x929B: return "return select(1.0 - 2.0 * (1.0 - s) * (1.0 - d), 2.0 * s * d, s <= 0.5);";
+        case 0x929C: return "return select(select(d + (2.0 * s - 1.0) * (sqrt(d) - d), "
+                            "d + (2.0 * s - 1.0) * d * ((16.0 * d - 12.0) * d + 3.0), d <= 0.25), "
+                            "d - (1.0 - 2.0 * s) * d * (1.0 - d), s <= 0.5);";
+        case 0x929E: return "return abs(d - s);";
+        case 0x92A0: return "return s + d - 2.0 * s * d;";
+        case 0x92AD: return "return mgl_adv_setlumsat(s, d, d);";
+        case 0x92AE: return "return mgl_adv_setlumsat(d, s, d);";
+        case 0x92AF: return "return mgl_adv_setlum(s, d);";
+        default:     return "return mgl_adv_setlum(d, s);";
+    }
+}
+
+static const char *kLogicHelpers =
+    "static inline uint4 mgl_lop_op(uint4 s, uint4 d) { return %s; }\n"
+    "static inline uint4 mgl_lop_mask(uint4 b) { return select((uint4(1) << min(b, uint4(31))) - 1u, uint4(0xFFFFFFFFu), b >= 32u); }\n"
+    "static inline float4 mgl_lop_unorm(float4 s, float4 d, uint4 b)\n"
+    "{\n"
+    "    uint4 m = mgl_lop_mask(b);\n"
+    "    float4 f = float4(m);\n"
+    "    uint4 r = mgl_lop_op(uint4(rint(saturate(s) * f)), uint4(rint(saturate(d) * f))) & m;\n"
+    "    return select(float4(r) / f, s, b == 0u);\n"
+    "}\n"
+    "static inline float4 mgl_lop_snorm(float4 s, float4 d, uint4 b)\n"
+    "{\n"
+    "    uint4 w = max(b, uint4(2));\n"
+    "    float4 f = float4(mgl_lop_mask(w) >> 1);\n"
+    "    uint4 r = mgl_lop_op(uint4(int4(rint(clamp(s, -1.0, 1.0) * f))), uint4(int4(rint(clamp(d, -1.0, 1.0) * f)))) & mgl_lop_mask(w);\n"
+    "    int4 v = int4(r << (32u - w)) >> int4(32u - w);\n"
+    "    return select(max(float4(v) / f, -1.0), s, b == 0u);\n"
+    "}\n"
+    "static inline uint4 mgl_lop_uint(uint4 s, uint4 d, uint4 b) { return select(mgl_lop_op(s, d) & mgl_lop_mask(b), s, b == 0u); }\n"
+    "static inline int4 mgl_lop_sint(int4 s, int4 d, uint4 b)\n"
+    "{\n"
+    "    uint4 w = max(b, uint4(1));\n"
+    "    uint4 r = mgl_lop_op(uint4(s), uint4(d)) & mgl_lop_mask(w);\n"
+    "    return select(int4(r << (32u - w)) >> int4(32u - w), s, b == 0u);\n"
+    "}\n\n";
+
+static void appendf(char **buf, size_t *len, size_t *cap, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    va_start(ap, fmt);
+    n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n < 0 || *buf == NULL)
+        return;
+    if (*len + (size_t)n + 1 > *cap)
+    {
+        size_t c = (*cap + (size_t)n + 1) * 2;
+        char *b = realloc(*buf, c);
+
+        if (b == NULL)
+        {
+            free(*buf);
+            *buf = NULL;
+            return;
+        }
+        *buf = b;
+        *cap = c;
+    }
+    va_start(ap, fmt);
+    vsnprintf(*buf + *len, *cap - *len, fmt, ap);
+    va_end(ap);
+    *len += (size_t)n;
+}
+
+// the name of the parameter with this attribute in the signature [from, to), or NULL
+static bool paramNamed(const char *from, const char *to, const char *attr, char *name, size_t size)
+{
+    const char *a = strstr(from, attr), *e, *b;
+
+    if (a == NULL || a >= to)
+        return false;
+    e = a;
+    while (e > from && e[-1] == ' ')
+        e--;
+    b = e;
+    while (b > from && (isalnum((unsigned char)b[-1]) || b[-1] == '_'))
+        b--;
+    if (b == e || (size_t)(e - b) >= size)
+        return false;
+    snprintf(name, size, "%.*s", (int)(e - b), b);
+    return true;
+}
+
+// the fragment function without its [[sample_id]] input, which reads as 0
+// instead; NULL when there is none
+static char *sampleZeroMsl(const char *msl, const char *entry)
+{
+    char start[512];
+    const char *fn, *sig_end, *attr, *pb, *pe, *body;
+    char name[128];
+    char *out = NULL;
+    size_t len = 0, cap = strlen(msl) + 256;
+
+    snprintf(start, sizeof start, " %s(", entry);
+    fn = strstr(msl, start);
+    sig_end = fn ? strstr(fn, ")\n") : NULL;
+    attr = sig_end ? strstr(fn, " [[sample_id]]") : NULL;
+    if (attr == NULL || attr > sig_end || !paramNamed(fn, sig_end, " [[sample_id]]", name, sizeof name))
+        return NULL;
+    body = strstr(sig_end, "\n{\n");
+    if (body == NULL)
+        return NULL;
+    body += 3;
+
+    // the parameter with the comma before it, or after it when it comes first
+    pb = attr;
+    while (pb > fn && pb[-1] != ',' && pb[-1] != '(')
+        pb--;
+    pe = attr + strlen(" [[sample_id]]");
+    if (pb[-1] == ',')
+        pb--;
+    else if (*pe == ',')
+        pe++;
+    while (*pe == ' ')
+        pe++;
+
+    out = malloc(cap);
+    if (out == NULL)
+        return NULL;
+    out[0] = 0;
+    appendf(&out, &len, &cap, "%.*s%.*s", (int)(pb - msl), msl, (int)(body - pe), pe);
+    appendf(&out, &len, &cap, "    uint %s = 0u;\n%s", name, body);
+    return out;
+}
+
+static char *fragVariantMslWith(const char *msl, const char *entry, const MGLFragKey *key);
+
+static char *fragVariantMsl(const char *msl, const char *entry, const MGLFragKey *key)
+{
+    char *fixed = key->sample_zero ? sampleZeroMsl(msl, entry) : NULL;
+    char *out = fragVariantMslWith(fixed ? fixed : msl, entry, key);
+
+    if (out == NULL)
+        return fixed;
+    free(fixed);
+    return out;
+}
+
+static char *fragVariantMslWith(const char *msl, const char *entry, const MGLFragKey *key)
+{
+    char head[256], start[512], vstart[512], pos[128] = "", depth[128] = "";
+    const char *sb = NULL, *se = NULL, *fn, *open, *sig_end, *line;
+    char type[MAX_COLOR_ATTACHMENTS][64], name[MAX_COLOR_ATTACHMENTS][128];
+    bool have[MAX_COLOR_ATTACHMENTS] = { false }, logic = false, is_void = false, add_depth = false;
+    bool adv = false;
+    char *out = NULL, *apply = NULL;
+    size_t len = 0, cap = 0, alen = 0, acap = 1024;
+
+    snprintf(head, sizeof head, "struct %s_out", entry);
+    snprintf(start, sizeof start, "fragment %s_out %s(", entry, entry);
+    snprintf(vstart, sizeof vstart, "fragment void %s(", entry);
+
+    fn = strstr(msl, start);
+    if (fn)
+    {
+        sb = strstr(msl, head);
+        se = sb ? strstr(sb, "};") : NULL;
+        if (!sb || !se)
+            return NULL;
+        open = fn + strlen(start);
+    }
+    else
+    {
+        fn = strstr(msl, vstart);
+        if (fn == NULL)
+            return NULL;
+        is_void = true;
+        open = fn + strlen(vstart);
+    }
+    sig_end = strstr(open, ")\n");
+    if (sig_end == NULL)
+        return NULL;
+
+    // members: "    <type> <name> [[color(<k>)...]];"
+    for (line = sb; (key->op || key->adv) && line && line < se; line = strchr(line, '\n'), line = line ? line + 1 : NULL)
+    {
+        const char *c = strstr(line, "[[color(");
+        const char *eol = strchr(line, '\n');
+        char t[64], n[128];
+        int k;
+
+        if (!c || !eol || c > eol || sscanf(line, " %63s %127s", t, n) != 2)
+            continue;
+        k = atoi(c + 8);
+        if (k < 0 || k >= MAX_COLOR_ATTACHMENTS)
+            continue;
+        if (key->op && key->kind[k] != MGL_LOGIC_NONE)
+            have[k] = logic = true;
+        else if (key->adv && k == 0)
+            adv = true;
+        else
+            continue;
+        snprintf(type[k], sizeof type[k], "%s", t);
+        snprintf(name[k], sizeof name[k], "%s", n);
+    }
+
+    // dual-source output has no attachment to read for its second colour
+    if (logic || adv)
+    {
+        const char *dual = strstr(sb, "index(1)");
+
+        if (dual && dual < se)
+            logic = adv = false;
+    }
+
+    if (key->depth_clamp || key->point_offset)
+    {
+        for (line = sb; line && line < se; line = strchr(line, '\n'), line = line ? line + 1 : NULL)
+        {
+            const char *d = strstr(line, "[[depth(");
+            const char *eol = strchr(line, '\n');
+            char t[64];
+
+            if (d && eol && d < eol && sscanf(line, " %63s %127s", t, depth) == 2)
+                break;
+            depth[0] = 0;
+        }
+        if (depth[0] == 0)
+        {
+            add_depth = true;
+            snprintf(depth, sizeof depth, "mgl_depth");
+            if (!paramNamed(open, sig_end, " [[position]]", pos, sizeof pos))
+                snprintf(pos, sizeof pos, "mgl_pos");
+        }
+    }
+
+    if (!logic && !adv && !key->depth_clamp && !(key->point_offset && add_depth))
+        return NULL;
+
+    apply = malloc(acap);
+    if (apply)
+        apply[0] = 0;
+    for (int k = 0; logic && k < MAX_COLOR_ATTACHMENTS; k++)
+    {
+        static const char *const sw[] = { "", "x", "xy", "xyz", "xyzw" };
+        const char *helper, *vec;
+        size_t tl;
+        int n;
+
+        if (!have[k])
+            continue;
+        tl = strlen(type[k]);
+        n = isdigit((unsigned char)type[k][tl - 1]) ? type[k][tl - 1] - '0' : 1;
+        if (n < 1 || n > 4)
+            n = 4;
+        switch (key->kind[k])
+        {
+            case MGL_LOGIC_UNORM: helper = "mgl_lop_unorm"; vec = "float"; break;
+            case MGL_LOGIC_SNORM: helper = "mgl_lop_snorm"; vec = "float"; break;
+            case MGL_LOGIC_UINT:  helper = "mgl_lop_uint";  vec = "uint";  break;
+            default:              helper = "mgl_lop_sint";  vec = "int";   break;
+        }
+        appendf(&apply, &alen, &acap,
+                "{ %s4 s_ = %s4(0); s_.%s = %s%.0d(out.%s); out.%s = %s(%s(s_, mgl_lop_d%d, uint4(%u, %u, %u, %u)).%s); } ",
+                vec, vec, sw[n], vec, n > 1 ? n : 0, name[k], name[k], type[k], helper, k,
+                key->bits[k][0], key->bits[k][1], key->bits[k][2], key->bits[k][3], sw[n]);
+    }
+    if (adv && apply)
+        appendf(&apply, &alen, &acap, "out.%s = %s(mgl_adv_blend(float4(out.%s), mgl_adv_d)); ", name[0], type[0], name[0]);
+    // only the units term: a point does not know its polygon's slope
+    if (key->point_offset && add_depth)
+    {
+        appendf(&apply, &alen, &acap,
+                "{ float o_ = %.9g * (%.9g > 0.0 ? %.9g : exp2(floor(log2(max(abs(%s.z), 1e-30))) - 23.0)); ",
+                key->offset_units, key->offset_r, key->offset_r, pos);
+        if (key->offset_clamp > 0.0f)
+            appendf(&apply, &alen, &acap, "o_ = min(o_, %.9g); ", key->offset_clamp);
+        else if (key->offset_clamp < 0.0f)
+            appendf(&apply, &alen, &acap, "o_ = max(o_, %.9g); ", key->offset_clamp);
+        appendf(&apply, &alen, &acap, "out.%s = %s.z + o_; } ", depth, pos);
+        if (key->depth_clamp)
+            appendf(&apply, &alen, &acap, "out.%s = clamp(out.%s, %.9g, %.9g); ", depth, depth,
+                    key->depth_lo, key->depth_hi);
+    }
+    else if (key->depth_clamp)
+        appendf(&apply, &alen, &acap, "out.%s = clamp(%s%s, %.9g, %.9g); ", depth,
+                add_depth ? pos : "out.", add_depth ? ".z" : depth, key->depth_lo, key->depth_hi);
+    if (apply == NULL)
+        return NULL;
+
+    cap = strlen(msl) * 2 + 4096;
+    out = malloc(cap);
+    if (out == NULL)
+    {
+        free(apply);
+        return NULL;
+    }
+    out[0] = 0;
+
+    // everything up to the fragment function, with a depth output added
+    {
+        const char *ls = fn;
+
+        while (ls > msl && ls[-1] != '\n')
+            ls--;
+        if (add_depth && !is_void)
+        {
+            appendf(&out, &len, &cap, "%.*s", (int)(se - msl), msl);
+            appendf(&out, &len, &cap, "    float mgl_depth [[depth(any)]];\n");
+            appendf(&out, &len, &cap, "%.*s", (int)(ls - se), se);
+        }
+        else
+        {
+            appendf(&out, &len, &cap, "%.*s", (int)(ls - msl), msl);
+        }
+        if (is_void)
+            appendf(&out, &len, &cap, "struct %s_out\n{\n    float mgl_depth [[depth(any)]];\n};\n\n", entry);
+        if (logic)
+            appendf(&out, &len, &cap, kLogicHelpers, logicOpExpr(key->op));
+        if (adv)
+            appendf(&out, &len, &cap, kAdvancedHelpers, advancedExpr(key->adv));
+        if (is_void)
+            appendf(&out, &len, &cap, "fragment %s_out %s(", entry, entry);
+        else
+            appendf(&out, &len, &cap, "%.*s", (int)(open - ls), ls);
+    }
+
+    // extra inputs: the attachments' colours, the fragment position
+    {
+        int first = 1;
+
+        for (int k = 0; logic && k < MAX_COLOR_ATTACHMENTS; k++)
+        {
+            const char *t;
+
+            if (!have[k])
+                continue;
+            t = key->kind[k] == MGL_LOGIC_UINT ? "uint4" : key->kind[k] == MGL_LOGIC_SINT ? "int4" : "float4";
+            appendf(&out, &len, &cap, "%s%s mgl_lop_d%d [[color(%d)]]", first ? "" : ", ", t, k, k);
+            first = 0;
+        }
+        if (adv)
+        {
+            appendf(&out, &len, &cap, "%sfloat4 mgl_adv_d [[color(0)]]", first ? "" : ", ");
+            first = 0;
+        }
+        if (add_depth && !strcmp(pos, "mgl_pos"))
+        {
+            appendf(&out, &len, &cap, "%sfloat4 mgl_pos [[position]]", first ? "" : ", ");
+            first = 0;
+        }
+        if (!first && *open != ')')
+            appendf(&out, &len, &cap, ", ");
+    }
+
+    // every return applies the changes first
+    if (is_void)
+    {
+        const char *body = strstr(sig_end, "\n{\n"), *end = body ? strstr(body, "\n}\n") : NULL;
+        const char *r = open, *hit;
+
+        if (end == NULL)
+        {
+            free(out);
+            free(apply);
+            return NULL;
+        }
+        body += 3;
+        appendf(&out, &len, &cap, "%.*s    %s_out out = {};\n", (int)(body - open), open, entry);
+        r = body;
+        while (out && (hit = strstr(r, "return;")) != NULL && hit < end)
+        {
+            appendf(&out, &len, &cap, "%.*s{ %sreturn out; }", (int)(hit - r), r, apply);
+            r = hit + strlen("return;");
+        }
+        if (out)
+            appendf(&out, &len, &cap, "%.*s\n    %sreturn out;%s", (int)(end - r), r, apply, end);
+    }
+    else
+    {
+        const char *r = open, *hit;
+        int returns = 0;
+
+        while (out && (hit = strstr(r, "return out;")) != NULL)
+        {
+            appendf(&out, &len, &cap, "%.*s{ %sreturn out; }", (int)(hit - r), r, apply);
+            r = hit + strlen("return out;");
+            returns++;
+        }
+        if (out)
+            appendf(&out, &len, &cap, "%s", r);
+        if (returns == 0)
+        {
+            free(out);
+            out = NULL;
+        }
+    }
+
+    free(apply);
+    return out;
+}
+
+Spirv *mglFragmentVariant(Program *pptr, Spirv *base, const MGLFragKey *key)
+{
+    struct MGLFragVariant *e;
+    Spirv *found = NULL;
+
+    if (base == NULL || base->msl_str == NULL || base->entry_point == NULL)
+        return NULL;
+
+    pthread_mutex_lock(&variant_lock);
+
+    for (e = pptr->fs_variants; e; e = e->next)
+        if (e->base == base && e->base_msl == base->msl_str && !memcmp(&e->key, key, sizeof *key))
+        {
+            found = e->fs.msl_str ? &e->fs : NULL;
+            pthread_mutex_unlock(&variant_lock);
+            return found;
+        }
+
+    e = calloc(1, sizeof *e);
+    if (e)
+    {
+        e->base = base;
+        e->base_msl = base->msl_str;
+        e->key = *key;
+        e->fs.stage = base->stage;
+        e->fs.msl_flags = base->msl_flags;
+        e->fs.raster_off = base->raster_off;
+        e->fs.plain_table = base->plain_table;
+        e->fs.needs_sizes = base->needs_sizes;
+        e->fs.entry_point = strdup(base->entry_point);
+        e->fs.msl_str = e->fs.entry_point ? fragVariantMsl(base->msl_str, base->entry_point, key) : NULL;
+        e->next = pptr->fs_variants;
+        pptr->fs_variants = e;
+        found = e->fs.msl_str ? &e->fs : NULL;
+    }
+
+    pthread_mutex_unlock(&variant_lock);
+    return found;
+}
+
+void mglFreeFragmentVariants(Program *pptr)
+{
+    struct MGLFragVariant *e, *next;
+
+    pthread_mutex_lock(&variant_lock);
+    e = pptr->fs_variants;
+    pptr->fs_variants = NULL;
+    pthread_mutex_unlock(&variant_lock);
+
+    for (; e; e = next)
+    {
+        next = e->next;
+        free(e->fs.msl_str);
+        free(e->fs.entry_point);
+        if (e->fs.mtl_function)
+            CFRelease(e->fs.mtl_function);
+        if (e->fs.mtl_library)
+            CFRelease(e->fs.mtl_library);
+        free(e);
+    }
 }
 
 // The members a stage's "in" or "out" gl_PerVertex redeclaration names, in
@@ -7847,6 +8587,19 @@ static void linkProgram(GLMContext ctx, GLuint program)
         }
     }
 
+    // GL 4.6 7.3: a program that is not separable needs a vertex shader in front of later stages
+    if (!pptr->separable && !pptr->shader_slots[_VERTEX_SHADER] &&
+        (pptr->shader_slots[_TESS_CONTROL_SHADER] || pptr->shader_slots[_TESS_EVALUATION_SHADER] ||
+         pptr->shader_slots[_GEOMETRY_SHADER]))
+    {
+        pptr->link_status = GL_FALSE;
+        pptr->validate_status = GL_FALSE;
+        free(pptr->log);
+        pptr->log = strdup("link failed: tessellation and geometry shaders need a vertex shader");
+
+        return;
+    }
+
     // GL 4.6 section 7.3: the shaders of one program are all SPIR-V or none are
     {
         int spirv = 0, glsl = 0;
@@ -8066,6 +8819,20 @@ static void linkProgram(GLMContext ctx, GLuint program)
     {
         // the strides its xfb qualifiers give are still the program's to report
         noteShaderCapture(pptr);
+        // Metal has no geometry stage, so this only reads the stage's uniforms
+        // for their locations; the translation itself fails
+        // A point-mode evaluation stage lands here too, behind a made-up geometry stage
+        ctx->error_suppress++;
+        for (int stage = _TESS_CONTROL_SHADER; stage <= _GEOMETRY_SHADER; stage++)
+        {
+            if (pptr->shader_slots[stage] == NULL && stage != _GEOMETRY_SHADER)
+                continue;
+
+            linkAndCompileProgramToMetal(ctx, pptr, stage, false);
+            free(pptr->spirv[stage].msl_str);
+            pptr->spirv[stage].msl_str = NULL;
+        }
+        ctx->error_suppress--;
         assignUniformLocations(pptr);
         // drop the last link's driver uniform ids (mglAssignDriverStorage
         // isn't reached from here)
@@ -8304,6 +9071,13 @@ static void linkProgram(GLMContext ctx, GLuint program)
 
     reflectProgram(ctx, pptr);
 
+    if (pptr->link_status == GL_TRUE && uniformComponentsProblem(ctx, pptr))
+    {
+        pptr->link_status = GL_FALSE;
+        free(pptr->log);
+        pptr->log = strdup(uniformComponentsProblem(ctx, pptr));
+    }
+
     if (pptr->link_status == GL_TRUE && xfbVaryingsProblem(ctx, pptr) &&
         (pptr->shader_slots[_VERTEX_SHADER] || pptr->shader_slots[_TESS_EVALUATION_SHADER] ||
          pptr->shader_slots[_GEOMETRY_SHADER]))
@@ -8437,6 +9211,23 @@ void mglBindAttribLocation(GLMContext ctx, GLuint program, GLuint index, const G
     recordBinding(ptr->attrib_binds, &ptr->attrib_bind_count, name, index, 0);
 }
 
+// GL 4.6 11.1.1: the built-in vertex inputs a shader reads are attributes too
+static GLuint builtinAttribs(Program *ptr, const MglResource *out[8])
+{
+    GLuint n = 0;
+
+    if (ptr->link_status != GL_TRUE || ptr->shader_slots[_VERTEX_SHADER] == NULL)
+        return 0;
+    for (GLint i = 0; i < ptr->resources.count[MGL_RES_PROGRAM_INPUT] && n < 8; i++)
+    {
+        const MglResource *r = &ptr->resources.list[MGL_RES_PROGRAM_INPUT][i];
+
+        if (r->name && !strncmp(r->name, "gl_", 3) && ((r->stages >> _VERTEX_SHADER) & 1u))
+            out[n++] = r;
+    }
+    return n;
+}
+
 void mglGetActiveAttrib(GLMContext ctx, GLuint program, GLuint index, GLsizei bufSize, GLsizei *length, GLint *size, GLenum *type, GLchar *name)
 {
     Program *ptr = findProgram(ctx, program);
@@ -8449,16 +9240,37 @@ void mglGetActiveAttrib(GLMContext ctx, GLuint program, GLuint index, GLsizei bu
     // vertex attributes are the vertex stage's inputs
     l = &ptr->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT];
 
+    const MglResource *built[8];
+    GLuint nb = builtinAttribs(ptr, built);
+
     // a failed link leaves no attribute to name (7.3)
-    ERROR_CHECK_RETURN(ptr->link_status == GL_TRUE && index < l->count, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(ptr->link_status == GL_TRUE && index < l->count + nb, GL_INVALID_VALUE);
+
+    if (index >= l->count)
+    {
+        const MglResource *r = built[index - l->count];
+
+        if (size) *size = 1;
+        if (type) *type = r->type;
+        if (name) copyResourceName(r->name, bufSize, length, name);
+        else if (length) *length = 0;
+        return;
+    }
 
     res = &l->list[index];
 
     if (size) *size = res->array_size ? res->array_size : 1;
     if (type) *type = res->gl_type;
 
-    if (name) copyResourceName(res->name ? res->name : "", bufSize, length, name);
-    else if (length) *length = 0;
+    // GL 4.6 7.3.1.1: an array is named by its first element
+    {
+        char whole[300];
+
+        snprintf(whole, sizeof whole, "%s%s", res->name ? res->name : "",
+                 res->array_size > 1 && res->name && !strchr(res->name, '[') ? "[0]" : "");
+        if (name) copyResourceName(whole, bufSize, length, name);
+        else if (length) *length = 0;
+    }
 }
 
 // GetActiveUniform lives in uniforms.c, next to the reflection helpers
@@ -8662,7 +9474,8 @@ static int programLongestName(Program *ptr, int res_type)
             if (mglIsDriverUniform(list->list[i].name))
                 continue;
 
-            len = (int)strlen(list->list[i].name) + 1;
+            len = (int)strlen(list->list[i].name) + 1 +
+                  (list->list[i].array_size > 1 && !strchr(list->list[i].name, '[') ? 3 : 0);
 
             if (len > longest) longest = len;
         }
@@ -8725,14 +9538,26 @@ void mglGetProgramiv(GLMContext ctx, GLuint program, GLenum pname, GLint *params
             break;
 
         case GL_ACTIVE_ATTRIBUTES:
-            *params = programResourceCount(pptr, SPVC_RESOURCE_TYPE_STAGE_INPUT);
+        {
+            const MglResource *built[8];
+
+            *params = programResourceCount(pptr, SPVC_RESOURCE_TYPE_STAGE_INPUT) + (GLint)builtinAttribs(pptr, built);
             break;
+        }
 
         case GL_ACTIVE_ATTRIBUTE_MAX_LENGTH:
             if (pptr->link_status != GL_TRUE) { *params = 0; break; }
             if (linkedFromSpirv(pptr)) { *params = 1; break; }
+        {
+            const MglResource *built[8];
+            GLuint nb = builtinAttribs(pptr, built);
+
             *params = programLongestName(pptr, SPVC_RESOURCE_TYPE_STAGE_INPUT);
+            for (GLuint b = 0; b < nb; b++)
+                if ((GLint)strlen(built[b]->name) + 1 > *params)
+                    *params = (GLint)strlen(built[b]->name) + 1;
             break;
+        }
 
         case GL_ACTIVE_UNIFORM_BLOCKS:
             *params = programResourceCount(pptr, SPVC_RESOURCE_TYPE_UNIFORM_BUFFER);
@@ -8796,25 +9621,30 @@ void mglGetProgramiv(GLMContext ctx, GLuint program, GLenum pname, GLint *params
 
         // what the tessellation stages declared, read out of their SPIR-V
         case GL_TESS_CONTROL_OUTPUT_VERTICES:
+            ERROR_CHECK_RETURN(pptr->link_status == GL_TRUE && pptr->stage_src[_TESS_CONTROL_SHADER], GL_INVALID_OPERATION);
             *params = (GLint)pptr->tess.out_control_points;
             break;
 
         // as the evaluation shader declared them, whatever Metal is running
         case GL_TESS_GEN_MODE:
+            ERROR_CHECK_RETURN(pptr->link_status == GL_TRUE && pptr->stage_src[_TESS_EVALUATION_SHADER], GL_INVALID_OPERATION);
             *params = pptr->tess.gl_domain == 1 ? GL_QUADS :
                       pptr->tess.gl_domain == 2 ? GL_ISOLINES : GL_TRIANGLES;
             break;
 
         case GL_TESS_GEN_SPACING:
+            ERROR_CHECK_RETURN(pptr->link_status == GL_TRUE && pptr->stage_src[_TESS_EVALUATION_SHADER], GL_INVALID_OPERATION);
             *params = pptr->tess.gl_spacing == 1 ? GL_FRACTIONAL_EVEN :
                       pptr->tess.gl_spacing == 2 ? GL_FRACTIONAL_ODD : GL_EQUAL;
             break;
 
         case GL_TESS_GEN_VERTEX_ORDER:
+            ERROR_CHECK_RETURN(pptr->link_status == GL_TRUE && pptr->stage_src[_TESS_EVALUATION_SHADER], GL_INVALID_OPERATION);
             *params = pptr->tess.gl_cw ? GL_CW : GL_CCW;
             break;
 
         case GL_TESS_GEN_POINT_MODE:
+            ERROR_CHECK_RETURN(pptr->link_status == GL_TRUE && pptr->stage_src[_TESS_EVALUATION_SHADER], GL_INVALID_OPERATION);
             *params = pptr->tess.gl_points ? GL_TRUE : GL_FALSE;
             break;
 
@@ -8879,6 +9709,8 @@ void mglGetProgramInfoLog(GLMContext ctx, GLuint program, GLsizei bufSize, GLsiz
 #pragma mark program pipelines
 void mglGenProgramPipelines(GLMContext ctx, GLsizei n, GLuint *pipelines)
 {
+    ERROR_CHECK_RETURN(n >= 0, GL_INVALID_VALUE);
+
     for (GLsizei i = 0; i < n; i++)
     {
         pipelines[i] = getNewName(&STATE(program_pipeline_table));
@@ -8897,6 +9729,8 @@ static void setPipelineStage(GLMContext ctx, ProgramPipeline *pp, int stage, Pro
 
 void mglDeleteProgramPipelines(GLMContext ctx, GLsizei n, const GLuint *pipelines)
 {
+    ERROR_CHECK_RETURN(n >= 0, GL_INVALID_VALUE);
+
     for (GLsizei i = 0; i < n; i++)
     {
         if (pipelines[i] == 0)
@@ -9197,7 +10031,7 @@ static bool pipelineStageProgram(GLMContext ctx, GLuint program, bool need_separ
 
     if (pptr->link_status != GL_TRUE || (need_separable && !pptr->linked_separable))
     {
-        STATE(error) = GL_INVALID_OPERATION;
+        ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
         return false;
     }
 
@@ -9813,7 +10647,8 @@ static bool xfbSpecial(const char *name, GLint *skip)
     return false;
 }
 
-static GLint glTypeComponents(GLenum type)
+// 0 for a type that isn't a number, vector or matrix
+static GLint numericComponents(GLenum type)
 {
     switch (type)
     {
@@ -9840,7 +10675,14 @@ static GLint glTypeComponents(GLenum type)
         case GL_DOUBLE_MAT3x4: case GL_DOUBLE_MAT4x3: return 24;
     }
 
-    return 1;
+    return 0;
+}
+
+static GLint glTypeComponents(GLenum type)
+{
+    GLint n = numericComponents(type);
+
+    return n ? n : 1;
 }
 
 // "name[3]" -> base "name", element 3. GL allows only plain decimal inside
@@ -10132,7 +10974,8 @@ void mglXfbVaryingTypeSize(Program *p, GLuint index, GLenum *type, GLsizei *size
 
     if (xfbSpecial(p->linked_xfb_varyings[index], &skip))
     {
-        *size = skip ? skip : 1;
+        // GL 4.6 7.3.1: gl_NextBuffer has an array size of 0
+        *size = skip;
         return;
     }
 
@@ -10839,12 +11682,20 @@ GLint mglFragDataIndexOf(Program *ptr, const GLchar *name)
     if (mglFragDataLocationOf(ptr, name) < 0)
         return -1;
 
-    // declared in the shader, or bound before the link
+    // declared in the shader, or bound before the link; the shader may be gone by now
     Shader *fs = ptr->shader_slots[_FRAGMENT_SHADER];
     GLint declared = (fs && fs->src) ? explicitLayout(fs->src, name, "index", "out") : -1;
 
     if (declared >= 0)
         return declared;
+
+    for (GLint r = 0; r < ptr->resources.count[MGL_RES_PROGRAM_OUTPUT]; r++)
+    {
+        const MglResource *o = &ptr->resources.list[MGL_RES_PROGRAM_OUTPUT][r];
+
+        if (o->name && !strcmp(o->name, name) && o->location >= 0)
+            return o->location_index;
+    }
 
     for (GLint b = 0; b < ptr->frag_bind_count; b++)
         if (!strcmp(ptr->frag_binds[b].name, name))
@@ -10864,10 +11715,12 @@ void mglBindFragDataLocationIndexed(GLMContext ctx, GLuint program, GLuint color
 {
     Program *ptr = findProgram(ctx, program);
 
-    ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(ptr, mglProgramNameError(ctx, program));
     ERROR_CHECK_RETURN(name, GL_INVALID_VALUE);
-    ERROR_CHECK_RETURN(colorNumber < ctx->state.max_color_attachments, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(index <= 1, GL_INVALID_VALUE);
+    // GL 4.6 15.2.3: index 1 takes only the dual-source draw buffers
+    ERROR_CHECK_RETURN(colorNumber < (index ? (GLuint)ctx->state.var.max_dual_source_draw_buffers
+                                            : (GLuint)ctx->state.var.max_draw_buffers), GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(strncmp(name, "gl_", 3) != 0, GL_INVALID_OPERATION);
 
     recordBinding(ptr->frag_binds, &ptr->frag_bind_count, name, colorNumber, index);
@@ -10880,6 +11733,8 @@ void mglReleaseShaderCompiler(GLMContext ctx)
     // glslang is always linked in, so there is nothing to release
 }
 
+bool mglSamplerUnitsClash(GLMContext ctx, Program *p);
+
 void mglValidateProgram(GLMContext ctx, GLuint program)
 {
     Program *pptr = findProgram(ctx, program);
@@ -10891,7 +11746,9 @@ void mglValidateProgram(GLMContext ctx, GLuint program)
         if (pptr->spirv[i].msl_str)
             stage_present = true;
 
-    if (pptr->link_status == GL_TRUE && stage_present)
+    bool clash = mglSamplerUnitsClash(ctx, pptr);
+
+    if (pptr->link_status == GL_TRUE && stage_present && !clash)
     {
         pptr->validate_status = GL_TRUE;
 
@@ -10901,7 +11758,8 @@ void mglValidateProgram(GLMContext ctx, GLuint program)
     pptr->validate_status = GL_FALSE;
 
     free(pptr->log);
-    pptr->log = strdup("validation failed: no linked shader stage");
+    pptr->log = strdup(clash ? "validation failed: samplers of different types use the same texture unit"
+                             : "validation failed: no linked shader stage");
 }
 
 const char *mglPipelineProblem(const ProgramPipeline *pp);

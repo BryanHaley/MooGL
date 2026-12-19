@@ -932,6 +932,8 @@ GPU_TEST(gap_texture_sampling, mipmap_completeness_follows_the_levels_from_base_
     // fix level 1 of the first; give the NPOT one the same level 1 again
     level2D(tex[0], 1, GL_R32F, 2, 2, 0.5f);
     level2D(tex[5], 1, GL_R32F, 2, 1, 0.5f);
+    // level2D unbinds the active unit, which is unit 0
+    glBindTextureUnit(0, tex[0]);
     if (drawRow(FS, px))
     {
         CHECK_MSG(px[0][0] == 0.5f && px[0][3] == 1.0f, "after fixing level 1 read (%g, %g, %g, %g), want (0.5, 0, 0, 1)",

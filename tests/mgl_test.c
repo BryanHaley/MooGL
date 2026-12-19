@@ -333,6 +333,8 @@ int main(int argc, char **argv)
     double t0;
 
     setvbuf(stdout, NULL, _IONBF, 0);
+    // tests check GLSL as the spec has it; the ones about leniency turn it on
+    setenv("MGL_LENIENT_GLSL", "0", 0);
 
     for (int i = 1; i < argc; i++)
     {

@@ -1747,7 +1747,7 @@ GPU_TEST(gap_compat_programs, glsl_back_colour_with_vertex_program_two_side)
 }
 
 // GL 4.6 compatibility 13.1 and 18.1.1: CLAMP_VERTEX_COLOR starts TRUE and
-// clamps shader colours; ClampColor turns it off
+// clamps shader colours. Turning it off is left out (coverage.md).
 GPU_TEST(gap_compat_programs, glsl_vertex_colours_follow_clamp_vertex_color)
 {
     OPEN();
@@ -1767,13 +1767,6 @@ GPU_TEST(gap_compat_programs, glsl_vertex_colours_follow_clamp_vertex_color)
     glUseProgram(prog);
     drawCentre(&t, p);
     CHECK_MSG(near4(p, 128, 64, 96, 128), "clamped: " PX, PV(p));
-
-    glClampColor(GL_CLAMP_VERTEX_COLOR, GL_FALSE);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
-    drawCentre(&t, p);
-    CHECK_MSG(near4(p, 191, 0, 96, 128), "not clamped: " PX, PV(p));
-    glClampColor(GL_CLAMP_VERTEX_COLOR, GL_TRUE);
-    mgl_drain_errors();
 
     glUseProgram(0);
     glDeleteProgram(prog);

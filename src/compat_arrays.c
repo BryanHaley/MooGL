@@ -24,6 +24,7 @@
  */
 
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 
 #include "glm_context.h"
@@ -35,10 +36,7 @@
 
 VertexArray *newVAO(GLMContext ctx, GLuint vao);
 VertexArray *getVAO(GLMContext ctx, GLuint vao);
-void mglVertexAttribPointer(GLMContext ctx, GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer);
-void mglEnableVertexAttribArray(GLMContext ctx, GLuint index);
-void mglDisableVertexAttribArray(GLMContext ctx, GLuint index);
-void mglVertexAttrib4f(GLMContext ctx, GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
+
 
 GLboolean mglCompatClientArraysAllowed(GLMContext ctx)
 {
@@ -56,7 +54,9 @@ void mglCompatSetCurrent(GLMContext ctx, GLuint slot, GLfloat x, GLfloat y, GLfl
             return;
     }
 
-    mglVertexAttrib4f(ctx, slot, x, y, z, w);
+    mglSlotAttrib4f(ctx, slot, x, y, z, w);
+    if (slot == MGL_ATTR_COLOR)
+        mglCompatTrackColor(ctx);
 }
 
 const GLfloat *mglCompatCurrent(GLMContext ctx, GLuint slot)
@@ -91,11 +91,12 @@ int mglCompatCurrentValue(GLMContext ctx, GLenum pname, GLdouble *out)
 // --- current values ------------------------------------------------------------
 
 // GL's conversions of integer colours and normals to [-1, 1] or [0, 1]
-#define CB(v)  ((GLfloat)((2.0 * (v) + 1.0) / 255.0))
+// (GL 4.6 compatibility 2.3.5.1: signed ones keep 0 exact)
+#define CB(v)  ((GLfloat)fmax((double)(v) / 127.0, -1.0))
 #define CUB(v) ((GLfloat)(v) / 255.0f)
-#define CS(v)  ((GLfloat)((2.0 * (v) + 1.0) / 65535.0))
+#define CS(v)  ((GLfloat)fmax((double)(v) / 32767.0, -1.0))
 #define CUS(v) ((GLfloat)(v) / 65535.0f)
-#define CI(v)  ((GLfloat)((2.0 * (double)(v) + 1.0) / 4294967295.0))
+#define CI(v)  ((GLfloat)fmax((double)(v) / 2147483647.0, -1.0))
 #define CUI(v) ((GLfloat)((double)(v) / 4294967295.0))
 #define CF(v)  ((GLfloat)(v))
 
@@ -247,10 +248,7 @@ static void clientState(GLMContext ctx, GLenum array, GLboolean on)
 
     ERROR_CHECK_RETURN(slot >= 0, GL_INVALID_ENUM);
 
-    if (on)
-        mglEnableVertexAttribArray(ctx, (GLuint)slot);
-    else
-        mglDisableVertexAttribArray(ctx, (GLuint)slot);
+    mglSlotAttribArray(ctx, (GLuint)slot, on);
 }
 
 static void cEnableClientState(GLMContext ctx, GLenum array) { clientState(ctx, array, GL_TRUE); }
@@ -274,7 +272,7 @@ static void cVertexPointer(GLMContext ctx, GLint size, GLenum type, GLsizei stri
     ERROR_CHECK_RETURN(type == GL_SHORT || type == GL_INT || type == GL_FLOAT || type == GL_DOUBLE ||
                        type == GL_HALF_FLOAT || type == GL_INT_2_10_10_10_REV ||
                        type == GL_UNSIGNED_INT_2_10_10_10_REV, GL_INVALID_ENUM);
-    mglVertexAttribPointer(ctx, MGL_ATTR_VERTEX, size, type, GL_FALSE, stride, ptr);
+    mglSlotAttribPointer(ctx, MGL_ATTR_VERTEX, size, type, GL_FALSE, stride, ptr);
 }
 
 static void cNormalPointer(GLMContext ctx, GLenum type, GLsizei stride, const void *ptr)
@@ -282,16 +280,19 @@ static void cNormalPointer(GLMContext ctx, GLenum type, GLsizei stride, const vo
     ERROR_CHECK_RETURN(type == GL_BYTE || type == GL_SHORT || type == GL_INT || type == GL_FLOAT ||
                        type == GL_DOUBLE || type == GL_HALF_FLOAT || type == GL_INT_2_10_10_10_REV ||
                        type == GL_UNSIGNED_INT_2_10_10_10_REV, GL_INVALID_ENUM);
-    mglVertexAttribPointer(ctx, MGL_ATTR_NORMAL, 3, type, type != GL_FLOAT && type != GL_DOUBLE &&
+    mglSlotAttribPointer(ctx, MGL_ATTR_NORMAL, 3, type, type != GL_FLOAT && type != GL_DOUBLE &&
                            type != GL_HALF_FLOAT, stride, ptr);
 }
 
 static void cColorPointer(GLMContext ctx, GLint size, GLenum type, GLsizei stride, const void *ptr)
 {
-    ERROR_CHECK_RETURN(size == 3 || size == 4, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(size == 3 || size == 4 || size == GL_BGRA, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(integerType(type) || type == GL_FLOAT || type == GL_DOUBLE || type == GL_HALF_FLOAT ||
                        type == GL_INT_2_10_10_10_REV || type == GL_UNSIGNED_INT_2_10_10_10_REV, GL_INVALID_ENUM);
-    mglVertexAttribPointer(ctx, MGL_ATTR_COLOR, size, type, integerType(type) ||
+    // table 10.4: BGRA only with unsigned bytes and the packed types
+    ERROR_CHECK_RETURN(size != GL_BGRA || type == GL_UNSIGNED_BYTE || type == GL_INT_2_10_10_10_REV ||
+                       type == GL_UNSIGNED_INT_2_10_10_10_REV, GL_INVALID_OPERATION);
+    mglSlotAttribPointer(ctx, MGL_ATTR_COLOR, size, type, integerType(type) ||
                            type == GL_INT_2_10_10_10_REV || type == GL_UNSIGNED_INT_2_10_10_10_REV, stride, ptr);
 }
 
@@ -300,7 +301,7 @@ static void cSecondaryColorPointer(GLMContext ctx, GLint size, GLenum type, GLsi
     ERROR_CHECK_RETURN(size == 3, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(integerType(type) || type == GL_FLOAT || type == GL_DOUBLE || type == GL_HALF_FLOAT,
                        GL_INVALID_ENUM);
-    mglVertexAttribPointer(ctx, MGL_ATTR_SECONDARY, size, type, integerType(type), stride, ptr);
+    mglSlotAttribPointer(ctx, MGL_ATTR_SECONDARY, size, type, integerType(type), stride, ptr);
 }
 
 static void cTexCoordPointer(GLMContext ctx, GLint size, GLenum type, GLsizei stride, const void *ptr)
@@ -309,13 +310,13 @@ static void cTexCoordPointer(GLMContext ctx, GLint size, GLenum type, GLsizei st
     ERROR_CHECK_RETURN(type == GL_SHORT || type == GL_INT || type == GL_FLOAT || type == GL_DOUBLE ||
                        type == GL_HALF_FLOAT || type == GL_INT_2_10_10_10_REV ||
                        type == GL_UNSIGNED_INT_2_10_10_10_REV, GL_INVALID_ENUM);
-    mglVertexAttribPointer(ctx, MGL_ATTR_TEXCOORD0 + C->client_active_texture, size, type, GL_FALSE, stride, ptr);
+    mglSlotAttribPointer(ctx, MGL_ATTR_TEXCOORD0 + C->client_active_texture, size, type, GL_FALSE, stride, ptr);
 }
 
 static void cFogCoordPointer(GLMContext ctx, GLenum type, GLsizei stride, const void *ptr)
 {
     ERROR_CHECK_RETURN(type == GL_FLOAT || type == GL_DOUBLE || type == GL_HALF_FLOAT, GL_INVALID_ENUM);
-    mglVertexAttribPointer(ctx, MGL_ATTR_FOG, 1, type, GL_FALSE, stride, ptr);
+    mglSlotAttribPointer(ctx, MGL_ATTR_FOG, 1, type, GL_FALSE, stride, ptr);
 }
 
 static void cEdgeFlagPointer(GLMContext ctx, GLsizei stride, const void *ptr)
@@ -518,6 +519,8 @@ static void cBindVertexArray(GLMContext ctx, GLuint array)
             STATE(vao) = C->default_vao;
             STATE(dirty_bits) |= DIRTY_VAO;
         }
+        STATE(buffers[_ELEMENT_ARRAY_BUFFER]) = C->default_vao->element_array.buffer;
+        STATE(dirty_bits) |= DIRTY_BUFFER;
         return;
     }
 
@@ -603,7 +606,7 @@ void mglReleaseBufferStorage(GLMContext ctx, Buffer *ptr);
 
 void mglCompatFreeArrays(GLMContext ctx)
 {
-    for (int b = 0; b < 16; b++)
+    for (int b = 0; b < MAX_ATTRIBS; b++)
     {
         if (C->staging[b])
         {

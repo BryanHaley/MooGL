@@ -154,8 +154,9 @@ GPU_TEST(buffer_storage_map, clear_buffer_data_rejects_no_buffer)
 {
     GLuint clear_val = 0;
 
+    // GL 4.6 6.2.1: zero bound is INVALID_VALUE
     glClearBufferData(GL_ARRAY_BUFFER, GL_R8, GL_RED_INTEGER, GL_UNSIGNED_BYTE, &clear_val);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
 }
 
 /* ---------- glClearBufferSubData ---------- */

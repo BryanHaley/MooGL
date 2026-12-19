@@ -67,9 +67,7 @@ static void writeHit(GLMContext ctx)
     if (!C->hit)
         return;
 
-    if (C->select_used + 3 + C->name_depth > (GLuint)C->select_size)
-        C->select_overflow = GL_TRUE;
-
+    // what fits of an overflowing record is still written (putWord sets the flag)
     if (!C->select_overflow)
     {
         putWord(ctx, C->name_depth);
@@ -293,12 +291,41 @@ static bool culled(GLMContext ctx, const SelVert *a, const SelVert *b, const Sel
     return STATE_VAR(cull_face_mode) == GL_BACK ? !front : front;
 }
 
+static void line(GLMContext ctx, const SelVert *a, const SelVert *b);
+static void point(GLMContext ctx, const SelVert *a);
+
+static void polygon(GLMContext ctx, const SelVert *const *vs, int n)
+{
+    SelVert poly[MAX_POLY];
+
+    if (culled(ctx, vs[0], vs[1], vs[2]))
+        return;
+
+    // GL 4.6 compatibility 14.6.4: the polygon mode turns it into edges or vertices
+    if (STATE_VAR(polygon_mode) == GL_LINE)
+    {
+        C->line_reset = GL_TRUE;
+        for (int i = 0; i < n; i++)
+            line(ctx, vs[i], vs[(i + 1) % n]);
+    }
+    else if (STATE_VAR(polygon_mode) == GL_POINT)
+    {
+        for (int i = 0; i < n; i++)
+            point(ctx, vs[i]);
+    }
+    else
+    {
+        for (int i = 0; i < n; i++)
+            poly[i] = *vs[i];
+        hitPolygon(ctx, poly, n);
+    }
+}
+
 static void triangle(GLMContext ctx, const SelVert *a, const SelVert *b, const SelVert *c)
 {
-    SelVert poly[MAX_POLY] = { *a, *b, *c };
+    const SelVert *vs[3] = { a, b, c };
 
-    if (!culled(ctx, a, b, c))
-        hitPolygon(ctx, poly, 3);
+    polygon(ctx, vs, 3);
 }
 
 static void line(GLMContext ctx, const SelVert *a, const SelVert *b)
@@ -346,6 +373,11 @@ void mglCompatSelectVertices(GLMContext ctx, GLenum mode, const GLfloat *verts, 
         mglMatTransform(mglCompatModelview(ctx), p, v[i].eye);
         mglMatTransform(mvp, p, v[i].clip);
         memcpy(v[i].color, p + MGL_ATTR_COLOR * 4, sizeof(v[i].color));
+        if (C->lighting && C->render_mode == GL_FEEDBACK)
+        {
+            GLfloat sec[4];
+            mglCompatLight(ctx, v[i].eye, p + MGL_ATTR_NORMAL * 4, v[i].color, sec);
+        }
         mglMatTransform(mglCompatTextureMatrix(ctx, 0), p + MGL_ATTR_TEXCOORD0 * 4, v[i].tex);
     }
 
@@ -388,8 +420,18 @@ void mglCompatSelectVertices(GLMContext ctx, GLenum mode, const GLfloat *verts, 
             }
             break;
 
-        case GL_TRIANGLE_FAN:
         case GL_POLYGON:
+            // clipping can add a vertex per plane
+            if (count >= 3 && count <= MAX_POLY - 6 - MGL_COMPAT_PLANES)
+            {
+                const SelVert *vs[MAX_POLY];
+                for (GLsizei i = 0; i < count; i++)
+                    vs[i] = &v[i];
+                polygon(ctx, vs, (int)count);
+                break;
+            }
+            // fall through
+        case GL_TRIANGLE_FAN:
             for (GLsizei i = 1; i + 1 < count; i++)
                 triangle(ctx, &v[0], &v[i], &v[i + 1]);
             break;
@@ -397,16 +439,16 @@ void mglCompatSelectVertices(GLMContext ctx, GLenum mode, const GLfloat *verts, 
         case GL_QUADS:
             for (GLsizei i = 0; i + 3 < count; i += 4)
             {
-                triangle(ctx, &v[i], &v[i + 1], &v[i + 2]);
-                triangle(ctx, &v[i], &v[i + 2], &v[i + 3]);
+                const SelVert *vs[4] = { &v[i], &v[i + 1], &v[i + 2], &v[i + 3] };
+                polygon(ctx, vs, 4);
             }
             break;
 
         case GL_QUAD_STRIP:
             for (GLsizei i = 0; i + 3 < count; i += 2)
             {
-                triangle(ctx, &v[i], &v[i + 1], &v[i + 3]);
-                triangle(ctx, &v[i], &v[i + 3], &v[i + 2]);
+                const SelVert *vs[4] = { &v[i], &v[i + 1], &v[i + 3], &v[i + 2] };
+                polygon(ctx, vs, 4);
             }
             break;
     }

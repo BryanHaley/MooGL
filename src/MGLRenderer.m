@@ -289,6 +289,9 @@ typedef struct {
     uint32_t            pass_samples;
     uint32_t            blend_i;          // a bit per attachment
     uint32_t            hides_alpha;      // a bit per attachment
+    uint32_t            logic_op;         // 0 when off
+    float               depth_clamp_lo, depth_clamp_hi;   // 0 when depth clamp is off
+    float               point_offset[3];  // _pointOffset
     // bumped by updateBlendStateCache
     uint64_t            blend_serial;
     // _builtLayout while _builtPipeline is _pipelineState
@@ -320,6 +323,8 @@ enum {
     MGL_PIN_DEPTH_TEST       = 1u << 7,
     MGL_PIN_STENCIL_TEST     = 1u << 8,
     MGL_PIN_DEFAULT_FB       = 1u << 9,
+    MGL_PIN_CENTER_SAMPLES   = 1u << 10,
+    MGL_PIN_POLYGON_SMOOTH   = 1u << 11,
 };
 
 typedef struct {
@@ -605,6 +610,7 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     MTLBlendFactor _dst_blend_alpha_factor[MAX_COLOR_ATTACHMENTS];
     MTLBlendOperation _rgb_blend_operation[MAX_COLOR_ATTACHMENTS];
     MTLBlendOperation _alpha_blend_operation[MAX_COLOR_ATTACHMENTS];
+    GLenum _advanced_blend;  // KHR_blend_equation_advanced, blended in the fragment stage
     MTLColorWriteMask _color_mask[MAX_COLOR_ATTACHMENTS];
 
     // The command queue used to pass commands to the device.
@@ -770,6 +776,7 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     MTLPixelFormat _encoderDepthFormat;
     MTLPixelFormat _encoderStencilFormat;
     bool          _encoderScratchDepth;
+    bool          _encoderCenterSamples;
     id<MTLTexture> _scratchDepth;
     // the element type and offset of the last element draw, as GL gave them
     GLenum        _gsElementType;
@@ -832,6 +839,8 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     bool          _atomicsUnsignalled;   // atomics recorded on the live buffer since its last signal
     uint64_t      _atomicsEpoch;         // gpu_epoch at the last draw or dispatch doing image atomics
     uint64_t      _atomicsOrderedEpoch;  // gpu_epoch at the last orderAfterAtomics
+    float         _pointView[4];         // point draws: viewport 0 widened, as xy scale and offset
+    float         _pointOffset[3];       // polygon offset units, r and clamp for polygons drawn as points
 
     GLuint _blitOperationComplete;
 
@@ -919,6 +928,9 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     // the functions are held so their addresses can't be reused while recorded
     MGLPipelineMemo           *_pipeMemo;
     uint64_t                   _blendSerial;
+    // the logic op function the last descriptor took, and the stage it was made from
+    Spirv                     *_fragBase;
+    id<MTLFunction>            _fragFunction;
     id                         _lastFns[5];
     Program                   *_texShadowProgram;
     GLuint                     _texShadowLink;
@@ -1131,6 +1143,13 @@ MTLVertexFormat glTypeSizeToMtlType(GLuint type, GLuint size, bool normalized)
             case GL_UNSIGNED_INT_2_10_10_10_REV:
                 if (normalized && size == 4)
                     return MTLVertexFormatUInt1010102Normalized;
+                break;
+
+            // x in the low 11 bits, like GL
+            case GL_UNSIGNED_INT_10F_11F_11F_REV:
+                if (@available(macOS 14.0, *))
+                    if (size == 3)
+                        return MTLVertexFormatFloatRG11B10;
                 break;
         }
 
@@ -2505,7 +2524,7 @@ static void runBytes(id<MTLComputeCommandEncoder> enc, NSUInteger n)
                 attrib_slot = buffer_map->buffers[b].buffer_base_index + 1;
 
         // the attributes go after what is already mapped
-        if (buffer_map->count + ctx->state.max_vertex_attribs > MAX_MAPPED_BUFFERS) {
+        if (buffer_map->count + MAX_ATTRIBS > MAX_MAPPED_BUFFERS) {
             MGL_NSERR(@"MGL ERROR: %d mapped buffers leave no room for the vertex attributes",
                   buffer_map->count);
             return false;
@@ -2516,9 +2535,9 @@ static void runBytes(id<MTLComputeCommandEncoder> enc, NSUInteger n)
         //
         // we need to cache this mapping, its called on each draw command
         //
-        for(int att=0;att<ctx->state.max_vertex_attribs; att++)
+        for(int att=0;att<MAX_ATTRIBS; att++)
         {
-            if (VAO_STATE(enabled_attribs) & (0x1 << att))
+            if (VAO_STATE(enabled_attribs) & (0x1u << att))
             {
                 BufferBinding *binding = VAO_ATTRIB_BINDING(att);
 
@@ -3649,15 +3668,15 @@ static bool bufferSizesFor(Program *program, int stage, const BufferMapList *lis
 }
 
 // the GL sample mask, applied by the fragment stage; all ones when it is off
-// or there is only one sample
+// or the target is not multisampled
 - (void) bindSampleMask
 {
-    GLsizei samples = mglDrawFramebufferSamples(ctx);
-    uint32_t mask = ctx->state.caps.sample_mask && samples > 1
+    GLsizei samples = ctx->state.caps.multisample ? mglDrawFramebufferSamples(ctx) : 0;
+    uint32_t mask = ctx->state.caps.sample_mask && samples > 0
                   ? (uint32_t)ctx->state.var.sample_mask_value : 0xFFFFFFFFu;
 
     // GL_SAMPLE_COVERAGE: the value's share of the samples, the rest when inverted
-    if (ctx->state.caps.sample_coverage && samples > 1)
+    if (ctx->state.caps.sample_coverage && samples > 0)
     {
         int n = (int)(ctx->state.var.sample_coverage_value * (float)samples + 0.5f);
         uint32_t coverage = n >= 32 ? 0xFFFFFFFFu : (1u << n) - 1u;
@@ -4962,11 +4981,10 @@ static bool levelFitsMetal(id<MTLTexture> texture, const Texture *tex, NSUIntege
                 break;
         }
 
-#ifdef MGL_OGL_ES
-        // ES cube maps are always seamless, which leaves the wrap modes out
-        if (ctx->es && (target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_CUBE_MAP_ARRAY))
+        // seamless cube maps ignore the wrap modes (GL 4.6 8.13.1), and the
+        // shader keeps a non-seamless lookup inside its face itself
+        if (target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_CUBE_MAP_ARRAY)
             mode = MTLSamplerAddressModeClampToEdge;
-#endif
 
         switch(i)
         {
@@ -5189,7 +5207,7 @@ static bool levelFitsMetal(id<MTLTexture> texture, const Texture *tex, NSUIntege
         use = [self imageTexture: &iu cubeAsArray: false atomic: false];
     }
     else
-        use = [self samplingTexture: tex from: base];
+        use = [self samplingTexture: tex from: base skipDecode: tex->params.srgb_decode == GL_SKIP_DECODE_EXT];
 
     if (use == nil)
         return false;
@@ -5456,7 +5474,7 @@ static void formatChannels(Texture *tex, id<MTLTexture> base, MTLTextureSwizzle 
     }
 }
 
-- (id<MTLTexture>) samplingTexture: (Texture *)tex from: (id<MTLTexture>) base
+- (id<MTLTexture>) samplingTexture: (Texture *)tex from: (id<MTLTexture>) base skipDecode: (bool) skip_decode
 {
     if (base == nil || tex == NULL)
         return base;
@@ -5509,11 +5527,18 @@ static void formatChannels(Texture *tex, id<MTLTexture> base, MTLTextureSwizzle 
             format = MTLPixelFormatX32_Stencil8, stencil = true;
     }
 
-    if (plain && !stencil && first == 0 && count == have)
+    // GL_SKIP_DECODE_EXT reads an sRGB texture's bytes as they are
+    const MGLMetalFormatDesc *md = skip_decode ? mglMetalFormatDesc((uint16_t)format) : NULL;
+    bool linear = md && md->mtl_linear && md->mtl_linear != format;
+
+    if (linear)
+        format = (MTLPixelFormat)md->mtl_linear;
+
+    if (plain && !stencil && !linear && first == 0 && count == have)
         return base;
 
     GLuint key = (GLuint)sw[0] | (GLuint)sw[1] << 3 | (GLuint)sw[2] << 6 | (GLuint)sw[3] << 9 |
-                 (GLuint)first << 12 | (GLuint)count << 20 | (GLuint)stencil << 31;
+                 (GLuint)first << 12 | (GLuint)count << 20 | (GLuint)linear << 30 | (GLuint)stencil << 31;
 
     if (tex->mtl_sample_view && tex->mtl_sample_base == (__bridge void *)base && tex->mtl_sample_key == key)
         return (__bridge id<MTLTexture>)(tex->mtl_sample_view);
@@ -5590,21 +5615,14 @@ static void formatChannels(Texture *tex, id<MTLTexture> base, MTLTextureSwizzle 
 
     if (gl_sampler)
     {
-        if (gl_sampler->dirty_bits && gl_sampler->mtl_data)
-        {
-            CFBridgingRelease(gl_sampler->mtl_data);
-            gl_sampler->mtl_data = NULL;
-        }
-
-        if (gl_sampler->mtl_data == NULL)
+        if (gl_sampler->dirty_bits)
         {
             texShadowForget(_texShadow);
-            gl_sampler->mtl_data = (void *)CFBridgingRetain([self createMTLSamplerForTexParam: &gl_sampler->params
-                                                                                       target: ptr->target]);
             gl_sampler->dirty_bits = 0;
         }
 
-        sampler = (__bridge id<MTLSamplerState>)(gl_sampler->mtl_data);
+        // one sampler object can serve textures of different targets
+        sampler = [self createMTLSamplerForTexParam: &gl_sampler->params target: ptr->target];
     }
     else
     {
@@ -5836,6 +5854,17 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
     if (base == nil)
         return nil;
 
+    // a buffer texture read as another format of the same size is a second
+    // texture over the same buffer
+    if (base.textureType == MTLTextureTypeTextureBuffer && !atomic)
+    {
+        MTLPixelFormat asked = (MTLPixelFormat)mglFormatMetalFormat(iu->internalformat);
+
+        if (asked != MTLPixelFormatInvalid && asked != base.pixelFormat &&
+            mglFormatDesc(iu->internalformat)->bytes_per_block == mglFormatDesc(iu->tex->internalformat)->bytes_per_block)
+            return [self bufferImage: iu->tex base: base format: asked] ?: base;
+    }
+
     if ((mglTexIsSparse(iu->tex) && (iu->access != GL_READ_ONLY || atomic)) || isDepthFormat(base.pixelFormat))
     {
         NSMutableDictionary *s = [self sparseShadowFor: base create: false];
@@ -5953,6 +5982,51 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
     return view ? view : base;
 }
 
+- (NSMutableDictionary *) imageViewsOf: (Texture *) tex base: (id<MTLTexture>) base
+{
+    if (tex->mtl_image_views_base != (__bridge void *)base)
+    {
+        if (tex->mtl_image_views)
+            CFBridgingRelease(tex->mtl_image_views);
+        tex->mtl_image_views = (void *)CFBridgingRetain([NSMutableDictionary dictionary]);
+        tex->mtl_image_views_base = (__bridge void *)base;
+    }
+    return (__bridge NSMutableDictionary *)tex->mtl_image_views;
+}
+
+- (id<MTLTexture>) bufferImage: (Texture *) tex base: (id<MTLTexture>) base format: (MTLPixelFormat) format
+{
+    uint64_t k[5] = { format, MTLTextureTypeTextureBuffer, 0, 0, 0 };
+    NSData *key = [NSData dataWithBytes: k length: sizeof k];
+    NSMutableDictionary *views = [self imageViewsOf: tex base: base];
+    id<MTLTexture> view = views[key];
+
+    if (view == nil)
+    {
+        // the texture's own buffer property is not reliably set, so go back to the GL buffer
+        Buffer *buf = NULL;
+        GLintptr offset = 0;
+        GLsizeiptr size = 0;
+
+        if (!mglBufferTextureSource(ctx, tex, &buf, &offset, &size) || buf->data.mtl_data == NULL)
+            return nil;
+
+        id<MTLBuffer> mtlbuf = (__bridge id<MTLBuffer>)(buf->data.mtl_data);
+        MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat: format
+                                                                                        width: base.width
+                                                                              resourceOptions: mtlbuf.resourceOptions
+                                                                                        usage: MTLTextureUsageShaderRead |
+                                                                                               MTLTextureUsageShaderWrite];
+
+        view = [mtlbuf newTextureWithDescriptor: d offset: (NSUInteger)offset
+                                    bytesPerRow: base.width * mglFormatDesc(tex->internalformat)->bytes_per_block];
+        if (view)
+            views[key] = view;
+    }
+
+    return view;
+}
+
 // views kept with the texture they look into, made once per shape
 - (id<MTLTexture>) viewOf: (Texture *) tex base: (id<MTLTexture>) base format: (MTLPixelFormat) format
                      type: (MTLTextureType) type level: (NSUInteger) level slices: (NSRange) slices
@@ -5962,14 +6036,7 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
     NSMutableDictionary<NSData *, id<MTLTexture>> *views;
     id<MTLTexture> view;
 
-    if (tex->mtl_image_views_base != (__bridge void *)base)
-    {
-        if (tex->mtl_image_views)
-            CFBridgingRelease(tex->mtl_image_views);
-        tex->mtl_image_views = (void *)CFBridgingRetain([NSMutableDictionary dictionary]);
-        tex->mtl_image_views_base = (__bridge void *)base;
-    }
-    views = (__bridge NSMutableDictionary *)tex->mtl_image_views;
+    views = [self imageViewsOf: tex base: base];
 
     if ((view = views[key]) == nil)
     {
@@ -5984,44 +6051,7 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
 
 extern GLuint textureIndexFromTarget(GLMContext ctx, GLenum target);
 
-// A unit holds one texture per target, and a sampler reads the one its type
-// names -- not whichever was bound to the unit last.
-static GLenum targetForSampler(GLenum type)
-{
-    switch (type)
-    {
-        case GL_SAMPLER_1D: case GL_SAMPLER_1D_SHADOW: case GL_INT_SAMPLER_1D: case GL_UNSIGNED_INT_SAMPLER_1D:
-            return GL_TEXTURE_1D;
-        case GL_SAMPLER_2D: case GL_SAMPLER_2D_SHADOW: case GL_INT_SAMPLER_2D: case GL_UNSIGNED_INT_SAMPLER_2D:
-            return GL_TEXTURE_2D;
-        case GL_SAMPLER_3D: case GL_INT_SAMPLER_3D: case GL_UNSIGNED_INT_SAMPLER_3D:
-            return GL_TEXTURE_3D;
-        case GL_SAMPLER_CUBE: case GL_SAMPLER_CUBE_SHADOW: case GL_INT_SAMPLER_CUBE: case GL_UNSIGNED_INT_SAMPLER_CUBE:
-            return GL_TEXTURE_CUBE_MAP;
-        case GL_SAMPLER_2D_RECT: case GL_SAMPLER_2D_RECT_SHADOW: case GL_INT_SAMPLER_2D_RECT:
-        case GL_UNSIGNED_INT_SAMPLER_2D_RECT:
-            return GL_TEXTURE_RECTANGLE;
-        case GL_SAMPLER_1D_ARRAY: case GL_SAMPLER_1D_ARRAY_SHADOW: case GL_INT_SAMPLER_1D_ARRAY:
-        case GL_UNSIGNED_INT_SAMPLER_1D_ARRAY:
-            return GL_TEXTURE_1D_ARRAY;
-        case GL_SAMPLER_2D_ARRAY: case GL_SAMPLER_2D_ARRAY_SHADOW: case GL_INT_SAMPLER_2D_ARRAY:
-        case GL_UNSIGNED_INT_SAMPLER_2D_ARRAY:
-            return GL_TEXTURE_2D_ARRAY;
-        case GL_SAMPLER_CUBE_MAP_ARRAY: case GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW: case GL_INT_SAMPLER_CUBE_MAP_ARRAY:
-        case GL_UNSIGNED_INT_SAMPLER_CUBE_MAP_ARRAY:
-            return GL_TEXTURE_CUBE_MAP_ARRAY;
-        case GL_SAMPLER_BUFFER: case GL_INT_SAMPLER_BUFFER: case GL_UNSIGNED_INT_SAMPLER_BUFFER:
-            return GL_TEXTURE_BUFFER;
-        case GL_SAMPLER_2D_MULTISAMPLE: case GL_INT_SAMPLER_2D_MULTISAMPLE:
-        case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE:
-            return GL_TEXTURE_2D_MULTISAMPLE;
-        case GL_SAMPLER_2D_MULTISAMPLE_ARRAY: case GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY:
-        case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY:
-            return GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
-        default:
-            return 0;
-    }
-}
+GLenum mglSamplerTarget(GLenum type);
 
 // Matches spvTexParam in SPIRV-Cross's MSL output
 typedef struct {
@@ -6113,6 +6143,28 @@ static inline GLfloat lodBiasFor(GLMContext ctx, const TextureParameter *p, GLui
     return b;
 }
 
+// GL 4.6 8.23.1: a shadow lookup on a fixed-point depth texture clamps its reference
+static bool clampsDref(const Texture *tex, GLenum sampler_type)
+{
+    switch (sampler_type)
+    {
+        case GL_SAMPLER_1D_SHADOW: case GL_SAMPLER_2D_SHADOW: case GL_SAMPLER_CUBE_SHADOW:
+        case GL_SAMPLER_1D_ARRAY_SHADOW: case GL_SAMPLER_2D_ARRAY_SHADOW: case GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW:
+        case GL_SAMPLER_2D_RECT_SHADOW:
+            break;
+        default:
+            return false;
+    }
+    return tex && mglFormatDesc(tex->internalformat)->bits[4] != 0 && tex->internalformat != GL_DEPTH_COMPONENT32F &&
+           tex->internalformat != GL_DEPTH32F_STENCIL8;
+}
+
+// texelFetch still decodes (EXT_texture_sRGB_decode), so the shader redoes it
+static inline bool skipsDecode(const Texture *tex, const TextureParameter *p)
+{
+    return p->srgb_decode == GL_SKIP_DECODE_EXT && mglFormatIsSRGB(tex->internalformat);
+}
+
 // An empty slot gets a zero record and needs nothing.
 static inline bool texWrapNeeded(GLMContext ctx, const Texture *tex, const Sampler *so, GLenum sampler_type,
                                  GLuint unit)
@@ -6122,7 +6174,10 @@ static inline bool texWrapNeeded(GLMContext ctx, const Texture *tex, const Sampl
 
     const TextureParameter *p = so ? &so->params : &tex->params;
 
-    if (lodBiasFor(ctx, p, unit) != 0.0f)
+    if (skipsDecode(tex, p))
+        return true;
+
+    if (lodBiasFor(ctx, p, unit) != 0.0f || clampsDref(tex, sampler_type))
         return true;
     if (!ctx->state.caps.texture_cube_map_seamless && isCubeSampler(sampler_type))
         return true;
@@ -6131,7 +6186,8 @@ static inline bool texWrapNeeded(GLMContext ctx, const Texture *tex, const Sampl
     return !nativeBorder(p, sampler_type);
 }
 
-static MGLTexParam texParamFor(GLMContext ctx, const TextureParameter *p, GLenum sampler_type, GLuint unit)
+static MGLTexParam texParamFor(GLMContext ctx, const Texture *tex, const TextureParameter *p, GLenum sampler_type,
+                               GLuint unit)
 {
     MGLTexParam tp = { 0 };
     GLfloat max = (GLfloat)ctx->state.var.max_texture_lod_bias;
@@ -6168,6 +6224,15 @@ static MGLTexParam texParamFor(GLMContext ctx, const TextureParameter *p, GLenum
     // Metal always filters cube maps across faces
     if (!ctx->state.caps.texture_cube_map_seamless && isCubeSampler(sampler_type))
         tp.border |= 8u;
+
+    if (clampsDref(tex, sampler_type))
+        tp.border |= 1024u;
+
+    if (tex && skipsDecode(tex, p))
+        tp.border |= 2048u;
+
+    // for a depth comparison against the border (spvDrefCompare)
+    tp.pad[0] = p->compare_func - GL_NEVER;
 
     return tp;
 }
@@ -6236,7 +6301,7 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
     // function is sent none unless a storage image needs one.
     bool wrapped = !(program->spirv[stage].msl_flags & MGL_MSL_TEX_WRAP) ||
                    ([self selectedFor: stage compute: stage == _COMPUTE_SHADER] & MGL_FN_TEX_WRAP);
-    struct { const TextureParameter *p; GLenum type; GLuint unit, slot; } sampled[MGL_TEX_PARAM_SLOTS];
+    struct { const Texture *tex; const TextureParameter *p; GLenum type; GLuint unit, slot; } sampled[MGL_TEX_PARAM_SLOTS];
     struct { MGLTexParam tp; GLuint slot; } image_params[MGL_TEX_PARAM_SLOTS];
     GLuint sampled_count = 0, image_count = 0;
     // page maps of sparse image units, sent after the params; a unit's
@@ -6261,7 +6326,7 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
             if (unit < 0 || unit >= TEXTURE_UNITS)
                 unit = 0;
 
-            GLenum target = targetForSampler(res->gl_type);
+            GLenum target = mglSamplerTarget(res->gl_type);
             Texture *ptr = target ? STATE(texture_units[unit].textures[textureIndexFromTarget(ctx, target)])
                                   : STATE(active_textures[unit]);
             id<MTLTexture> texture = nil;
@@ -6285,7 +6350,8 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
             }
 
             if (ready && ptr->mtl_data)
-                texture = [self samplingTexture: ptr from: (__bridge id<MTLTexture>)(ptr->mtl_data)];
+                texture = [self samplingTexture: ptr from: (__bridge id<MTLTexture>)(ptr->mtl_data)
+                                     skipDecode: (so ? so->params.srgb_decode : ptr->params.srgb_decode) == GL_SKIP_DECODE_EXT];
 
             // GL reads an unbound or unusable sampler as black; Metal wants
             // something of the declared kind in the slot
@@ -6312,6 +6378,7 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
 
             if (wants_params && wrapped && slot < MGL_TEX_PARAM_SLOTS)
             {
+                sampled[sampled_count].tex = ptr;
                 sampled[sampled_count].p = so ? &so->params : &ptr->params;
                 sampled[sampled_count].type = res->gl_type;
                 sampled[sampled_count].unit = (GLuint)unit;
@@ -6415,7 +6482,7 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
 
         memset(params, 0, head);
         for (GLuint k = 0; k < sampled_count; k++)
-            params[sampled[k].slot] = texParamFor(ctx, sampled[k].p, sampled[k].type, sampled[k].unit);
+            params[sampled[k].slot] = texParamFor(ctx, sampled[k].tex, sampled[k].p, sampled[k].type, sampled[k].unit);
         for (GLuint k = 0; k < image_count; k++)
             params[image_params[k].slot] = image_params[k].tp;
 
@@ -7036,6 +7103,28 @@ static MTLColorWriteMask writeMaskFor(MTLPixelFormat f, MTLColorWriteMask m)
     [blit endEncoding];
 }
 
+// One aspect of a packed depth-stencil image, scaled: a nearest copy into a
+// spare of the target size, then only that aspect drawn across
+- (void) nearestAspectFrom: (id<MTLTexture>) src x: (NSUInteger) sx y: (NSUInteger) sy w: (NSUInteger) sw
+                         h: (NSUInteger) sh to: (id<MTLTexture>) dst x: (NSUInteger) dx y: (NSUInteger) dy
+                         w: (NSUInteger) dw h: (NSUInteger) dh depth: (bool) depth
+{
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat: src.pixelFormat
+                                                                                 width: dw
+                                                                                height: dh
+                                                                             mipmapped: NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageShaderRead;
+
+    id<MTLTexture> tmp = [_device newTextureWithDescriptor: d];
+
+    if (tmp == nil || dw == 0 || dh == 0)
+        return;
+
+    [self nearestCopyFrom: src plane: 0 x: sx y: sy w: sw h: sh to: tmp plane: 0 x: 0 y: 0 w: dw h: dh];
+    [self fillMultisample: dst from: tmp sx: 0 sy: 0 dx: dx dy: dy w: dw h: dh depth: depth stencil: !depth];
+}
+
 // the image a framebuffer attachment names, ready to copy
 - (id<MTLTexture>) blitImage: (FBOAttachment *) a plane: (NSUInteger *) plane
 {
@@ -7224,16 +7313,12 @@ static void readableSpan(long s0, long sw, long d0, long dw, long size, long *c0
     }
 }
 
-// A blit carries sRGB bytes over unchanged, as Apple's driver did, unless
-// GL_FRAMEBUFFER_SRGB is on and the destination is sRGB too, where decoding
-// and encoding again come to the same thing.
+// GL 4.6 18.3.1: a blit decodes an sRGB source only with GL_FRAMEBUFFER_SRGB on
 - (id<MTLTexture>) blitView: (id<MTLTexture>) t to: (id<MTLTexture>) dst
 {
-    const MGLMetalFormatDesc *dd = mglMetalFormatDesc((uint16_t)dst.pixelFormat);
-    bool dst_srgb = dd && dd->mtl_linear && dd->mtl_linear != dst.pixelFormat;
     const MGLMetalFormatDesc *md = mglMetalFormatDesc((uint16_t)t.pixelFormat);
 
-    if ((ctx->state.caps.framebuffer_srgb && dst_srgb) || !md || !md->mtl_linear ||
+    if (ctx->state.caps.framebuffer_srgb || !md || !md->mtl_linear ||
         md->mtl_linear == t.pixelFormat)
         return t;
 
@@ -7489,6 +7574,10 @@ static void readableSpan(long s0, long sw, long d0, long dw, long size, long *c0
                 [self fillMultisample: to from: from sx: srcX0 sy: srcY0 dx: dstX0 dy: dstY0 w: dw h: dh
                                 depth: true stencil: false];
             }
+            else if (from && to && packed_read && packed_draw && !(mask & GL_STENCIL_BUFFER_BIT) &&
+                     from.sampleCount == 1 && to.sampleCount == 1 && from.pixelFormat == to.pixelFormat)
+                [self nearestAspectFrom: from x: srcX0 y: srcY0 w: sw h: sh to: to x: dstX0 y: dstY0 w: dw h: dh
+                                  depth: true];
             else if (from && to && from.pixelFormat == to.pixelFormat)
             {
                 [self nearestCopyFrom: from plane: rp x: srcX0 y: srcY0 w: sw h: sh
@@ -7520,6 +7609,10 @@ static void readableSpan(long s0, long sw, long d0, long dw, long size, long *c0
                                            from.sampleCount == to.sampleCount)) && sw == dw && sh == dh)
                 [self fillMultisample: to from: from sx: srcX0 sy: srcY0 dx: dstX0 dy: dstY0 w: dw h: dh
                                 depth: false stencil: true];
+            else if (!packed && from && to && packed_read && packed_draw && !(mask & GL_DEPTH_BUFFER_BIT) &&
+                     from.sampleCount == 1 && to.sampleCount == 1 && from.pixelFormat == to.pixelFormat)
+                [self nearestAspectFrom: from x: srcX0 y: srcY0 w: sw h: sh to: to x: dstX0 y: dstY0 w: dw h: dh
+                                  depth: false];
             else if (!packed && from && to && from.pixelFormat == to.pixelFormat)
                 [self nearestCopyFrom: from plane: rp x: srcX0 y: srcY0 w: sw h: sh
                                    to: to plane: dp x: dstX0 y: dstY0 w: dw h: dh];
@@ -8480,7 +8573,7 @@ static MTLTextureType viewTextureType(GLenum target)
                 if (unit < 0 || unit >= TEXTURE_UNITS)
                     unit = 0;
 
-                GLenum target = targetForSampler(res->gl_type);
+                GLenum target = mglSamplerTarget(res->gl_type);
                 Texture *tex = target ? STATE(texture_units[unit].textures[textureIndexFromTarget(ctx, target)])
                                       : STATE(active_textures[unit]);
 
@@ -8695,6 +8788,29 @@ static MTLCompileOptions *shaderCompileOptions(const char *msl)
     return opts;
 }
 
+// Metal's compiler can take many minutes over a shader that inlines the fp64
+// helpers at well over a thousand call sites; past this many it calls them.
+#define MGL_FP64_INLINE_LIMIT 600
+
+static NSString *fp64CallsOutOfLine(NSString *source)
+{
+    static NSString *const inl = @"#define MGL_INL __attribute__((always_inline)) static inline";
+    NSRange last = [source rangeOfString: @"MGL_INL" options: NSBackwardsSearch];
+
+    if (last.location == NSNotFound)
+        return source;
+
+    NSString *body = [source substringFromIndex: last.location];
+    NSUInteger uses = [body componentsSeparatedByString: @"MGLtf"].count +
+                      [body componentsSeparatedByString: @"MGLdf"].count - 2;
+
+    if (uses <= MGL_FP64_INLINE_LIMIT)
+        return source;
+
+    return [source stringByReplacingOccurrencesOfString: inl
+                                             withString: @"#define MGL_INL __attribute__((noinline)) static"];
+}
+
 - (id<MTLLibrary>) compileShader: (const char *) str
 {
     id<MTLLibrary> library;
@@ -8702,6 +8818,9 @@ static MTLCompileOptions *shaderCompileOptions(const char *msl)
     MTLCompileOptions *opts = shaderCompileOptions(str);
 
     NSString *source = [NSString stringWithUTF8String: str];
+
+    if (source)
+        source = fp64CallsOutOfLine(source);
 
     if (source == nil)
         return nil;
@@ -8816,6 +8935,8 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
                 }
             }
         }
+
+        mglFreeFragmentVariants(ptr);
 
         // the function holds the library's compiled data, so it goes first
         for(int i=_VERTEX_SHADER; i<_MAX_SHADER_TYPES; i++)
@@ -9286,6 +9407,31 @@ static bool usesViewportIndex(GLMContext ctx, Program *p)
             }
         }
 
+        // GL 4.6 14.4: a point square may reach past the viewport, where
+        // Metal would clip it; the viewport takes in the whole target and the
+        // vertex stage puts the point back where the old one had it
+        _pointView[0] = _pointView[1] = 1.0f;
+        _pointView[2] = _pointView[3] = 0.0f;
+        if (ctx->draw_points && n == 1 && tw > 0 && th > 0)
+        {
+            MTLViewport v = vps[0];
+            double x0 = MIN(MIN(v.originX, v.originX + v.width), 0.0);
+            double x1 = MAX(MAX(v.originX, v.originX + v.width), (double)tw);
+            double y0 = MIN(MIN(v.originY, v.originY + v.height), 0.0);
+            double y1 = MAX(MAX(v.originY, v.originY + v.height), (double)th);
+            double nw = v.width < 0 ? x0 - x1 : x1 - x0, nh = v.height < 0 ? y0 - y1 : y1 - y0;
+            double nx = v.width < 0 ? x1 : x0, ny = v.height < 0 ? y1 : y0;
+
+            if (v.width != 0 && v.height != 0)
+            {
+                _pointView[0] = (float)(v.width / nw);
+                _pointView[1] = (float)(v.height / nh);
+                _pointView[2] = (float)(((v.originX + v.width / 2) - (nx + nw / 2)) / (nw / 2));
+                _pointView[3] = (float)(-((v.originY + v.height / 2) - (ny + nh / 2)) / (nh / 2));
+                vps[0] = (MTLViewport){ nx, ny, nw, nh, v.znear, v.zfar };
+            }
+        }
+
         if (!valid || (uint32_t)n != rs->vp_count || memcmp(vps, rs->vps, n * sizeof vps[0]))
         {
             [enc setViewports: vps count: n];
@@ -9411,6 +9557,13 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
         return f;
 
     return (MTLPixelFormat)mglMetalFormatDesc((uint16_t)f)->mtl_linear;
+}
+
+// GL 4.6 14.3.1: with MULTISAMPLE off a multisampled target rasterises as one
+// sample at the pixel centre; every sample of the pass is put there
+- (bool) wantsCenterSamples
+{
+    return !ctx->state.caps.multisample && mglDrawFramebufferSamples(ctx) > 1;
 }
 
 - (bool) newRenderEncoder
@@ -9945,6 +10098,27 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
     if (ctx->window_samples > 1 && ctx->state.framebuffer == NULL)
         [self useWindowTwins: _renderPassDescriptor];
 
+    {
+        NSUInteger n = 0;
+
+        for (int i = 0; i < MAX_COLOR_ATTACHMENTS && n == 0; i++)
+            n = _renderPassDescriptor.colorAttachments[i].texture.sampleCount;
+        if (n == 0)
+            n = _renderPassDescriptor.depthAttachment.texture.sampleCount;
+
+        _encoderCenterSamples = [self wantsCenterSamples];
+        if (_encoderCenterSamples && n > 1 && n <= 16)
+        {
+            MTLSamplePosition centre[16];
+
+            for (NSUInteger i = 0; i < n; i++)
+                centre[i] = MTLSamplePositionMake(0.5f, 0.5f);
+            [_renderPassDescriptor setSamplePositions: centre count: n];
+        }
+        else
+            [_renderPassDescriptor setSamplePositions: NULL count: 0];
+    }
+
     MGL_NSDEBUG(@"MGL DEBUG: About to create render encoder with descriptor and command buffer");
     @try {
         _currentRenderEncoder = [[self idleCommandBuffer] renderCommandEncoderWithDescriptor: _renderPassDescriptor];
@@ -10089,6 +10263,7 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
 }
 
 typedef struct { float color[MAX_COLOR_ATTACHMENTS][4]; float depth; float pad[3]; } MGLClearIn;
+static char clearColorKind(MTLPixelFormat f);
 
 // True when the scissor box does not cover the whole render target, which is the
 // only case a load action cannot express.
@@ -10153,18 +10328,36 @@ typedef struct { float color[MAX_COLOR_ATTACHMENTS][4]; float depth; float pad[3
         if (_renderPassDescriptor.colorAttachments[i].texture == nil)
             continue;
 
+        double v[4];
+
         if (a && (a->clear_bitmask & GL_COLOR_BUFFER_BIT))
-            memcpy(_scissorClearColors[i], a->clear_color, sizeof(_scissorClearColors[i]));
+            memcpy(v, a->clear_color, sizeof v);
         else if (all_color)
             for (int c = 0; c < 4; c++)
-                _scissorClearColors[i][c] = STATE(color_clear_value[c]);
+                v[c] = STATE(color_clear_value[c]);
         else
             continue;
 
         _scissorClearColorMask |= 1u << i;
 
         if (hidesAlpha(ctx, i))
-            _scissorClearColors[i][3] = 1.0f;
+            v[3] = 1.0;
+
+        // integer attachments get their bits, which the clear shader reinterprets
+        char kind = clearColorKind(_renderPassDescriptor.colorAttachments[i].texture.pixelFormat);
+
+        for (int c = 0; c < 4; c++)
+        {
+            int32_t si = (int32_t)v[c];
+            uint32_t ui = (uint32_t)v[c];
+
+            if (kind == 'i')
+                memcpy(&_scissorClearColors[i][c], &si, 4);
+            else if (kind == 'u')
+                memcpy(&_scissorClearColors[i][c], &ui, 4);
+            else
+                _scissorClearColors[i][c] = (float)v[c];
+        }
     }
 
     _scissorClearDepth = (state_bits & GL_DEPTH_BUFFER_BIT) || !clear_fbo
@@ -10320,7 +10513,10 @@ static char clearColorKind(MTLPixelFormat f)
 
         [key appendFormat: @"_%d:%lu:%lu", i, (unsigned long)t.pixelFormat, (unsigned long)masks[i]];
         [out appendFormat: @"    %s c%d [[color(%d)]];\n", type, i, i];
-        [body appendFormat: @"    o.c%d = %s(c.color[%d]);\n", i, type, i];
+        if (kind == 'f')
+            [body appendFormat: @"    o.c%d = float4(c.color[%d]);\n", i, i];
+        else
+            [body appendFormat: @"    o.c%d = as_type<%s>(c.color[%d]);\n", i, type, i];
         samples = t.sampleCount;
     }
 
@@ -10930,7 +11126,8 @@ static int blitIntegerKind(MTLPixelFormat f)
         MTLTextureDescriptor *desc =
             [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat: like.pixelFormat width: like.width
                                                          resourceOptions: MTLResourceStorageModeShared
-                                                                   usage: like.usage];
+                                                                   usage: like.usage & (MTLTextureUsageShaderRead |
+                                                                                        MTLTextureUsageShaderWrite)];
         id<MTLTexture> tex = store ? [store newTextureWithDescriptor: desc offset: 0
                                                          bytesPerRow: like.bufferBytesPerRow] : nil;
 
@@ -11175,6 +11372,42 @@ static int blitIntegerKind(MTLPixelFormat f)
     return _defaultSampler;
 }
 
+// GL 4.6 14.6.4: in point mode a triangle is drawn as points at its vertices.
+// Sets the draw topology and returns the mode to draw with.
+// TODO: face culling, and triangles from a geometry or tessellation stage
+- (GLenum) rasterModeFor: (GLenum) mode
+{
+    Program *p = ctx->state.program;
+    TransformFeedback *xfb = ctx->state.transform_feedback;
+
+    float off[3] = { 0.0f, 0.0f, 0.0f };
+
+    bool point_twin = p && p->point_twin;
+
+    if (ctx->state.var.polygon_mode == GL_POINT &&
+        (mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) &&
+        (point_twin || (!(p && (mglProgramHasGeometry(p) || p->tess.active)) && !(xfb && xfb->active && !xfb->paused))))
+    {
+        // a twin's geometry stage makes the points (polygon_smooth.c)
+        if (!point_twin)
+            mode = GL_POINTS;
+        // Metal biases only triangles, so the fragment stage adds it
+        if (ctx->state.caps.polygon_offset_point && ctx->state.var.polygon_offset_units != 0.0f)
+        {
+            off[0] = ctx->state.var.polygon_offset_units;
+            off[2] = ctx->state.var.polygon_offset_clamp;
+        }
+    }
+    if (memcmp(off, _pointOffset, sizeof off))
+    {
+        memcpy(_pointOffset, off, sizeof off);
+        ctx->state.dirty_bits |= DIRTY_STATE;
+    }
+
+    [self setDrawTopologyForMode: mode];
+    return mode;
+}
+
 - (void) setDrawTopologyForMode: (GLenum) mode
 {
     MTLPrimitiveTopologyClass topology;
@@ -11312,13 +11545,23 @@ static GLuint drawPrimitiveCount(GLenum mode, GLsizei count)
         case GL_TRIANGLE_FAN:       return count > 2 ? count - 2 : 0;
         case GL_LINES_ADJACENCY:    return count / 4;
         case GL_TRIANGLES_ADJACENCY: return count / 6;
+        case GL_LINE_STRIP_ADJACENCY: return count > 3 ? count - 3 : 0;
+        case GL_TRIANGLE_STRIP_ADJACENCY: return count > 5 ? (count - 4) / 2 : 0;
         default:                    return count;   // GL_POINTS and patches
     }
 }
 
 // GL_PRIMITIVES_GENERATED counts what the pipeline produced; the transform
 // feedback counters only count while it is recording.
+GLuint64 mglElementPrimitives(GLMContext ctx, GLenum mode, GLsizei count, GLenum type, const void *indices);
+
 - (void) countDrawnPrimitives: (GLenum) mode count: (GLsizei) count instances: (GLsizei) instances
+{
+    [self countDrawnPrimitives: mode count: count instances: instances type: 0 indices: NULL];
+}
+
+- (void) countDrawnPrimitives: (GLenum) mode count: (GLsizei) count instances: (GLsizei) instances
+                         type: (GLenum) type indices: (const void *) indices
 {
 #ifndef NDEBUG
     {
@@ -11341,7 +11584,8 @@ static GLuint drawPrimitiveCount(GLenum mode, GLsizei count)
     bool cpu_tess = program && program->tess.general;
     bool metal_tess = program && program->tess.active && !program->tess.general;
     bool gs = mglProgramHasGeometry(program);
-    GLuint prims = drawPrimitiveCount(mode, count) * (instances > 0 ? instances : 1);
+    GLuint prims = (type ? (GLuint)mglElementPrimitives(ctx, mode, count, type, indices)
+                         : drawPrimitiveCount(mode, count)) * (instances > 0 ? instances : 1);
     bool recording = xfb && xfb->active && !xfb->paused;
 
     for (int t = 0; t < _MAX_QUERY_TARGETS; t++)
@@ -11376,8 +11620,9 @@ static bool restartIndexFor(GLMContext ctx, size_t elem, uint32_t *out)
 
     if (ctx->state.caps.primitive_restart_fixed_index)
         *out = mask;
-    else if (ctx->state.caps.primitive_restart)
-        *out = ctx->state.var.primitive_restart_index & mask;
+    // an index the type cannot hold never matches (GL 4.6 10.3.6)
+    else if (ctx->state.caps.primitive_restart && ctx->state.var.primitive_restart_index <= mask)
+        *out = ctx->state.var.primitive_restart_index;
     else
         return false;
 
@@ -11909,6 +12154,8 @@ static MTLTessellationPartitionMode mtlPartitionForSpv(GLuint mode);
         fsp = [self fragmentFor: program plain: fsp];
     draw.fragmentFunction = fsp ? [self functionFor: fsp macros: fnMacros(ctx, false, [self selectedFor: _FRAGMENT_SHADER compute: false])] : nil;
     if (_fnFailed)
+        return false;
+    if (![self applyFragmentState: draw program: program base: fsp])
         return false;
     draw.vertexDescriptor = nil;
     draw.inputPrimitiveTopology = gsOutputTopologyClass(program->geom.out_primitive);
@@ -13933,14 +14180,13 @@ static MTLTessellationPartitionMode mtlPartitionForSpv(GLuint mode)
     }
 }
 
-// Reversed, because MGL hands Metal a flipped clip space. Triangles are
-// reversed once more: the domain flip that puts quads the right way up is not
-// applied to them (SPIRV-Cross leaves that to the winding instead).
+// Reversed, because MGL hands Metal a flipped clip space, and reversed once
+// more for a lower-left domain, which is Metal's upside down
 static MTLWinding mtlWindingFor(const Program *p)
 {
     bool cw = p->tess.winding == SpvExecutionModeVertexOrderCw;
 
-    if (p->tess.lower_left && p->tess.patch_kind == SpvExecutionModeTriangles)
+    if (p->tess.lower_left)
         cw = !cw;
 
     return cw ? MTLWindingCounterClockwise : MTLWindingClockwise;
@@ -14084,6 +14330,141 @@ static MTLWinding mtlWindingFor(const Program *p)
 
     return [_device newRenderPipelineStateWithMeshDescriptor: d options: MTLPipelineOptionNone
                                                   reflection: nil error: error];
+}
+
+// GL 4.6 17.3.9: fixed-point and integer attachments take the logic op;
+// float and sRGB ones don't
+static void logicFormat(MTLPixelFormat f, uint8_t *kind, uint8_t bits[4])
+{
+    uint8_t k = MGL_LOGIC_NONE, r = 0, g = 0, b = 0, a = 0;
+
+    switch (f)
+    {
+        case MTLPixelFormatR8Unorm:         k = MGL_LOGIC_UNORM; r = 8; break;
+        case MTLPixelFormatRG8Unorm:        k = MGL_LOGIC_UNORM; r = g = 8; break;
+        case MTLPixelFormatRGBA8Unorm:
+        case MTLPixelFormatBGRA8Unorm:      k = MGL_LOGIC_UNORM; r = g = b = a = 8; break;
+        case MTLPixelFormatR16Unorm:        k = MGL_LOGIC_UNORM; r = 16; break;
+        case MTLPixelFormatRG16Unorm:       k = MGL_LOGIC_UNORM; r = g = 16; break;
+        case MTLPixelFormatRGBA16Unorm:     k = MGL_LOGIC_UNORM; r = g = b = a = 16; break;
+        case MTLPixelFormatRGB10A2Unorm:
+        case MTLPixelFormatBGR10A2Unorm:    k = MGL_LOGIC_UNORM; r = g = b = 10; a = 2; break;
+        case MTLPixelFormatB5G6R5Unorm:     k = MGL_LOGIC_UNORM; r = b = 5; g = 6; break;
+        case MTLPixelFormatA1BGR5Unorm:
+        case MTLPixelFormatBGR5A1Unorm:     k = MGL_LOGIC_UNORM; r = g = b = 5; a = 1; break;
+        case MTLPixelFormatABGR4Unorm:      k = MGL_LOGIC_UNORM; r = g = b = a = 4; break;
+        case MTLPixelFormatR8Snorm:         k = MGL_LOGIC_SNORM; r = 8; break;
+        case MTLPixelFormatRG8Snorm:        k = MGL_LOGIC_SNORM; r = g = 8; break;
+        case MTLPixelFormatRGBA8Snorm:      k = MGL_LOGIC_SNORM; r = g = b = a = 8; break;
+        case MTLPixelFormatR16Snorm:        k = MGL_LOGIC_SNORM; r = 16; break;
+        case MTLPixelFormatRG16Snorm:       k = MGL_LOGIC_SNORM; r = g = 16; break;
+        case MTLPixelFormatRGBA16Snorm:     k = MGL_LOGIC_SNORM; r = g = b = a = 16; break;
+        case MTLPixelFormatR8Uint:          k = MGL_LOGIC_UINT; r = 8; break;
+        case MTLPixelFormatRG8Uint:         k = MGL_LOGIC_UINT; r = g = 8; break;
+        case MTLPixelFormatRGBA8Uint:       k = MGL_LOGIC_UINT; r = g = b = a = 8; break;
+        case MTLPixelFormatR16Uint:         k = MGL_LOGIC_UINT; r = 16; break;
+        case MTLPixelFormatRG16Uint:        k = MGL_LOGIC_UINT; r = g = 16; break;
+        case MTLPixelFormatRGBA16Uint:      k = MGL_LOGIC_UINT; r = g = b = a = 16; break;
+        case MTLPixelFormatR32Uint:         k = MGL_LOGIC_UINT; r = 32; break;
+        case MTLPixelFormatRG32Uint:        k = MGL_LOGIC_UINT; r = g = 32; break;
+        case MTLPixelFormatRGBA32Uint:      k = MGL_LOGIC_UINT; r = g = b = a = 32; break;
+        case MTLPixelFormatRGB10A2Uint:     k = MGL_LOGIC_UINT; r = g = b = 10; a = 2; break;
+        case MTLPixelFormatR8Sint:          k = MGL_LOGIC_SINT; r = 8; break;
+        case MTLPixelFormatRG8Sint:         k = MGL_LOGIC_SINT; r = g = 8; break;
+        case MTLPixelFormatRGBA8Sint:       k = MGL_LOGIC_SINT; r = g = b = a = 8; break;
+        case MTLPixelFormatR16Sint:         k = MGL_LOGIC_SINT; r = 16; break;
+        case MTLPixelFormatRG16Sint:        k = MGL_LOGIC_SINT; r = g = 16; break;
+        case MTLPixelFormatRGBA16Sint:      k = MGL_LOGIC_SINT; r = g = b = a = 16; break;
+        case MTLPixelFormatR32Sint:         k = MGL_LOGIC_SINT; r = 32; break;
+        case MTLPixelFormatRG32Sint:        k = MGL_LOGIC_SINT; r = g = 32; break;
+        case MTLPixelFormatRGBA32Sint:      k = MGL_LOGIC_SINT; r = g = b = a = 32; break;
+        default: break;
+    }
+    *kind = k;
+    bits[0] = r; bits[1] = g; bits[2] = b; bits[3] = a;
+}
+
+// With a logic op on, the descriptor's fragment function becomes one that
+// applies it. False when that function couldn't be made.
+// Metal's depth clamp holds depth to [0, 1]; GL holds it to the depth range
+// (viewport 0's here)
+static bool depthClampRange(GLMContext ctx, MTLRenderPipelineDescriptor *d, float *lo, float *hi)
+{
+    double n = ctx->state.depth_range[0].znear, f = ctx->state.depth_range[0].zfar;
+
+    if (!ctx->state.caps.depth_clamp || d.depthAttachmentPixelFormat == MTLPixelFormatInvalid)
+        return false;
+    *lo = (float)fmin(n, f);
+    *hi = (float)fmax(n, f);
+    return *lo > 0.0f || *hi < 1.0f;
+}
+
+- (bool) applyFragmentState: (MTLRenderPipelineDescriptor *) d program: (Program *) p base: (Spirv *) fsp
+{
+    MGLFragKey key;
+    bool any = false;
+    Spirv *v;
+
+    _fragBase = NULL;
+    if (d.fragmentFunction == nil || fsp == NULL)
+        return true;
+
+    memset(&key, 0, sizeof key);
+    if (ctx->state.caps.color_logic_op && ctx->state.var.logic_op != GL_COPY)
+    {
+        key.op = ctx->state.var.logic_op;
+        for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+        {
+            logicFormat(d.colorAttachments[i].pixelFormat, &key.kind[i], key.bits[i]);
+            any |= key.kind[i] != MGL_LOGIC_NONE;
+        }
+        if (!any)
+            key.op = 0;
+    }
+    if (mglAdvancedBlendEquation(ctx) && !blitIntegerKind(d.colorAttachments[0].pixelFormat) &&
+        d.colorAttachments[0].pixelFormat != MTLPixelFormatInvalid)
+    {
+        key.adv = mglAdvancedBlendEquation(ctx);
+        any = true;
+    }
+    if (depthClampRange(ctx, d, &key.depth_lo, &key.depth_hi))
+    {
+        key.depth_clamp = 1;
+        any = true;
+    }
+    if (_pointOffset[0] != 0.0f && d.depthAttachmentPixelFormat != MTLPixelFormatInvalid)
+    {
+        MTLPixelFormat df = d.depthAttachmentPixelFormat;
+
+        key.point_offset = 1;
+        key.offset_units = _pointOffset[0];
+        key.offset_clamp = _pointOffset[2];
+        key.offset_r = df == MTLPixelFormatDepth16Unorm ? 1.0f / 65536.0f : 0.0f;
+        any = true;
+    }
+    // GL 4.6 14.3.1: gl_SampleID is 0 with multisampling off
+    if ([self wantsCenterSamples] && fsp->msl_str && strstr(fsp->msl_str, "[[sample_id]]"))
+    {
+        key.sample_zero = 1;
+        any = true;
+    }
+    if (!any)
+        return true;
+
+    v = mglFragmentVariant(p, fsp, &key);
+    if (v == NULL)
+        return true;
+    if (![self buildStageFunction: v] || v->mtl_function == NULL)
+        return false;
+
+    id<MTLFunction> f = [self functionFor: v macros: fnMacros(ctx, false, [self selectedFor: _FRAGMENT_SHADER compute: false])];
+
+    if (f == nil)
+        return false;
+    d.fragmentFunction = f;
+    _fragBase = fsp;
+    _fragFunction = f;
+    return true;
 }
 
 -(MTLRenderPipelineDescriptor *)generatePipelineDescriptor
@@ -14262,8 +14643,10 @@ static MTLWinding mtlWindingFor(const Program *p)
     if (fbo_samples > 1)
     {
         pipelineStateDescriptor.rasterSampleCount = fbo_samples;
-        pipelineStateDescriptor.alphaToCoverageEnabled = ctx->state.caps.sample_alpha_to_coverage;
-        pipelineStateDescriptor.alphaToOneEnabled = ctx->state.caps.sample_alpha_to_one;
+        // GL 4.6 17.3.1: these need MULTISAMPLE on
+        pipelineStateDescriptor.alphaToCoverageEnabled = ctx->state.caps.sample_alpha_to_coverage &&
+                                                         ctx->state.caps.multisample;
+        pipelineStateDescriptor.alphaToOneEnabled = ctx->state.caps.sample_alpha_to_one && ctx->state.caps.multisample;
     }
 
     if (ctx->state.framebuffer)
@@ -14367,6 +14750,9 @@ static MTLWinding mtlWindingFor(const Program *p)
                 ? ctx->depth_format.mtl_pixel_format : MTLPixelFormatDepth32Float;
     }
 
+    if (![self applyFragmentState: pipelineStateDescriptor program: program base: fsp])
+        return NULL;
+
     return pipelineStateDescriptor;
 }
 
@@ -14375,10 +14761,16 @@ static MTLWinding mtlWindingFor(const Program *p)
 {
     memset(vl, 0, sizeof *vl);
 
+    // the slots from 16 that hold the second halves of wide double inputs
+    GLuint highs = doubleHighAttribute(ctx->state.program, 32) - 16;
+
     // we can bind a new vertex descriptor without creating a new renderbuffer
-    for(int i=0;i<ctx->state.max_vertex_attribs; i++)
+    for(int i=0;i<MAX_ATTRIBS; i++)
     {
-        if (VAO_STATE(enabled_attribs) & (0x1 << i))
+        if (i >= 16 && (GLuint)i < 16 + highs)
+            continue;
+
+        if (VAO_STATE(enabled_attribs) & (0x1u << i))
         {
             MTLVertexFormat format;
 
@@ -14617,8 +15009,9 @@ static MTLWinding mtlWindingFor(const Program *p)
         case GL_MAX: op = MTLBlendOperationMax; break;
 
         default:
-            // CRITICAL FIX: Handle assertion gracefully instead of crashing
-            MGL_NSERR(@"MGL ERROR: Unknown blend operation 0x%x", gl_blend_op);
+            // an advanced equation blends in the fragment stage
+            if (!mglBlendIsAdvanced(gl_blend_op))
+                MGL_NSERR(@"MGL ERROR: Unknown blend operation 0x%x", gl_blend_op);
             return MTLBlendOperationAdd;
     }
 
@@ -14664,6 +15057,7 @@ static MTLWinding mtlWindingFor(const Program *p)
 
         MGL_BLEND_SET(_color_mask[i], mask);
     }
+    MGL_BLEND_SET(_advanced_blend, mglAdvancedBlendEquation(ctx));
 
 #undef MGL_BLEND_SET
 
@@ -14679,8 +15073,11 @@ static MTLWinding mtlWindingFor(const Program *p)
         {
             // GL 4.6 17.3.6: integer colour buffers aren't blended, and Metal
             // aborts on a pipeline that asks for it
+            // an advanced equation blends in the fragment stage
             pipelineStateDescriptor.colorAttachments[i].blendingEnabled =
                 !blitIntegerKind(pipelineStateDescriptor.colorAttachments[i].pixelFormat) &&
+                !ctx->state.caps.color_logic_op &&
+                !mglBlendIsAdvanced(ctx->state.var.blend_equation_rgb[i]) &&
                 (ctx->state.caps.use_blend_i ? ctx->state.caps.blend_i[i]
                                              : ctx->state.caps.blend);
 
@@ -14711,7 +15108,8 @@ static MTLWinding mtlWindingFor(const Program *p)
         MTLRenderPipelineColorAttachmentDescriptor *b = pipelineStateDescriptor.colorAttachments[1];
         Program *p = ctx->state.program;
         bool copies = p && p->fs_both.mtl_function &&
-                      [self function: pipelineStateDescriptor.fragmentFunction isOf: &p->fs_both];
+                      ([self function: pipelineStateDescriptor.fragmentFunction isOf: &p->fs_both] ||
+                       (_fragBase == &p->fs_both && pipelineStateDescriptor.fragmentFunction == _fragFunction));
 
         b.blendingEnabled = copies && a.blendingEnabled;
         b.sourceRGBBlendFactor = a.sourceRGBBlendFactor;
@@ -16055,7 +16453,7 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
 - (void) bindRasterStateFor: (Spirv *) sp program: (Program *) p
 {
     float size;
-    uint32_t v[2] = { 0, 0 };
+    uint32_t v[8] = { 0 };
 
     if (_currentRenderEncoder == nil || p == NULL || !(sp->msl_flags & MGL_MSL_RASTER_STATE))
         return;
@@ -16066,8 +16464,17 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
     memcpy(&v[0], &size, sizeof size);
     for (int i = 0; i < MAX_CLIP_DISTANCES; i++)
         v[1] |= (ctx->state.caps.clip_distances[i] != 0) << i;
+    if (_pointView[0] == 0.0f)
+    {
+        _pointView[0] = _pointView[1] = 1.0f;
+        _pointView[2] = _pointView[3] = 0.0f;
+    }
+    memcpy(&v[4], _pointView, sizeof _pointView);
 
-    [self sendPair: v stage: 0 index: MGL_RASTER_STATE_MSL_SLOT];
+    [_currentRenderEncoder setVertexBytes: v length: sizeof v atIndex: MGL_RASTER_STATE_MSL_SLOT];
+    ctx->stats.buffer_sets++;
+    if (MGL_RASTER_STATE_MSL_SLOT < MGL_SHADOW_SLOTS && _shadowOn)
+        memset(&_slotShadow[0][MGL_RASTER_STATE_MSL_SLOT], 0, sizeof _slotShadow[0][0]);
 }
 
 - (void) bindDrawID: (uint32_t) draw_id
@@ -16326,7 +16733,7 @@ __attribute__((noinline)) static uint32_t texWrapScan(GLMContext ctx, Program *p
                 if (unit < 0 || unit >= TEXTURE_UNITS)
                     unit = 0;
 
-                GLenum target = targetForSampler(res->gl_type);
+                GLenum target = mglSamplerTarget(res->gl_type);
                 Texture *ptr = target ? STATE(texture_units[unit].textures[textureIndexFromTarget(ctx, target)])
                                       : STATE(active_textures[unit]);
 
@@ -16512,7 +16919,7 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
             if (unit < 0 || unit >= TEXTURE_UNITS)
                 unit = 0;
 
-            GLenum target = targetForSampler(res->gl_type);
+            GLenum target = mglSamplerTarget(res->gl_type);
             Texture *t = target ? STATE(texture_units[unit].textures[textureIndexFromTarget(ctx, target)])
                                 : STATE(active_textures[unit]);
 
@@ -16604,14 +17011,16 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
 
     if (ctx->state.caps.rasterizer_discard)         f |= MGL_PIN_RASTER_DISCARD;
     if (ctx->state.caps.sample_shading)             f |= MGL_PIN_SAMPLE_SHADING;
-    if (ctx->state.caps.sample_alpha_to_coverage)   f |= MGL_PIN_ALPHA_TO_COVER;
-    if (ctx->state.caps.sample_alpha_to_one)        f |= MGL_PIN_ALPHA_TO_ONE;
+    if (ctx->state.caps.sample_alpha_to_coverage && ctx->state.caps.multisample)   f |= MGL_PIN_ALPHA_TO_COVER;
+    if (ctx->state.caps.sample_alpha_to_one && ctx->state.caps.multisample)        f |= MGL_PIN_ALPHA_TO_ONE;
     if (ctx->state.caps.framebuffer_srgb)           f |= MGL_PIN_FRAMEBUFFER_SRGB;
     if (ctx->state.caps.blend)                      f |= MGL_PIN_BLEND;
     if (ctx->state.caps.use_blend_i)                f |= MGL_PIN_USE_BLEND_I;
     if (ctx->state.caps.depth_test)                 f |= MGL_PIN_DEPTH_TEST;
     if (ctx->state.caps.stencil_test)               f |= MGL_PIN_STENCIL_TEST;
     if (ctx->state.framebuffer == NULL)             f |= MGL_PIN_DEFAULT_FB;
+    if ([self wantsCenterSamples])                  f |= MGL_PIN_CENTER_SAMPLES;
+    if (ctx->state.caps.polygon_smooth)             f |= MGL_PIN_POLYGON_SMOOTH;
     in->flags = f;
 
     in->min_sample_shading = ctx->state.var.min_sample_shading;
@@ -16632,6 +17041,13 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
             in->hides_alpha |= 1u << i;
     }
     in->blend_serial = _blendSerial;
+    in->logic_op = ctx->state.caps.color_logic_op ? ctx->state.var.logic_op : 0;
+    memcpy(in->point_offset, _pointOffset, sizeof _pointOffset);
+    if (ctx->state.caps.depth_clamp)
+    {
+        in->depth_clamp_lo = (float)ctx->state.depth_range[0].znear;
+        in->depth_clamp_hi = (float)ctx->state.depth_range[0].zfar;
+    }
 }
 
 // Leaves the blend cache current either way.
@@ -16837,8 +17253,8 @@ static bool drawMayWriteMemory(GLMContext ctx, Program *p)
 
         mglWriteIndexedDraw(ctx, ctx->state.program, ctx->state.draw_indexed ? 1 : 0);
 
-        // and GL ignores gl_SampleMask entirely when there is only one sample
-        mglWriteSampleMaskOff(ctx, ctx->state.program, n > 1 ? 0 : 1);
+        // and GL ignores gl_SampleMask entirely on a target that is not multisampled
+        mglWriteSampleMaskOff(ctx, ctx->state.program, n > 0 ? 0 : 1);
 
 #ifdef MGL_COMPAT_PROFILE
         // the alpha test is state, not a uniform the application sets, so the
@@ -17028,6 +17444,12 @@ static bool drawMayWriteMemory(GLMContext ctx, Program *p)
         // dirty state covers all rendering attachments and general state
         if (ctx->state.dirty_bits & DIRTY_STATE)
         {
+            // sample positions belong to the pass
+            if (_currentRenderEncoder != nil && [self wantsCenterSamples] != _encoderCenterSamples)
+            {
+                [self endRenderEncoding];
+                ctx->state.dirty_bits |= DIRTY_VAO | DIRTY_TEX | DIRTY_RENDER_STATE;
+            }
             ctx->state.dirty_bits &= ~DIRTY_STATE;
         }
 
@@ -17801,7 +18223,7 @@ static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat at
             else
             {
                 // the texture of the sampler's own target, not the unit's last
-                GLenum target = targetForSampler(list->list[i].gl_type);
+                GLenum target = mglSamplerTarget(list->list[i].gl_type);
 
                 tex = target ? STATE(texture_units[unit].textures[textureIndexFromTarget(ctx, target)])
                              : STATE(active_textures[unit]);
@@ -21121,7 +21543,24 @@ static bool isDepthStencilPixelFormat(MTLPixelFormat f);
         return;
     }
 
-    // start blit encoder
+    // GL 4.6 8.14.4: only levels base + 1 to max are made, from the base level
+    NSUInteger first = MIN((NSUInteger)tex->params.base_level, texture.mipmapLevelCount - 1);
+    NSUInteger last = MIN((NSUInteger)tex->params.max_level, texture.mipmapLevelCount - 1);
+
+    if (last <= first)
+        return;
+
+    if (first > 0 || last < texture.mipmapLevelCount - 1)
+    {
+        bool cube = texture.textureType == MTLTextureTypeCube || texture.textureType == MTLTextureTypeCubeArray;
+        NSUInteger slices = texture.textureType == MTLTextureType3D ? 1 : texture.arrayLength * (cube ? 6 : 1);
+
+        texture = [texture newTextureViewWithPixelFormat: texture.pixelFormat textureType: texture.textureType
+                                                  levels: NSMakeRange(first, last - first + 1)
+                                                  slices: NSMakeRange(0, slices)];
+        MTL_CHECK_RETURN(texture, GL_OUT_OF_MEMORY);
+    }
+
     id<MTLBlitCommandEncoder> blitCommandEncoder;
     blitCommandEncoder = [self newBlitEncoder];
 
@@ -22059,7 +22498,8 @@ Buffer *getIndirectBuffer(GLMContext ctx)
     // the restart index in force for this index type, if any
     uint32_t mask = elem == 1 ? 0xFFu : elem == 2 ? 0xFFFFu : 0xFFFFFFFFu;
     bool fixedRestart  = ctx->state.caps.primitive_restart_fixed_index;
-    bool customRestart = !fixedRestart && ctx->state.caps.primitive_restart;
+    bool customRestart = !fixedRestart && ctx->state.caps.primitive_restart &&
+                         ctx->state.var.primitive_restart_index <= mask;
     uint32_t restart   = ctx->state.var.primitive_restart_index & mask;
 
     // an application that picked Metal's own value needs no remap
@@ -22223,7 +22663,7 @@ void mtlDrawMeshTasks(GLMContext glm_ctx, GLuint x, GLuint y, GLuint z, GLintptr
     [self updateTransformFeedbackUniforms: first count: count];
     [self prepareFeedbackGather: mode count: count instances: 1 basevertex: first indexed: false];
     [self countDrawnPrimitives: mode count: count instances: 1];
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     if ([self processGLState: true] == false) {
         if ([self stateFailedIn: __FUNCTION__ line: __LINE__])
             MGL_NSERR(@"MGL ERROR: mtlDrawArrays - processGLState failed, aborting");
@@ -22328,8 +22768,8 @@ static bool drawReadsIndices(GLMContext ctx, GLenum mode)
 
     [self updateTransformFeedbackUniforms: 0 count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: 1 basevertex: 0];
-    [self countDrawnPrimitives: mode count: count instances: 1];
-    [self setDrawTopologyForMode: mode];
+    [self countDrawnPrimitives: mode count: count instances: 1 type: type indices: indices];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
@@ -22383,7 +22823,7 @@ void mtlDrawElements(GLMContext glm_ctx, GLenum mode, GLsizei count, GLenum type
 
     [self updateTransformFeedbackUniforms: 0 count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: 1 basevertex: 0];
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
@@ -22437,7 +22877,7 @@ void mtlDrawRangeElements(GLMContext glm_ctx, GLenum mode, GLuint start, GLuint 
     [self updateTransformFeedbackUniforms: first count: count];
     [self prepareFeedbackGather: mode count: count instances: instancecount basevertex: first indexed: false];
     [self countDrawnPrimitives: mode count: count instances: instancecount];
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
@@ -22483,7 +22923,7 @@ void mtlDrawArraysInstanced(GLMContext glm_ctx, GLenum mode, GLint first, GLsize
 
     [self updateTransformFeedbackUniforms: 0 count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: instancecount basevertex: 0];
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
@@ -22541,7 +22981,7 @@ void mtlDrawElementsInstanced(GLMContext glm_ctx, GLenum mode, GLsizei count, GL
 
     [self updateTransformFeedbackUniforms: basevertex count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: 1 basevertex: basevertex];
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
@@ -22593,7 +23033,7 @@ void mtlDrawElementsBaseVertex(GLMContext glm_ctx, GLenum mode, GLsizei count, G
 
     [self updateTransformFeedbackUniforms: basevertex count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: 1 basevertex: basevertex];
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
@@ -22650,7 +23090,7 @@ void mtlDrawRangeElementsBaseVertex(GLMContext glm_ctx, GLenum mode, GLuint star
 
     [self updateTransformFeedbackUniforms: basevertex count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: instancecount basevertex: basevertex];
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
@@ -22726,7 +23166,7 @@ void mtlDrawElementsInstancedBaseVertex(GLMContext glm_ctx, GLenum mode, GLsizei
         return;
     }
 
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
@@ -22776,7 +23216,7 @@ void mtlDrawArraysIndirect(GLMContext glm_ctx, GLenum mode, const void *indirect
     if ([self resolveIndices: type offset: 0 count: 0 into: &src] == false)
         return;
 
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
@@ -22824,7 +23264,7 @@ void mtlDrawElementsIndirect(GLMContext glm_ctx, GLenum mode, GLenum type, const
 
     [self updateTransformFeedbackUniforms: first count: count];
     [self prepareFeedbackGather: mode count: count instances: instancecount basevertex: first indexed: false];
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
@@ -22873,7 +23313,7 @@ void mtlDrawArraysInstancedBaseInstance(GLMContext glm_ctx, GLenum mode, GLint f
 
     [self updateTransformFeedbackUniforms: 0 count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: instancecount basevertex: 0];
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
@@ -22934,7 +23374,7 @@ void mtlDrawElementsInstancedBaseInstance(GLMContext glm_ctx, GLenum mode, GLsiz
 
     [self updateTransformFeedbackUniforms: basevertex count: count];
     [self prepareFeedbackGather: mode count: count instances: instancecount basevertex: basevertex];
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
@@ -22992,7 +23432,7 @@ void mtlDrawElementsInstancedBaseVertexBaseInstance(GLMContext glm_ctx, GLenum m
         return;
     }
 
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
@@ -23059,7 +23499,7 @@ void mtlMultiDrawArrays(GLMContext glm_ctx, GLenum mode, const GLint *first, con
         [self resolveIndices: type offset: 0 count: 0 into: &src] == false)
         return;
 
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
@@ -23126,7 +23566,7 @@ void mtlMultiDrawElements(GLMContext glm_ctx, GLenum mode, const GLsizei *count,
         [self resolveIndices: type offset: 0 count: 0 into: &src] == false)
         return;
 
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
@@ -23186,7 +23626,7 @@ void mtlMultiDrawElementsBaseVertex(GLMContext glm_ctx, GLenum mode, const GLsiz
         return;
     }
 
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
@@ -23248,7 +23688,7 @@ void mtlMultiDrawArraysIndirect(GLMContext glm_ctx, GLenum mode, const void *ind
     if ([self resolveIndices: type offset: 0 count: 0 into: &src] == false)
         return;
 
-    [self setDrawTopologyForMode: mode];
+    mode = [self rasterModeFor: mode];
     RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);

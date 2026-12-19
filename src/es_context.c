@@ -1525,33 +1525,6 @@ static int shaderVersion(const char *src, bool *es, const char **line)
     return version;
 }
 
-static glslang_stage_t esStage(GLenum type)
-{
-    switch (type)
-    {
-        case GL_FRAGMENT_SHADER: return GLSLANG_STAGE_FRAGMENT;
-        case GL_COMPUTE_SHADER: return GLSLANG_STAGE_COMPUTE;
-        default: return GLSLANG_STAGE_VERTEX;
-    }
-}
-
-// __VERSION__ as the shader's own version, where it is compiled as another;
-// padded in place so line and column numbers stay
-static void pinVersion(char *s, const char *version)
-{
-    for (char *p = strstr(s, "__VERSION__"); p; p = strstr(p + 1, "__VERSION__"))
-    {
-        bool start = p == s || !(isalnum((unsigned char)p[-1]) || p[-1] == '_');
-        bool end = !(isalnum((unsigned char)p[11]) || p[11] == '_');
-
-        if (start && end)
-        {
-            memset(p, ' ', 11);
-            memcpy(p, version, strlen(version));
-        }
-    }
-}
-
 // GLSL ES 3.00 3.4: #extension has to come before anything that is not a
 // preprocessor directive
 static bool extensionAfterCode(const char *src)
@@ -1599,38 +1572,6 @@ static bool extensionAfterCode(const char *src)
     return false;
 }
 
-// glslang under the GLSL ES rules alone; NULL, or the info log
-static char *esValidate(GLMContext ctx, const char *src, GLenum type)
-{
-    glslang_input_t input = {
-        .language = GLSLANG_SOURCE_GLSL,
-        .stage = esStage(type),
-        .client = GLSLANG_CLIENT_NONE,
-        .target_language = GLSLANG_TARGET_NONE,
-        .code = src,
-        .default_version = 100,
-        .default_profile = GLSLANG_ES_PROFILE,
-        .messages = GLSLANG_MSG_DEFAULT_BIT,
-        .resource = (const glslang_resource_t *)mglGlslangResource(ctx),
-    };
-    glslang_shader_t *shader = glslang_shader_create(&input);
-    char *log = NULL;
-
-    if (shader == NULL)
-        return strdup("ERROR: the shader could not be parsed\n");
-
-    if (!glslang_shader_preprocess(shader, &input) || !glslang_shader_parse(shader, &input))
-    {
-        const char *info = glslang_shader_get_info_log(shader);
-
-        log = strdup(info && *info ? info : "ERROR: the shader did not compile\n");
-    }
-
-    glslang_shader_delete(shader);
-
-    return log;
-}
-
 char *mglESShaderSource(GLMContext ctx, const char *src, GLenum type, char **out)
 {
     const char *line;
@@ -1647,32 +1588,20 @@ char *mglESShaderSource(GLMContext ctx, const char *src, GLenum type, char **out
     if (version >= 300 && extensionAfterCode(src))
         return strdup("ERROR: '#extension' : must come before any code\n");
 
-    log = esValidate(ctx, src, type);
+    // glslang makes SPIR-V from ES 3.10 and up only
+    if (version == 300)
+        return mglES300Source(ctx, src, type, out);
+
+    log = mglESValidate(ctx, src, type);
     if (log)
         return log;
 
-    // glslang makes SPIR-V from ES 3.10 and up only
-    if (version == 300)
-    {
-        char *copy = strdup(src);
-        char *digits;
-
-        if (copy == NULL)
-            return strdup("ERROR: out of memory\n");
-
-        digits = strstr(copy + (line - src), "300");
-        if (digits)
-            digits[1] = '1';
-
-        pinVersion(copy, "300");
-        *out = copy;
-    }
-    else if (version == 100)
+    if (version == 100)
     {
 #ifdef MGL_COMPAT_CONTEXTS
         *out = mglCompatRewriteGLSL(src, type);
         if (*out)
-            pinVersion(*out, "100");
+            mglESPinVersion(*out, "100");
 #else
         return strdup("ERROR: GLSL ES 1.00 needs the compatibility profile in this build\n");
 #endif

@@ -35,34 +35,16 @@ extern Texture *findTexture(GLMContext ctx, GLuint texture);
 extern Texture *currentTexture(GLMContext ctx, GLuint index);
 extern Texture *getTex(GLMContext ctx, GLuint texture, GLenum target);
 
-/* ---- valid sized internal formats for glTexBuffer / glTexBufferRange ----
-   Per OpenGL 4.6 Core spec section 8.17 (Buffer Textures), table 8.16.
-   Compressed, depth and stencil formats are not accepted.               */
+/* GL 4.6 table 8.16: the formats glTexBuffer and glTexBufferRange take */
 static const GLenum kValidTexBufferFormats[] = {
-    GL_R8, GL_R8_SNORM, GL_R16, GL_R16_SNORM, GL_R16F, GL_R32F,
-    GL_R8I, GL_R16I, GL_R32I, GL_R8UI, GL_R16UI, GL_R32UI,
-
-    GL_RG8, GL_RG8_SNORM, GL_RG16, GL_RG16_SNORM, GL_RG16F, GL_RG32F,
-    GL_RG8I, GL_RG16I, GL_RG32I, GL_RG8UI, GL_RG16UI, GL_RG32UI,
-
-    GL_RGB8, GL_RGB8_SNORM, GL_RGB16, GL_RGB16_SNORM, GL_RGB16F, GL_RGB32F,
-    GL_RGB8I, GL_RGB16I, GL_RGB32I, GL_RGB8UI, GL_RGB16UI, GL_RGB32UI,
-    GL_SRGB8,
-
-    GL_RGBA8, GL_RGBA8_SNORM, GL_RGBA16, GL_RGBA16_SNORM, GL_RGBA16F, GL_RGBA32F,
-    GL_RGBA8I, GL_RGBA16I, GL_RGBA32I, GL_RGBA8UI, GL_RGBA16UI, GL_RGBA32UI,
-    GL_SRGB8_ALPHA8,
-
-    GL_RGB10_A2, GL_RGB10_A2UI,
-    GL_R11F_G11F_B10F,
-    GL_RGB9_E5,
-    GL_RGB565,
-
-    GL_R3_G3_B2, GL_RGB4, GL_RGB5, GL_RGB10, GL_RGB12,
-    GL_RGBA2, GL_RGBA4, GL_RGB5_A1, GL_RGBA12,
+    GL_R8, GL_R16, GL_R16F, GL_R32F, GL_R8I, GL_R16I, GL_R32I, GL_R8UI, GL_R16UI, GL_R32UI,
+    GL_RG8, GL_RG16, GL_RG16F, GL_RG32F, GL_RG8I, GL_RG16I, GL_RG32I, GL_RG8UI, GL_RG16UI, GL_RG32UI,
+    GL_RGB32F, GL_RGB32I, GL_RGB32UI,
+    GL_RGBA8, GL_RGBA16, GL_RGBA16F, GL_RGBA32F, GL_RGBA8I, GL_RGBA16I, GL_RGBA32I,
+    GL_RGBA8UI, GL_RGBA16UI, GL_RGBA32UI,
 };
 
-static bool is_valid_texbuffer_format(GLenum internalformat)
+bool mglValidTexBufferFormat(GLenum internalformat)
 {
     for (size_t i = 0; i < sizeof(kValidTexBufferFormats) / sizeof(kValidTexBufferFormats[0]); i++)
         if (kValidTexBufferFormats[i] == internalformat)
@@ -276,7 +258,7 @@ static void tex_buffer_impl(GLMContext ctx, Texture *tex, GLenum internalformat,
     }
 
     /* validate the internal format */
-    if (!is_valid_texbuffer_format(internalformat))
+    if (!mglValidTexBufferFormat(internalformat))
     {
         ERROR_RETURN(GL_INVALID_ENUM);
     }
@@ -426,7 +408,8 @@ bool mglBufferTextureSource(GLMContext ctx, const Texture *tex, Buffer **buf,
 bool mglBufferTextureLevelParam(GLMContext ctx, const Texture *tex, GLenum pname, GLint *out)
 {
     BufferTextureBinding *bt = find_buf_tex_binding(ctx, tex->name);
-    GLenum format = bt ? bt->internalformat : GL_RGBA8;
+    // GL 4.6 table 23.17: R8 before any buffer is attached
+    GLenum format = bt ? bt->internalformat : GL_R8;
     Buffer *buf = NULL;
     GLintptr offset = 0;
     GLsizeiptr size = 0;
@@ -452,10 +435,11 @@ bool mglBufferTextureLevelParam(GLMContext ctx, const Texture *tex, GLenum pname
         case GL_TEXTURE_SAMPLES:                   *out = 0; return true;
         case GL_TEXTURE_FIXED_SAMPLE_LOCATIONS:    *out = GL_TRUE; return true;
         case GL_TEXTURE_COMPRESSED:                *out = GL_FALSE; return true;
-        case GL_TEXTURE_RED_SIZE:                  *out = mglFormatComponentBits(format, GL_RED); return true;
-        case GL_TEXTURE_GREEN_SIZE:                *out = mglFormatComponentBits(format, GL_GREEN); return true;
-        case GL_TEXTURE_BLUE_SIZE:                 *out = mglFormatComponentBits(format, GL_BLUE); return true;
-        case GL_TEXTURE_ALPHA_SIZE:                *out = mglFormatComponentBits(format, GL_ALPHA); return true;
+        // with no buffer there is no image, so no components (GL 4.6 8.11.3)
+        case GL_TEXTURE_RED_SIZE:                  *out = bound ? mglFormatComponentBits(format, GL_RED) : 0; return true;
+        case GL_TEXTURE_GREEN_SIZE:                *out = bound ? mglFormatComponentBits(format, GL_GREEN) : 0; return true;
+        case GL_TEXTURE_BLUE_SIZE:                 *out = bound ? mglFormatComponentBits(format, GL_BLUE) : 0; return true;
+        case GL_TEXTURE_ALPHA_SIZE:                *out = bound ? mglFormatComponentBits(format, GL_ALPHA) : 0; return true;
         case GL_TEXTURE_DEPTH_SIZE:
         case GL_TEXTURE_STENCIL_SIZE:
         case GL_TEXTURE_SHARED_SIZE:               *out = 0; return true;
@@ -467,7 +451,7 @@ bool mglBufferTextureLevelParam(GLMContext ctx, const Texture *tex, GLenum pname
             GLenum channel = pname == GL_TEXTURE_RED_TYPE ? GL_RED : pname == GL_TEXTURE_GREEN_TYPE ? GL_GREEN :
                              pname == GL_TEXTURE_BLUE_TYPE ? GL_BLUE : GL_ALPHA;
 
-            *out = mglFormatComponentBits(format, channel) ? (GLint)mglFormatComponentType(format) : GL_NONE;
+            *out = bound && mglFormatComponentBits(format, channel) ? (GLint)mglFormatComponentType(format) : GL_NONE;
             return true;
         }
         case GL_TEXTURE_DEPTH_TYPE:                *out = GL_NONE; return true;

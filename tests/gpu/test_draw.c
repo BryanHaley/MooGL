@@ -1164,6 +1164,8 @@ GPU_TEST(draw, a_relinked_program_with_new_source_after_a_new_pass_draws_the_new
     GLint ok = 0;
 
     if (!passKitMake(&k, 0)) SKIP("no target");
+    // prog has no colour uniform, and the kit's location is not one of its own
+    k.c = -1;
 
     prog = glCreateProgram();
     vs = glCreateShader(GL_VERTEX_SHADER);

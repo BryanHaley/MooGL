@@ -1012,3 +1012,37 @@ GPU_TEST(vertex_array_dsa, enable_with_no_array_object_is_quiet)
     glEnableVertexAttribArray(100000);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
 }
+
+// GL 4.6 10.3.1: GL_ELEMENT_ARRAY_BUFFER is the bound VAO's, so switching VAOs
+// switches the buffer glBufferData fills
+GPU_TEST(vertex_array, element_array_buffer_follows_the_bound_vao)
+{
+    GLuint vao[2], buf[3];
+    GLint size = -1, bound = -1;
+
+    glGenVertexArrays(2, vao);
+    glGenBuffers(3, buf);
+
+    glBindVertexArray(0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buf[2]);
+    glBindVertexArray(vao[0]);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buf[0]);
+    glBindVertexArray(vao[1]);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buf[1]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, 4, NULL, GL_STATIC_DRAW);
+
+    glBindVertexArray(vao[0]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, 16, NULL, GL_STATIC_DRAW);
+    glGetNamedBufferParameteriv(buf[0], GL_BUFFER_SIZE, &size);
+    CHECK_EQ_INT(size, 16);
+    glGetNamedBufferParameteriv(buf[1], GL_BUFFER_SIZE, &size);
+    CHECK_EQ_INT(size, 4);
+
+    glBindVertexArray(0);
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &bound);
+    CHECK_EQ_INT(bound, (GLint)buf[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteBuffers(3, buf);
+    glDeleteVertexArrays(2, vao);
+}

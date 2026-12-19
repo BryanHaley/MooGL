@@ -2725,3 +2725,161 @@ GPU_TEST(tex_sampler_params, draws_after_one_left_out_for_a_failed_wrapper_are_l
     glDeleteBuffers(1, &vbo);
     mgl_target_destroy(&t);
 }
+
+// GL 4.6 8.13.1: with seamless cube maps on, a cube array ignores its wrap
+// modes, so REPEAT reads what CLAMP_TO_EDGE does across the whole face. The
+// same REPEAT sampler still repeats on a 2D texture.
+GPU_TEST(tex_sampler_params, seamless_cube_arrays_ignore_the_wrap_mode)
+{
+    static const char *cs =
+        "#version 450\nlayout(local_size_x = 16, local_size_y = 16) in;\n"
+        "layout(binding = 0) uniform samplerCubeArray repeat;\n"
+        "layout(binding = 1) uniform samplerCubeArray clamped;\n"
+        "layout(binding = 2) uniform sampler2D flat2d;\n"
+        "layout(std430, binding = 0) buffer O { vec4 o[512]; vec4 f; };\n"
+        "void main() {\n"
+        "    vec2 c = vec2(gl_LocalInvocationID.xy) / 7.5 - 1.0;\n"
+        "    vec4 d = vec4(1.0, c, 1.0);\n"
+        "    uint i = gl_LocalInvocationIndex;\n"
+        "    o[i * 2u] = textureLod(repeat, d, 0.0);\n"
+        "    o[i * 2u + 1u] = textureLod(clamped, d, 0.0);\n"
+        "    if (i == 0u) f = textureLod(flat2d, vec2(1.125, 0.375), 0.0);\n"
+        "}\n";
+    static GLubyte texels[4 * 4 * 12 * 4];
+    static const GLubyte flat[4 * 4] = { 10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255, 40, 0, 0, 255 };
+    GLfloat out[513 * 4];
+    char log[1024];
+    GLuint prog = mgl_build_compute_program(cs, log, sizeof log), tex[2], smp[2], buf;
+    int bad = -1;
+
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog)
+        return;
+
+    for (int i = 0; i < 4 * 4 * 12; i++)
+    {
+        texels[i * 4] = (GLubyte)i;
+        texels[i * 4 + 3] = 255;
+    }
+
+    glGenTextures(2, tex);
+    glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, tex[0]);
+    glTexImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, 0, GL_RGBA8, 4, 4, 12, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, flat);
+
+    glGenSamplers(2, smp);
+    for (int s = 0; s < 2; s++)
+    {
+        GLenum wrap = s == 0 ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+
+        glSamplerParameteri(smp[s], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glSamplerParameteri(smp[s], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glSamplerParameteri(smp[s], GL_TEXTURE_WRAP_S, wrap);
+        glSamplerParameteri(smp[s], GL_TEXTURE_WRAP_T, wrap);
+        glSamplerParameteri(smp[s], GL_TEXTURE_WRAP_R, wrap);
+    }
+    glBindTextureUnit(0, tex[0]);
+    glBindTextureUnit(1, tex[0]);
+    glBindTextureUnit(2, tex[1]);
+    glBindSampler(0, smp[0]);
+    glBindSampler(1, smp[1]);
+    glBindSampler(2, smp[0]);
+
+    glCreateBuffers(1, &buf);
+    glNamedBufferData(buf, sizeof out, NULL, GL_STATIC_READ);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+    glUseProgram(prog);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glGetNamedBufferSubData(buf, 0, sizeof out, out);
+    glDisable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+
+    for (int i = 0; i < 256 && bad < 0; i++)
+        if (out[i * 8] != out[i * 8 + 4])
+            bad = i;
+    CHECK_MSG(bad < 0, "at %d, REPEAT read %g and CLAMP_TO_EDGE %g", bad, bad < 0 ? 0.0 : out[bad * 8] * 255.0,
+              bad < 0 ? 0.0 : out[bad * 8 + 4] * 255.0);
+    // u = 1.125 repeats onto the first texel
+    CHECK_MSG(fabsf(out[512 * 4] * 255.0f - 10.0f) < 0.5f, "2D read %g, want 10", out[512 * 4] * 255.0f);
+
+    for (int u = 0; u < 3; u++)
+        glBindSampler(u, 0);
+    glDeleteSamplers(2, smp);
+    glDeleteTextures(2, tex);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// GL 4.6 8.14.2 and 8.23.1: outside the texture a depth comparison uses the
+// border colour's first component as the depth, clamped for a fixed-point
+// format, in a sample and in each texel of a gather
+GPU_TEST(tex_sampler_params, a_shadow_lookup_compares_against_the_border_depth)
+{
+    static const char *cs =
+        "#version 450\nlayout(local_size_x = 1) in;\n"
+        "layout(binding = 0) uniform sampler2DShadow t;\n"
+        "layout(std430, binding = 0) buffer O { vec4 o[4]; };\n"
+        "uniform float ref;\n"
+        "void main() {\n"
+        "    o[0] = vec4(texture(t, vec3(-0.5, 0.5, ref)));\n"
+        "    o[1] = textureGather(t, vec2(-0.5, 0.5), ref);\n"
+        "    o[2] = vec4(texture(t, vec3(0.5, 0.5, ref)));\n"
+        "    o[3] = textureGather(t, vec2(0.5, 0.5), ref);\n"
+        "}\n";
+    // border depth, reference, function, what outside compares to
+    static const struct { float border, ref; GLenum func; float want; } cases[] = {
+        { 0.7f, 0.5f, GL_LEQUAL, 1.0f },
+        { 0.7f, 0.8f, GL_LEQUAL, 0.0f },
+        { 1.5f, 0.9f, GL_LEQUAL, 1.0f },    // clamped to 1
+        { 0.3f, 0.5f, GL_GREATER, 1.0f },
+    };
+    static const GLushort depth[4] = { 0, 0, 0, 0 };
+    char log[1024];
+    GLuint prog = mgl_build_compute_program(cs, log, sizeof log), tex, buf;
+
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog)
+        return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT16, 2, 2, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, depth);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+    glBindTextureUnit(0, tex);
+    glCreateBuffers(1, &buf);
+    glNamedBufferData(buf, 16 * sizeof(GLfloat), NULL, GL_STATIC_READ);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glUseProgram(prog);
+
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++)
+    {
+        GLfloat border[4] = { cases[c].border, 0, 0, 0 }, o[16];
+        // inside every texel is 0
+        float inside = cases[c].func == GL_LEQUAL ? (cases[c].ref <= 0.0f) : (cases[c].ref > 0.0f);
+
+        glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, cases[c].func);
+        glUniform1f(glGetUniformLocation(prog, "ref"), cases[c].ref);
+        glDispatchCompute(1, 1, 1);
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        glGetNamedBufferSubData(buf, 0, sizeof o, o);
+        CHECK_MSG(o[0] == cases[c].want, "case %zu: sample outside read %g, want %g", c, o[0], cases[c].want);
+        for (int k = 0; k < 4; k++)
+            CHECK_MSG(o[4 + k] == cases[c].want, "case %zu: gather texel %d outside read %g, want %g", c, k,
+                      o[4 + k], cases[c].want);
+        CHECK_MSG(o[8] == inside && o[12] == inside, "case %zu: inside read %g and %g, want %g", c, o[8], o[12],
+                  inside);
+    }
+
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}

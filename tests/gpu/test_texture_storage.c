@@ -356,6 +356,16 @@ GPU_TEST(texture_storage, tex_image_3D_validates)
     glTexImage3D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
 
+    // GL 4.6 8.5: zero is no internal format
+    glTexImage3D(GL_TEXTURE_3D, 0, 0, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
+
+    // GL 4.6 8.7: ETC2 images take no border; LDR-only ASTC has no 3D textures
+    glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA8_ETC2_EAC, 0, 0, 1, 0, NULL);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glTexStorage3D(GL_TEXTURE_3D, 1, 0x93b0 /* GL_COMPRESSED_RGBA_ASTC_4x4_KHR */, 4, 4, 4);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+
     glDeleteTextures(1, &t);
 }
 
@@ -475,6 +485,15 @@ GPU_TEST(texture_storage, sub_image_validates)
     glTexSubImage1D(GL_TEXTURE_1D, 0, 14, 4, GL_RGBA, GL_UNSIGNED_BYTE, data);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
 
+    glDeleteTextures(1, &t);
+
+    // a negative size on a cube map array with no image is both errors, and
+    // the spec lets either be the one reported
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, t);
+    glTexSubImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, 0, 0, 0, 0, -1, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    GLenum err = mgl_drain_errors();
+    CHECK_MSG(err == GL_INVALID_VALUE || err == GL_INVALID_OPERATION, "got 0x%x", err);
     glDeleteTextures(1, &t);
 }
 

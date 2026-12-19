@@ -92,18 +92,18 @@ typedef struct {
 
 static const Rename renames[] = {
     { "gl_Vertex", ST_VS, "mgl_Vertex", "layout(location = 0) in vec4 mgl_Vertex;" },
-    { "gl_Normal", ST_VS, "mgl_Normal", "layout(location = 2) in vec3 mgl_Normal;" },
-    { "gl_Color", ST_VS, "mgl_Color", "layout(location = 3) in vec4 mgl_Color;" },
-    { "gl_SecondaryColor", ST_VS, "mgl_SecondaryColor", "layout(location = 4) in vec4 mgl_SecondaryColor;" },
-    { "gl_FogCoord", ST_VS, "mgl_FogCoord", "layout(location = 5) in float mgl_FogCoord;" },
-    { "gl_MultiTexCoord0", ST_VS, "mgl_MultiTexCoord0", "layout(location = 8) in vec4 mgl_MultiTexCoord0;" },
-    { "gl_MultiTexCoord1", ST_VS, "mgl_MultiTexCoord1", "layout(location = 9) in vec4 mgl_MultiTexCoord1;" },
-    { "gl_MultiTexCoord2", ST_VS, "mgl_MultiTexCoord2", "layout(location = 10) in vec4 mgl_MultiTexCoord2;" },
-    { "gl_MultiTexCoord3", ST_VS, "mgl_MultiTexCoord3", "layout(location = 11) in vec4 mgl_MultiTexCoord3;" },
-    { "gl_MultiTexCoord4", ST_VS, "mgl_MultiTexCoord4", "layout(location = 12) in vec4 mgl_MultiTexCoord4;" },
-    { "gl_MultiTexCoord5", ST_VS, "mgl_MultiTexCoord5", "layout(location = 13) in vec4 mgl_MultiTexCoord5;" },
-    { "gl_MultiTexCoord6", ST_VS, "mgl_MultiTexCoord6", "layout(location = 14) in vec4 mgl_MultiTexCoord6;" },
-    { "gl_MultiTexCoord7", ST_VS, "mgl_MultiTexCoord7", "layout(location = 15) in vec4 mgl_MultiTexCoord7;" },
+    { "gl_Normal", ST_VS, "mgl_Normal", "layout(location = 19) in vec3 mgl_Normal;" },
+    { "gl_Color", ST_VS, "mgl_Color", "layout(location = 20) in vec4 mgl_Color;" },
+    { "gl_SecondaryColor", ST_VS, "mgl_SecondaryColor", "layout(location = 21) in vec4 mgl_SecondaryColor;" },
+    { "gl_FogCoord", ST_VS, "mgl_FogCoord", "layout(location = 22) in float mgl_FogCoord;" },
+    { "gl_MultiTexCoord0", ST_VS, "mgl_MultiTexCoord0", "layout(location = 23) in vec4 mgl_MultiTexCoord0;" },
+    { "gl_MultiTexCoord1", ST_VS, "mgl_MultiTexCoord1", "layout(location = 24) in vec4 mgl_MultiTexCoord1;" },
+    { "gl_MultiTexCoord2", ST_VS, "mgl_MultiTexCoord2", "layout(location = 25) in vec4 mgl_MultiTexCoord2;" },
+    { "gl_MultiTexCoord3", ST_VS, "mgl_MultiTexCoord3", "layout(location = 26) in vec4 mgl_MultiTexCoord3;" },
+    { "gl_MultiTexCoord4", ST_VS, "mgl_MultiTexCoord4", "layout(location = 27) in vec4 mgl_MultiTexCoord4;" },
+    { "gl_MultiTexCoord5", ST_VS, "mgl_MultiTexCoord5", "layout(location = 28) in vec4 mgl_MultiTexCoord5;" },
+    { "gl_MultiTexCoord6", ST_VS, "mgl_MultiTexCoord6", "layout(location = 29) in vec4 mgl_MultiTexCoord6;" },
+    { "gl_MultiTexCoord7", ST_VS, "mgl_MultiTexCoord7", "layout(location = 30) in vec4 mgl_MultiTexCoord7;" },
     { "gl_FrontColor", ST_VS, "mgl_FrontColor", "out vec4 mgl_FrontColor;" },
     { "gl_BackColor", ST_VS, "mgl_BackColor", "out vec4 mgl_BackColor;" },
     { "gl_FrontSecondaryColor", ST_VS, "mgl_FrontSecondaryColor", "out vec4 mgl_FrontSecondaryColor;" },
@@ -111,8 +111,10 @@ static const Rename renames[] = {
     { "gl_TexCoord", ST_VS, "mgl_TexCoord", "out vec4 mgl_TexCoord[8];" },
     { "gl_FogFragCoord", ST_VS, "mgl_FogFragCoord", "out float mgl_FogFragCoord;" },
     { "gl_ClipVertex", ST_VS, "mgl_ClipVertex", "vec4 mgl_ClipVertex;" },
-    { "gl_Color", ST_FS, "mgl_FrontColor", "in vec4 mgl_FrontColor;" },
-    { "gl_SecondaryColor", ST_FS, "mgl_FrontSecondaryColor", "in vec4 mgl_FrontSecondaryColor;" },
+    { "gl_Color", ST_FS, "mgl_SelColor", "in vec4 mgl_FrontColor;\nin vec4 mgl_BackColor;\n"
+      "#define mgl_SelColor (mgl_TwoSideColor > 0.5 && !gl_FrontFacing ? mgl_BackColor : mgl_FrontColor)" },
+    { "gl_SecondaryColor", ST_FS, "mgl_SelSecondaryColor", "in vec4 mgl_FrontSecondaryColor;\nin vec4 mgl_BackSecondaryColor;\n"
+      "#define mgl_SelSecondaryColor (mgl_TwoSideColor > 0.5 && !gl_FrontFacing ? mgl_BackSecondaryColor : mgl_FrontSecondaryColor)" },
     { "gl_TexCoord", ST_FS, "mgl_TexCoord", "in vec4 mgl_TexCoord[8];" },
     { "gl_FogFragCoord", ST_FS, "mgl_FogFragCoord", "in float mgl_FogFragCoord;" },
     { "gl_FragColor", ST_FS, "mgl_FragColor", "layout(location = 0) out vec4 mgl_FragColor;" },
@@ -142,6 +144,9 @@ static const Rename renames[] = {
     { "gl_TextureMatrixTranspose", ST_ANY, "mgl_TextureMatrixTranspose", "uniform mat4 mgl_TextureMatrixTranspose[8];" },
     { "gl_TextureMatrixInverseTranspose", ST_ANY, "mgl_TextureMatrixInverseTranspose",
       "uniform mat4 mgl_TextureMatrixInverseTranspose[8];" },
+    // ARB program matrices, which only ARB programs name
+    { "gl_MGLProgramMatrix", ST_ANY, "mgl_ProgramMatrix", "uniform mat4 mgl_ProgramMatrix[8];" },
+    { "gl_MGLProgramMatrixInverse", ST_ANY, "mgl_ProgramMatrixInverse", "uniform mat4 mgl_ProgramMatrixInverse[8];" },
     { "gl_ClipPlane", ST_ANY, "mgl_ClipPlane", "uniform vec4 mgl_ClipPlane[8];" },
     { "gl_TextureEnvColor", ST_ANY, "mgl_TextureEnvColor", "uniform vec4 mgl_TextureEnvColor[8];" },
     { "gl_EyePlaneS", ST_ANY, "mgl_EyePlaneS", "uniform vec4 mgl_EyePlaneS[8];" },
@@ -168,6 +173,7 @@ static const Rename renames[] = {
     { "gl_MaxClipPlanes", ST_ANY, "8", NULL },
     { "gl_MaxTextureUnits", ST_ANY, "8", NULL },
     { "gl_MaxTextureCoords", ST_ANY, "8", NULL },
+    { "gl_MaxVaryingFloats", ST_ANY, "gl_MaxVaryingComponents", NULL },
 };
 
 #define RENAMES (int)(sizeof(renames) / sizeof(renames[0]))
@@ -196,6 +202,11 @@ static const struct { const char *name; const char *defs; bool fs_bias; } lookup
       "vec4 mgl_texture2DRectProj(sampler2DRect s, vec3 c) { return textureProj(s, c); }\n"
       "vec4 mgl_texture2DRectProj(sampler2DRect s, vec4 c) { return textureProj(s, c); }\n", false },
     { "texture1DLod", "vec4 mgl_texture1DLod(sampler1D s, float c, float l) { return textureLod(s, c, l); }\n", false },
+    { "texture1DProjLod",
+      "vec4 mgl_texture1DProjLod(sampler1D s, vec2 c, float l) { return textureProjLod(s, c, l); }\n"
+      "vec4 mgl_texture1DProjLod(sampler1D s, vec4 c, float l) { return textureProjLod(s, c, l); }\n", false },
+    { "texture3DProjLod",
+      "vec4 mgl_texture3DProjLod(sampler3D s, vec4 c, float l) { return textureProjLod(s, c, l); }\n", false },
     { "texture2DLod", "vec4 mgl_texture2DLod(sampler2D s, vec2 c, float l) { return textureLod(s, c, l); }\n", false },
     { "texture3DLod", "vec4 mgl_texture3DLod(sampler3D s, vec3 c, float l) { return textureLod(s, c, l); }\n", false },
     { "textureCubeLod", "vec4 mgl_textureCubeLod(samplerCube s, vec3 c, float l) { return textureLod(s, c, l); }\n",
@@ -206,6 +217,15 @@ static const struct { const char *name; const char *defs; bool fs_bias; } lookup
     { "shadow1D", "vec4 mgl_shadow1D(sampler1DShadow s, vec3 c) { return vec4(texture(s, c)); }\n", true },
     { "shadow2D", "vec4 mgl_shadow2D(sampler2DShadow s, vec3 c) { return vec4(texture(s, c)); }\n", true },
     { "shadow2DProj", "vec4 mgl_shadow2DProj(sampler2DShadow s, vec4 c) { return vec4(textureProj(s, c)); }\n", true },
+    { "shadow1DProj", "vec4 mgl_shadow1DProj(sampler1DShadow s, vec4 c) { return vec4(textureProj(s, c)); }\n", true },
+    { "shadow1DLod",
+      "vec4 mgl_shadow1DLod(sampler1DShadow s, vec3 c, float l) { return vec4(textureLod(s, c, l)); }\n", false },
+    { "shadow1DProjLod",
+      "vec4 mgl_shadow1DProjLod(sampler1DShadow s, vec4 c, float l) { return vec4(textureProjLod(s, c, l)); }\n",
+      false },
+    { "shadow2DProjLod",
+      "vec4 mgl_shadow2DProjLod(sampler2DShadow s, vec4 c, float l) { return vec4(textureProjLod(s, c, l)); }\n",
+      false },
     { "shadow2DLod",
       "vec4 mgl_shadow2DLod(sampler2DShadow s, vec3 c, float l) { return vec4(textureLod(s, c, l)); }\n", false },
     { "shadow2DRect", "vec4 mgl_shadow2DRect(sampler2DRectShadow s, vec3 c) { return vec4(texture(s, c)); }\n", false },
@@ -260,8 +280,10 @@ static bool identChar(char c)
 // Whether a shader with this #version line is old enough, or asks for the
 // compatibility profile; es shaders are left alone. Below GLSL 4.20 a desktop
 // shader may use texture2D and gl_FragColor whatever profile it names, as Mesa
-// allows; from 4.20 one that names no profile may too, as NVIDIA allows. Such
-// a shader is only rewritten if it uses them (*if_used).
+// allows, and is only rewritten if it uses them (*if_used). From 4.20 no
+// profile means core (GLSL 4.60 3.3), where they are gone; NVIDIA allows them
+// anyway and many shaders count on it, so MooGL does too unless
+// MGL_LENIENT_GLSL=0.
 static bool wantsRewrite(const char *src, int *version, bool *if_used)
 {
     const char *v = strstr(src, "#version");
@@ -285,7 +307,12 @@ static bool wantsRewrite(const char *src, int *version, bool *if_used)
         return true;
 
     *if_used = true;
-    return *version < 420 || !memmem(v, n, "core", 4);
+    if (*version >= 420 && !memmem(v, n, "core", 4))
+    {
+        const char *lenient = getenv("MGL_LENIENT_GLSL");
+        return !lenient || strcmp(lenient, "0");
+    }
+    return *version < 420;
 }
 
 // Names a shader #defines itself are left alone.
@@ -506,6 +533,22 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
     findDefines(src, &defines);
     findDeclared(src, &defines, global_word);
     clip_vertex = stage == ST_VS && strstr(src, "gl_ClipVertex") != NULL;
+    // GL 4.6 compatibility 13.1: colours leave the vertex shader clamped to [0, 1]
+    static const char *const colours[4][2] = {
+        { "gl_FrontColor", "mgl_FrontColor" }, { "gl_BackColor", "mgl_BackColor" },
+        { "gl_FrontSecondaryColor", "mgl_FrontSecondaryColor" }, { "gl_BackSecondaryColor", "mgl_BackSecondaryColor" },
+    };
+    bool clamp_colour[4] = { false }, wrap_main = clip_vertex;
+    for (int i = 0; stage == ST_VS && i < 4; i++)
+    {
+        const char *at = strstr(src, colours[i][0]);
+
+        // gl_FrontColor is also the start of gl_FrontColorXYZ, so check the next character
+        while (at && (isalnum((unsigned char)at[strlen(colours[i][0])]) || at[strlen(colours[i][0])] == '_'))
+            at = strstr(at + 1, colours[i][0]);
+        clamp_colour[i] = at != NULL;
+        wrap_main |= clamp_colour[i];
+    }
     // both named (Core Image's header #defines gl_FragData writes): one output array
     bool frag_data = stage == ST_FS && strstr(src, "gl_FragColor") && strstr(src, "gl_FragData");
 
@@ -593,7 +636,7 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
                     puts_(&body, stage == ST_VS ? "out" : "in");
                     done = changed = true;
                 }
-                else if (!strcmp(word, "main") && clip_vertex)
+                else if (!strcmp(word, "main") && wrap_main)
                 {
                     puts_(&body, "mgl_user_main");
                     done = true;
@@ -714,6 +757,14 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
             printf_(&out, "%s\n", renames[i].decl);
     }
 
+    if (stage == ST_FS && (strstr(src, "gl_Color") || strstr(src, "gl_SecondaryColor")))
+        puts_(&out, "uniform float mgl_TwoSideColor;\n");
+
+    // a back colour the shader leaves unwritten is its front colour
+    for (int i = 0; i < 2; i++)
+        if (clamp_colour[i * 2] && !clamp_colour[i * 2 + 1])
+            printf_(&out, "out vec4 %s;\n", colours[i * 2 + 1][1]);
+
     uint32_t unit = unitHash(src, type);
 
     if (ftransform)
@@ -740,10 +791,20 @@ char *mglCompatRewriteGLSL(const char *src, GLenum type)
     printf_(&out, "#line %d\n", insert_line);
     put(&out, body.s ? body.s : "", body.len);
 
-    if (clip_vertex)
-        puts_(&out, "\nvoid main()\n{\n    mgl_user_main();\n"
-                    "    for (int i = 0; i < 8; i++)\n"
-                    "        gl_ClipDistance[i] = dot(mgl_ClipVertex, mgl_ClipUse[i]);\n}\n");
+    if (wrap_main)
+    {
+        puts_(&out, "\nvoid main()\n{\n    mgl_user_main();\n");
+        if (clip_vertex)
+            puts_(&out, "    for (int i = 0; i < 8; i++)\n"
+                        "        gl_ClipDistance[i] = dot(mgl_ClipVertex, mgl_ClipUse[i]);\n");
+        for (int i = 0; i < 4; i++)
+            if (clamp_colour[i])
+                printf_(&out, "    %s = clamp(%s, 0.0, 1.0);\n", colours[i][1], colours[i][1]);
+        for (int i = 0; i < 2; i++)
+            if (clamp_colour[i * 2] && !clamp_colour[i * 2 + 1])
+                printf_(&out, "    %s = %s;\n", colours[i * 2 + 1][1], colours[i * 2][1]);
+        puts_(&out, "}\n");
+    }
 
     free(body.s);
     return out.s;

@@ -480,6 +480,7 @@ typedef struct TextureParameter_t {
     GLuint   border_color_ui[4];
     GLenum  compare_func;
     GLenum  compare_mode;
+    GLenum  srgb_decode;    // EXT_texture_sRGB_decode
     GLfloat lod_bias;
     GLenum  min_filter;
     GLenum  mag_filter;
@@ -763,7 +764,7 @@ typedef struct VertexArray_t {
     unsigned name;
     unsigned enabled_attribs;
     VertexAttrib attrib[MAX_ATTRIBS];
-    BufferBinding bindings[MAX_BINDABLE_BUFFERS];
+    BufferBinding bindings[MAX_ATTRIBS];  // a compatibility array uses its own slot's
     VertexElementArray element_array;
     void *mtl_data;
 } VertexArray;
@@ -839,6 +840,30 @@ bool mglBuildSampleRateFragment(struct GLMContextRec_t *ctx, struct Program_t *p
 char *mglFenceMsl(const char *head, const char *msl);
 char *mglFenceTexWrap(const char *msl);
 bool mglBuildBothBuffersFragment(struct GLMContextRec_t *ctx, struct Program_t *pptr);
+
+// GL 4.6 17.3.9: how logic op treats a colour attachment
+enum { MGL_LOGIC_NONE, MGL_LOGIC_UNORM, MGL_LOGIC_SNORM, MGL_LOGIC_UINT, MGL_LOGIC_SINT };
+// fixed-function fragment work Metal lacks, done in a copy of the fragment stage
+typedef struct {
+    GLenum op;                                  // logic op, 0 when off
+    uint8_t kind[MAX_COLOR_ATTACHMENTS];
+    uint8_t bits[MAX_COLOR_ATTACHMENTS][4];     // r, g, b, a; 0 for a channel the format lacks
+    uint8_t depth_clamp;                        // clamp depth to [depth_lo, depth_hi] (17.3.5)
+    uint8_t sample_zero;                        // run once per pixel with gl_SampleID 0 (14.3.1)
+    uint8_t point_offset;                       // polygon offset for a polygon drawn as points (14.6.5)
+    GLenum adv;                                 // advanced blend equation on output 0, 0 when off
+    float depth_lo, depth_hi;
+    float offset_units, offset_r, offset_clamp; // offset_r 0: a float depth buffer
+} MGLFragKey;
+// NULL when the stage needs no change
+struct Spirv_t *mglFragmentVariant(struct Program_t *pptr, struct Spirv_t *base, const MGLFragKey *key);
+
+// KHR_blend_equation_advanced (blend_advanced.c)
+bool mglBlendIsAdvanced(GLenum mode);
+uint32_t mglBlendSupportOf(const char *src);
+GLenum mglAdvancedBlendEquation(struct GLMContextRec_t *ctx);
+bool mglAdvancedBlendDrawOk(struct GLMContextRec_t *ctx, struct Program_t *fs_prog);
+void mglFreeFragmentVariants(struct Program_t *pptr);
 
 // a compatibility context's line width, for a geometry stage's lines
 #define MGL_GS_WIDE_BINDING 25
@@ -1004,6 +1029,10 @@ static inline bool mglResourceIsInternal(const char *name)
 void  mglInitLimits(GLMContext ctx);
 // really a const glslang_resource_t *, but glslang's header is C++-adjacent
 const void *mglGlslangResource(GLMContext ctx);
+// GLSL ES helpers (shaders.c)
+void mglESPinVersion(char *s, const char *version);
+char *mglESValidate(GLMContext ctx, const char *src, GLenum type);
+char *mglES300Source(GLMContext ctx, const char *src, GLenum type, char **out);
 
 bool  mglRewriteGeometryShader(const char *src, GeometryInfo *gi, bool stand_in);
 char *mglAddTessPointCapture(const char *tes_src, const GeometryInfo *gi);
@@ -1527,6 +1556,8 @@ typedef struct Program_t {
     // the fragment stage writing both window colour buffers, for
     // GL_FRONT_AND_BACK and GL_LEFT; made on first use
     Spirv fs_both;  // @link
+    // fragment stages with a logic op applied, one per base stage and key
+    struct MGLFragVariant *fs_variants;  // @link
     // glBindAttribLocation and glBindFragDataLocation(Indexed), applied at link
     struct { char *name; GLuint location; GLuint index; } attrib_binds[32], frag_binds[32];  // @program
     GLint attrib_bind_count, frag_bind_count;  // @program
@@ -1550,6 +1581,10 @@ typedef struct Program_t {
     struct MglTwinSet *twins;  // @link
     // on a twin: the geometry stage it links with, made by MGL
     char *wide_line_gs;  // @program
+    // KHR_blend_equation_advanced: the equations the fragment stage allows
+    uint32_t blend_support;  // @link
+    // on a twin: its geometry stage draws culled triangles' vertices as points
+    GLboolean point_twin;  // @program
     // replaced by a relink while other contexts may draw with it
     // (publishRelink, program.c); they move on at their next bind, flush or
     // swap (mglFollowRelinks). Set under the share group's lock, read with a
@@ -1630,7 +1665,9 @@ enum {
     MGL_TWIN_CULL = 0,          // + the geometry input (cull_distance.c), 5 of them
     MGL_TWIN_WIDE = 5,          // wide lines
     MGL_TWIN_WIDE_TRI = 6,      // triangles drawn as wide lines
-    MGL_TWIN_KINDS = 7
+    MGL_TWIN_SMOOTH = 7,        // smooth polygons (polygon_smooth.c)
+    MGL_TWIN_POINTS = 8,        // culled triangles drawn as points (polygon_smooth.c)
+    MGL_TWIN_KINDS = 9
 };
 
 typedef struct MglTwinSet {
@@ -1662,6 +1699,15 @@ typedef struct {
 } MglCullDraw;
 
 void mglCullTwinEnter(GLMContext ctx, GLenum mode, MglCullDraw *cd);
+
+typedef struct {
+    struct Program_t *was;      // the program the draw was made with, or NULL
+    struct Program_t *in_hand;  // the context's twin_in_hand before
+} MglSmoothDraw;
+
+void mglSmoothEnter(GLMContext ctx, GLenum mode, MglSmoothDraw *sd);
+void mglCulledPointsEnter(GLMContext ctx, GLenum mode, MglSmoothDraw *sd);
+void mglSmoothLeave(GLMContext ctx, MglSmoothDraw *sd);
 void mglCullTwinLeave(GLMContext ctx, MglCullDraw *cd);
 void mglCopyProgramState(GLMContext ctx, Program *from, Program *to);
 
@@ -1822,7 +1868,7 @@ typedef struct FBOAttachment_t {
     // layer at once; the layer-at-a-time calls do not
     GLboolean layered;
     GLbitfield clear_bitmask;
-    GLfloat clear_color[4];
+    GLdouble clear_color[4];     // doubles so 32-bit integer clears are exact
     union {
         Texture *tex;
         Renderbuffer *rbo;
@@ -2107,6 +2153,7 @@ typedef struct {
     Buffer *client_indices;
 
     VertexArray *vao;
+    Buffer      *element_array_no_vao; // GL_ELEMENT_ARRAY_BUFFER while vao is NULL
     Texture     *tex;
     Renderbuffer *renderbuffer;
     Framebuffer *framebuffer;

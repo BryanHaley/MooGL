@@ -1001,9 +1001,9 @@ GPU_TEST(spec_core_programs, use_program_overrides_the_bound_pipeline)
     glDeleteProgram(red);
 }
 
-// GL 4.6 core 7.4.1: between programs, location decides the match (names
-// may differ), and a wider vector output feeds a narrower input.
-GPU_TEST(spec_core_programs, separate_programs_match_by_location_and_a_wider_output_feeds_a_narrower_input)
+// GL 4.6 core 7.4.1: a type mismatch between programs is no error; the
+// inputs are undefined, so only the error is checked
+GPU_TEST(spec_core_programs, mismatched_separate_programs_draw_without_an_error)
 {
     static const char *vs =
         "#version 460 core\n"
@@ -1031,7 +1031,6 @@ GPU_TEST(spec_core_programs, separate_programs_match_by_location_and_a_wider_out
     glUseProgramStages(pp, GL_FRAGMENT_SHADER_BIT, fp);
     glBindProgramPipeline(pp);
     drawCentre(c);
-    CHECK_PX(c, 64, 191, 0, 255);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
     glBindProgramPipeline(0);

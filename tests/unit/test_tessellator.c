@@ -102,3 +102,58 @@ TEST(tessellator, odd_inner_level_one_spans_the_width)
 
     CHECK_MSG(found, "no triangle spans u 0 to 1 at v %g", second);
 }
+
+// The same for triangles: an inner level of 1 + epsilon under fractional odd
+// spacing leaves no triangle off the outer edges, as with every level 1
+TEST(tessellator, odd_inner_level_one_leaves_no_interior_triangle)
+{
+    static MglTessCoord c[4096];
+    static uint32_t idx[12288];
+    const float outer[4] = { 13.0f, 9.0f, 10.5f, 0 }, inner[2] = { 1, 0 };
+    int prims, n, interior = 0;
+
+    n = mglTessellate(0, 2, false, false, outer, inner, c, 4096, idx, 12288, &prims);
+    CHECK(n > 0);
+
+    for (int p = 0; p < prims; p++)
+    {
+        bool on_edge = false;
+
+        for (int k = 0; k < 3; k++)
+        {
+            const MglTessCoord *x = &c[idx[p * 3 + k]];
+
+            on_edge |= x->u == 0.0f || x->v == 0.0f || x->w == 0.0f;
+        }
+        interior += !on_edge;
+    }
+
+    CHECK_MSG(interior == 0, "%d interior triangles", interior);
+}
+
+// GL 4.6 A.4 rule 3: isolines at (0, x) come with lines at exactly (0, 1 - x),
+// with 1 - x worked out in float as a shader would
+TEST(tessellator, isoline_rows_mirror_exactly)
+{
+    static MglTessCoord c[8192];
+    static uint32_t idx[16384];
+    static const float lines[] = { 3.0f, 2.3f, 7.0f, 24.7f, 63.0f };
+
+    for (unsigned l = 0; l < sizeof lines / sizeof lines[0]; l++)
+    {
+        const float outer[4] = { lines[l], 1, 0, 0 }, inner[2] = { 0, 0 };
+        int prims, n = mglTessellate(2, 0, false, false, outer, inner, c, 8192, idx, 16384, &prims);
+
+        CHECK(n > 0);
+        for (int i = 0; i < n; i++)
+        {
+            bool found = false;
+
+            if (c[i].u != 0.0f || c[i].v == 0.0f)
+                continue;
+            for (int j = 0; j < n && !found; j++)
+                found = c[j].u == 0.0f && c[j].v == 1.0f - c[i].v;
+            CHECK_MSG(found, "level %g: a row at %.9g has no mirror", lines[l], c[i].v);
+        }
+    }
+}

@@ -82,6 +82,7 @@ typedef struct {
     uint8_t point_smooth, line_segments, line_width, poly_stipple;
     uint16_t stipple_pattern, stipple_factor;
     uint32_t stipple_hash;  // the polygon stipple; the program keeps the mask itself
+    uint8_t bridge;         // a stage paired with an ARB program: 1 vertex, 2 fragment
     UnitKey unit[MGL_COMPAT_UNITS];
 } FFKey;
 
@@ -198,7 +199,8 @@ static void buildKey(GLMContext ctx, GLenum mode, FFKey *k)
 
     k->color_sum = C->color_sum;
     k->points = mode == GL_POINTS;
-    k->point_smooth = k->points && C->point_smooth;
+    // sprites ignore POINT_SMOOTH (14.4)
+    k->point_smooth = k->points && C->point_smooth && !C->point_sprite;
 
     k->line_segments = (uint8_t)C->line_segments;
     if (C->line_segments & 1)
@@ -493,6 +495,17 @@ static void texGen(Str *b, const UnitKey *uk, int u)
     }
 }
 
+// the names the compatibility GLSL gives these varyings, so a fixed-function
+// stage can face an ARB program
+static void bridgeNames(Str *b)
+{
+    add(b, "#define v_color mgl_FrontColor\n#define v_secondary mgl_FrontSecondaryColor\n"
+           "#define v_bcolor mgl_BackColor\n#define v_bsecondary mgl_BackSecondaryColor\n"
+           "#define v_fog mgl_FogFragCoord\n");
+    for (int u = 0; u < MGL_COMPAT_UNITS; u++)
+        add(b, "#define v_tc%d mgl_TexCoord[%d]\n", u, u);
+}
+
 static char *vertexShader(const FFKey *k)
 {
     Str b = { 0 };
@@ -503,11 +516,13 @@ static char *vertexShader(const FFKey *k)
             needs_normal = true;
 
     add(&b, "#version 410 core\n");
+    if (k->bridge)
+        bridgeNames(&b);
     add(&b, "layout(location = 0) in vec4 mgl_Vertex;\n");
-    add(&b, "layout(location = 2) in vec3 mgl_Normal;\n");
-    add(&b, "layout(location = 3) in vec4 mgl_Color;\n");
-    add(&b, "layout(location = 4) in vec4 mgl_SecondaryColor;\n");
-    add(&b, "layout(location = 5) in float mgl_FogCoord;\n");
+    add(&b, "layout(location = %d) in vec3 mgl_Normal;\n", MGL_ATTR_NORMAL);
+    add(&b, "layout(location = %d) in vec4 mgl_Color;\n", MGL_ATTR_COLOR);
+    add(&b, "layout(location = %d) in vec4 mgl_SecondaryColor;\n", MGL_ATTR_SECONDARY);
+    add(&b, "layout(location = %d) in float mgl_FogCoord;\n", MGL_ATTR_FOG);
     if (k->line_segments)
         add(&b, "layout(location = 6) in vec4 mgl_SegB;\nlayout(location = 7) in vec4 mgl_SegA;\n"
                 "flat out vec4 v_sega;\nflat out vec4 v_segb;\n");
@@ -522,15 +537,21 @@ static char *vertexShader(const FFKey *k)
 
     const char *q = k->flat ? "flat " : "";
 
-    add(&b, "%sout vec4 v_color;\n%sout vec4 v_secondary;\n", q, q);
-    if (k->two_side)
-        add(&b, "%sout vec4 v_bcolor;\n%sout vec4 v_bsecondary;\n", q, q);
-    if (k->fog)
-        add(&b, "out float v_fog;\n");
+    if (k->bridge)
+        add(&b, "out vec4 v_color;\nout vec4 v_secondary;\nout vec4 v_bcolor;\nout vec4 v_bsecondary;\n"
+                "out float v_fog;\nout vec4 mgl_TexCoord[%d];\n", MGL_COMPAT_UNITS);
+    else
+    {
+        add(&b, "%sout vec4 v_color;\n%sout vec4 v_secondary;\n", q, q);
+        if (k->two_side)
+            add(&b, "%sout vec4 v_bcolor;\n%sout vec4 v_bsecondary;\n", q, q);
+        if (k->fog)
+            add(&b, "out float v_fog;\n");
 
-    for (int u = 0; u < MGL_COMPAT_UNITS; u++)
-        if (k->unit[u].target)
-            add(&b, "out vec4 v_tc%d;\n", u);
+        for (int u = 0; u < MGL_COMPAT_UNITS; u++)
+            if (k->unit[u].target)
+                add(&b, "out vec4 v_tc%d;\n", u);
+    }
 
     if (k->clip)
     {
@@ -576,7 +597,10 @@ static char *vertexShader(const FFKey *k)
             add(&b, "    v_bcolor = mgl_Color;\n    v_bsecondary = mgl_SecondaryColor;\n");
     }
 
-    if (k->fog)
+    if (k->bridge && !k->two_side)
+        add(&b, "    v_bcolor = v_color;\n    v_bsecondary = v_secondary;\n");
+
+    if (k->fog || k->bridge)
         add(&b, "    v_fog = %s;\n", k->fog_coord ? "abs(mgl_FogCoord)" : "abs(eye4.z)");
 
     for (int u = 0; u < MGL_COMPAT_UNITS; u++)
@@ -728,17 +752,22 @@ static char *fragmentShader(const FFKey *k, const uint8_t *stipple)
     const char *q = k->flat ? "flat " : "";
 
     add(&b, "#version 410 core\n");
+    if (k->bridge)
+        bridgeNames(&b);
     add(&b, "%sin vec4 v_color;\n%sin vec4 v_secondary;\n", q, q);
     if (k->two_side)
         add(&b, "%sin vec4 v_bcolor;\n%sin vec4 v_bsecondary;\n", q, q);
     if (k->fog)
         add(&b, "in float v_fog;\n");
+    if (k->bridge)
+        add(&b, "in vec4 mgl_TexCoord[%d];\n", MGL_COMPAT_UNITS);
 
     for (int u = 0; u < MGL_COMPAT_UNITS; u++)
     {
         if (!k->unit[u].target)
             continue;
-        add(&b, "in vec4 v_tc%d;\n", u);
+        if (!k->bridge)
+            add(&b, "in vec4 v_tc%d;\n", u);
         add(&b, "uniform %s%s mgl_Texture%d;\n", samplerType(k->unit[u].target),
             k->unit[u].depth == 2 ? "Shadow" : "", u);
     }
@@ -873,6 +902,43 @@ static GLuint compile(GLMContext ctx, GLenum type, const char *src)
     return s;
 }
 
+// the uniform locations and sampler units of a linked program holding a
+// fixed-function stage
+static MGLFFProgram *attach(GLMContext ctx, const FFKey *k, GLuint p, Program *prog)
+{
+    MGLFFProgram *ff = (MGLFFProgram *)calloc(1, sizeof(MGLFFProgram));
+
+    if (ff == NULL)
+        return NULL;
+    if (k->bridge != 2)
+        prog->own_point_size = GL_TRUE;
+
+    ff->key = *k;
+    if (k->poly_stipple)
+        memcpy(ff->stipple_mask, C->polygon_stipple_mask, sizeof(ff->stipple_mask));
+    ff->name = p;
+    ff->prog = prog;
+    ff->loc_matrix = mglGetUniformLocation(ctx, p, "mgl_FFMatrix");
+    ff->loc_normal = mglGetUniformLocation(ctx, p, "mgl_FFNormal");
+    ff->loc_vec = mglGetUniformLocation(ctx, p, "mgl_FFVec");
+    ff->loc_frag = mglGetUniformLocation(ctx, p, "mgl_FFFrag");
+
+    for (int u = 0; u < MGL_COMPAT_UNITS; u++)
+    {
+        char name[32];
+
+        if (!k->unit[u].target)
+            continue;
+
+        snprintf(name, sizeof(name), "mgl_Texture%d", u);
+        GLint loc = mglGetUniformLocation(ctx, p, name);
+        if (loc >= 0)
+            mglProgramUniform1i(ctx, p, loc, u);
+    }
+
+    return ff;
+}
+
 static MGLFFProgram *buildProgram(GLMContext ctx, const FFKey *k)
 {
     char *vs = vertexShader(k), *fs = fragmentShader(k, C->polygon_stipple_mask);
@@ -911,36 +977,9 @@ static MGLFFProgram *buildProgram(GLMContext ctx, const FFKey *k)
         goto out;
     }
 
-    ff = (MGLFFProgram *)calloc(1, sizeof(MGLFFProgram));
+    ff = attach(ctx, k, p, prog);
     if (ff == NULL)
-    {
         mglDeleteProgram(ctx, p);
-        goto out;
-    }
-    prog->own_point_size = GL_TRUE;
-
-    ff->key = *k;
-    if (k->poly_stipple)
-        memcpy(ff->stipple_mask, C->polygon_stipple_mask, sizeof(ff->stipple_mask));
-    ff->name = p;
-    ff->prog = prog;
-    ff->loc_matrix = mglGetUniformLocation(ctx, p, "mgl_FFMatrix");
-    ff->loc_normal = mglGetUniformLocation(ctx, p, "mgl_FFNormal");
-    ff->loc_vec = mglGetUniformLocation(ctx, p, "mgl_FFVec");
-    ff->loc_frag = mglGetUniformLocation(ctx, p, "mgl_FFFrag");
-
-    for (int u = 0; u < MGL_COMPAT_UNITS; u++)
-    {
-        char name[32];
-
-        if (!k->unit[u].target)
-            continue;
-
-        snprintf(name, sizeof(name), "mgl_Texture%d", u);
-        GLint loc = mglGetUniformLocation(ctx, p, name);
-        if (loc >= 0)
-            mglProgramUniform1i(ctx, p, loc, u);
-    }
 
     STATE(error) = err;
 
@@ -1102,6 +1141,63 @@ Program *mglCompatFFProgram(GLMContext ctx, GLenum mode)
     return ff->prog;
 }
 
+// --- a fixed-function stage beside an ARB program ------------------------------------
+
+_Static_assert(sizeof(FFKey) <= 512, "an ARB link keeps the key in 512 bytes");
+
+size_t mglCompatFFKeyBytes(void)
+{
+    return sizeof(FFKey);
+}
+
+void mglCompatFFBridgeKey(GLMContext ctx, GLenum mode, bool vertex, void *out)
+{
+    FFKey *k = (FFKey *)out;
+
+    buildKey(ctx, mode, k);
+    k->bridge = vertex ? 1 : 2;
+    // the ARB side's varyings are not flat
+    k->flat = 0;
+    k->line_segments = k->line_width = 0;
+    k->stipple_pattern = k->stipple_factor = 0;
+
+    if (vertex)
+    {
+        k->fog = k->fog_mode = k->color_sum = k->point_smooth = k->poly_stipple = 0;
+        k->stipple_hash = 0;
+        k->fog_coord = C->fog_coord_src == GL_FOG_COORD;
+        // every unit's coordinate reaches the fragment program
+        for (int u = 0; u < MGL_COMPAT_UNITS; u++)
+            if (!k->unit[u].target)
+                k->unit[u].target = T_2D;
+    }
+    else
+    {
+        k->lighting = k->local_viewer = k->separate_specular = k->lights = k->positional = k->spot = 0;
+        k->color_material = k->cm_mode = k->cm_face = k->normalize = k->clip = 0;
+        k->two_side = C->vp_two_side;
+    }
+}
+
+char *mglCompatFFBridgeSource(GLMContext ctx, const void *key)
+{
+    const FFKey *k = (const FFKey *)key;
+
+    return k->bridge == 1 ? vertexShader(k) : fragmentShader(k, C->polygon_stipple_mask);
+}
+
+MGLFFProgram *mglCompatFFBridge(GLMContext ctx, const void *key, GLuint name, Program *prog)
+{
+    return attach(ctx, (const FFKey *)key, name, prog);
+}
+
+static void writeFF(GLMContext ctx, MGLFFProgram *ff);
+
+void mglCompatFFBridgeWrite(GLMContext ctx, MGLFFProgram *ff)
+{
+    writeFF(ctx, ff);
+}
+
 void mglCompatFreeFF(GLMContext ctx)
 {
     MGLFFProgram *ff = C->ff_programs, *next;
@@ -1135,7 +1231,7 @@ enum {
     W_F_SCENE, W_B_SCENE, W_FP_AMB, W_FP_DIF, W_FP_SPC, W_BP_AMB, W_BP_DIF, W_BP_SPC,
     W_ENV_COLOR, W_TEX_ON, W_LOD_BIAS, W_TEX_SCALE, W_EYE_S, W_EYE_T, W_EYE_R, W_EYE_Q, W_OBJ_S, W_OBJ_T, W_OBJ_R, W_OBJ_Q,
     W_FOG_COLOR, W_FOG_DENSITY, W_FOG_START, W_FOG_END, W_FOG_SCALE, W_FOG_MODE, W_COLOR_SUM,
-    W_PT_SIZE, W_PT_MIN, W_PT_MAX, W_PT_FADE, W_PT_A, W_PT_B, W_PT_C,
+    W_PT_SIZE, W_PT_MIN, W_PT_MAX, W_PT_FADE, W_PT_A, W_PT_B, W_PT_C, W_PROG, W_PROG_INV, W_TWO_SIDE,
 };
 
 static const Builtin builtins[] = {
@@ -1157,6 +1253,8 @@ static const Builtin builtins[] = {
     { "mgl_TextureMatrixInverse[%d]", MGL_COMPAT_UNITS, K_MAT4, W_TEX_INV },
     { "mgl_TextureMatrixTranspose[%d]", MGL_COMPAT_UNITS, K_MAT4, W_TEX_T },
     { "mgl_TextureMatrixInverseTranspose[%d]", MGL_COMPAT_UNITS, K_MAT4, W_TEX_INV_T },
+    { "mgl_ProgramMatrix[%d]", MGL_PROGRAM_MATRICES, K_MAT4, W_PROG },
+    { "mgl_ProgramMatrixInverse[%d]", MGL_PROGRAM_MATRICES, K_MAT4, W_PROG_INV },
     { "mgl_ClipPlane[%d]", MGL_COMPAT_PLANES, K_VEC4, W_CLIP },
     // the plane while it's enabled, else one no vertex is outside of
     { "mgl_ClipUse[%d]", MGL_COMPAT_PLANES, K_VEC4, W_CLIP_USE },
@@ -1212,6 +1310,7 @@ static const Builtin builtins[] = {
     // fog off (0), linear, exp or exp2, and the colour sum, for the fragment stand-in
     { "mgl_FogMode", 0, K_FLOAT, W_FOG_MODE },
     { "mgl_ColorSum", 0, K_FLOAT, W_COLOR_SUM },
+    { "mgl_TwoSideColor", 0, K_FLOAT, W_TWO_SIDE },
     { "mgl_Point.size", 0, K_FLOAT, W_PT_SIZE },
     { "mgl_Point.sizeMin", 0, K_FLOAT, W_PT_MIN },
     { "mgl_Point.sizeMax", 0, K_FLOAT, W_PT_MAX },
@@ -1315,6 +1414,8 @@ static int value(GLMContext ctx, int what, int i, GLfloat *out)
             return 1;
         }
         case W_TEX: memcpy(out, mglCompatTextureMatrix(ctx, i), 64); return 16;
+        case W_PROG: memcpy(out, mglCompatProgramMatrix(ctx, (GLuint)i), 64); return 16;
+        case W_PROG_INV: mglMatInvert(mglCompatProgramMatrix(ctx, (GLuint)i), out); return 16;
         case W_TEX_INV: mglMatInvert(mglCompatTextureMatrix(ctx, i), out); return 16;
         case W_TEX_T: transpose4(mglCompatTextureMatrix(ctx, i), out); return 16;
         case W_TEX_INV_T: mglMatInvert(mglCompatTextureMatrix(ctx, i), t); transpose4(t, out); return 16;
@@ -1390,6 +1491,25 @@ static int value(GLMContext ctx, int what, int i, GLfloat *out)
             out[0] = !C->fog ? 0.0f : C->fog_mode == GL_LINEAR ? 1.0f : C->fog_mode == GL_EXP ? 2.0f : 3.0f;
             return 1;
         case W_COLOR_SUM: out[0] = C->color_sum; return 1;
+        case W_TWO_SIDE:
+        {
+            // GL 4.6 compatibility 13.1: VERTEX_PROGRAM_TWO_SIDE with a vertex program,
+            // two-sided lighting without one
+            Program *prog = ctx->state.program;
+            bool vp = prog && prog->stage_src[_VERTEX_SHADER];
+
+            for (MGLFFProgram *ff = C->ff_programs; vp && ff; ff = ff->next)
+                if (ff->prog == prog)
+                    vp = false;
+
+            // a fixed-function vertex stage beside an ARB fragment program fills
+            // the back colours itself
+            if (prog && prog == C->arb_ff_vertex)
+                out[0] = 1.0f;
+            else
+                out[0] = vp ? C->vp_two_side : (C->lighting && C->two_side);
+            return 1;
+        }
         case W_PT_SIZE: out[0] = ps > 0.0f ? ps : 1.0f; return 1;
         case W_PT_MIN: out[0] = 0.0f; return 1;
         case W_PT_MAX: out[0] = 64.0f; return 1;

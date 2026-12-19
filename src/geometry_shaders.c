@@ -1630,11 +1630,14 @@ static bool rewriteBody(const char *src, GsScan *sc, Buf *out)
             if (src[k] == '[')
             {
                 size_t close = matchBracket(src, k);
+                // the index can use gl_in too
+                char *index = strndup(src + k + 1, close - k - 2);
+                bool ok = index && bufAddN(out, src + copied, i - copied) &&
+                          bufAdd(out, "mglGsIn[mglFetch(") && rewriteBody(index, sc, out) &&
+                          bufAdd(out, ")]");
 
-                if (!bufAddN(out, src + copied, i - copied) ||
-                    !bufAdd(out, "mglGsIn[mglFetch(") ||
-                    !bufAddN(out, src + k + 1, close - k - 2) ||
-                    !bufAdd(out, ")]"))
+                free(index);
+                if (!ok)
                     return false;
 
                 i = close;
@@ -1774,6 +1777,35 @@ static bool rewriteBody(const char *src, GsScan *sc, Buf *out)
                         copied = i;
                         continue;
                     }
+                }
+
+                // a whole struct element is built again from its members' fields;
+                // a nested struct is not
+                if (src[k] != '.' && !is_out && idx_open && !rest_open && sc->in[hit].is_struct &&
+                    sc->in[hit].inst_count == 0)
+                {
+                    bool ok = bufAddN(out, src + copied, i - copied) && bufAdd(out, sc->in[hit].block) &&
+                              bufAdd(out, "(");
+                    bool first = true;
+
+                    for (int v = 0; v < sc->in_count && ok; v++)
+                    {
+                        if (!sc->in[v].is_struct || strcmp(sc->in[v].instance, sc->in[hit].instance))
+                            continue;
+                        if (strchr(sc->in[v].member, '.'))
+                            return false;
+                        ok = (first || bufAdd(out, ", ")) && bufAdd(out, "mglGsIn[mglFetch(") &&
+                             bufAddN(out, src + idx_open + 1, idx_close - idx_open - 2) && bufAdd(out, ")].") &&
+                             bufAdd(out, sc->in[v].name);
+                        first = false;
+                    }
+
+                    if (!ok || !bufAdd(out, ")"))
+                        return false;
+
+                    i = k;
+                    copied = i;
+                    continue;
                 }
             }
 
@@ -3152,15 +3184,21 @@ static bool writerOutputAt(const char *src, int loc, int comp, char *name, size_
         if ((cat && cat < close ? atoi(strchr(cat, '=') ? strchr(cat, '=') + 1 : "-1") : 0) != comp)
             continue;
 
-        // "out <type> <name>" after the qualifier list, nothing else between
+        // "out <type> <name>" after the qualifier list, with any precision or
+        // interpolation words around them; the name is the last word
         const char *q = close + 1, *end = strchr(q, ';');
-        char words[3][64];
+        char words[8][64];
         int n = 0;
+        bool out = false;
 
-        if (!end)
+        if (!end || memchr(q, '{', (size_t)(end - q)))
             continue;
 
-        while (q < end && n < 3)
+        // an array's size is not its name
+        if (memchr(q, '[', (size_t)(end - q)))
+            end = memchr(q, '[', (size_t)(end - q));
+
+        while (q < end && n < 8)
         {
             while (q < end && !identChar(*q)) q++;
 
@@ -3172,12 +3210,12 @@ static bool writerOutputAt(const char *src, int loc, int comp, char *name, size_
             words[n][k] = 0;
 
             if (k)
-                n++;
+                out |= !strcmp(words[n++], "out");
         }
 
-        if (n == 3 && !strcmp(words[0], "out") && strlen(words[2]) < size)
+        if (out && n >= 3 && strcmp(words[n - 1], "out") && strlen(words[n - 1]) < size)
         {
-            snprintf(name, size, "%s", words[2]);
+            snprintf(name, size, "%s", words[n - 1]);
             return true;
         }
     }
@@ -3422,6 +3460,36 @@ static bool accessesMember(const char *src, const char *array, const char *membe
     return false;
 }
 
+// Whether src names a built-in anywhere but inside a gl_PerVertex block
+// declaration, which only says the stage may write it
+static bool namesOutsidePerVertex(const char *src, const char *name)
+{
+    size_t n = strlen(name);
+
+    for (size_t i = 0; src[i]; i++)
+    {
+        if (wordAt(src, i, "gl_PerVertex"))
+        {
+            size_t j = skipSpace(src, i + 12);
+
+            if (src[j] == '{')
+            {
+                const char *close = strchr(src + j, '}');
+
+                if (close == NULL)
+                    return false;
+                i = (size_t)(close - src);
+            }
+            continue;
+        }
+
+        if (!strncmp(src + i, name, n) && wordAt(src, i, name))
+            return true;
+    }
+
+    return false;
+}
+
 // Metal lays the buffer between the control and evaluation stages out from
 // each stage's own built-ins, so a gl_Position or gl_PointSize the control
 // stage writes and the evaluation stage never reads puts every field after
@@ -3430,9 +3498,9 @@ static bool accessesMember(const char *src, const char *array, const char *membe
 char *mglTouchTessInputs(const char *tes_src, const char *writer_src, bool writer_is_control)
 {
     bool pos = writer_is_control ? accessesMember(writer_src, "gl_out", "gl_Position")
-                                 : strstr(writer_src, "gl_Position") != NULL;
+                                 : namesOutsidePerVertex(writer_src, "gl_Position");
     bool ps = writer_is_control ? accessesMember(writer_src, "gl_out", "gl_PointSize")
-                                : strstr(writer_src, "gl_PointSize") != NULL;
+                                : namesOutsidePerVertex(writer_src, "gl_PointSize");
 
     pos = pos && !accessesMember(tes_src, "gl_in", "gl_Position");
     ps = ps && !accessesMember(tes_src, "gl_in", "gl_PointSize");
@@ -4370,7 +4438,8 @@ fail:
 
 // input is 0 (points) to 4 (triangles with adjacency); adjacency is dropped.
 // wide draws lines as quads, and primitive_id hands gl_PrimitiveIDIn on.
-static char *passThrough(const char *tes_src, int input, bool wide, bool primitive_id, bool from_vs)
+static char *passThrough(const char *tes_src, int input, bool wide, bool primitive_id, bool from_vs, bool smooth,
+                         bool cull_points)
 {
     Buf out = {0};
     GsVarying outs[MAX_GS_VARYINGS];
@@ -4521,7 +4590,7 @@ static char *passThrough(const char *tes_src, int input, bool wide, bool primiti
     // adjacency keeps vertices 1 and 2 of a line's four and 0, 2 and 4 of a
     // triangle's six
     static const int picks[5][3] = { { 0 }, { 0, 1 }, { 0, 1, 2 }, { 1, 2 }, { 0, 2, 4 } };
-    bool point_size = input == 0 && !wide && implicitBuiltinSize(tes_src, "gl_PointSize") > 0;
+    bool point_size = (input == 0 || cull_points) && !wide && implicitBuiltinSize(tes_src, "gl_PointSize") > 0;
 
 #define WIDE_STR2(x) #x
 #define WIDE_STR(x) WIDE_STR2(x)
@@ -4568,10 +4637,55 @@ static char *passThrough(const char *tes_src, int input, bool wide, bool primiti
     for (int i = 0; i < count; i++)
         components = components || (outs[i].loc >= 0 && outs[i].comp > 0);
 
-    if (input < 0 || input > 4 || (wide && (input == 0 || input > 2)))
+    // GL 4.6 14.6.3: a smooth triangle covers every pixel its interior touches.
+    // Each vertex moves out half a pixel's diagonal along its two edges, and
+    // mglSmoothEdge carries the window distance to each edge, scaled by the
+    // pixel's extent across it, for the fragment stage's coverage.
+    static const char *smooth_head =
+        "uniform vec4 mglSmooth;\nnoperspective out vec3 mglSmoothEdge;\n"
+        "vec4 mglSmoothV[3];\nvec3 mglSmoothE[3];\n"
+        "void mglSmoothSetup()\n{\n"
+        "  vec2 mglP[3];\n"
+        "  bool mglOk = true;\n"
+        "  for (int mglI = 0; mglI < 3; mglI++)\n  {\n"
+        "    vec4 mglC = gl_in[mglI].gl_Position;\n"
+        "    mglSmoothV[mglI] = mglC;\n"
+        "    mglSmoothE[mglI] = vec3(16.0);\n"
+        "    mglOk = mglOk && mglC.w > 0.0;\n"
+        "    mglP[mglI] = mglC.xy / max(mglC.w, 1e-30) * mglSmooth.xy;\n  }\n"
+        "  float mglArea = (mglP[1].x - mglP[0].x) * (mglP[2].y - mglP[0].y) - (mglP[2].x - mglP[0].x) * (mglP[1].y - mglP[0].y);\n"
+        "  if (!mglOk || abs(mglArea) < 1e-6)\n    return;\n"
+        "  vec2 mglN[3];\n"
+        "  for (int mglI = 0; mglI < 3; mglI++)\n  {\n"
+        "    vec2 mglD = mglP[(mglI + 2) % 3] - mglP[(mglI + 1) % 3];\n"
+        "    mglN[mglI] = sign(mglArea) * normalize(vec2(-mglD.y, mglD.x));\n  }\n"
+        "  for (int mglI = 0; mglI < 3; mglI++)\n  {\n"
+        "    vec2 mglA = mglN[(mglI + 1) % 3], mglB = mglN[(mglI + 2) % 3];\n"
+        "    vec2 mglM = -0.7072 * (mglA + mglB) / max(1.0 + dot(mglA, mglB), 1e-3);\n"
+        "    if (length(mglM) > 2.83) mglM *= 2.83 / length(mglM);\n"
+        "    vec2 mglQ = mglP[mglI] + mglM;\n"
+        "    for (int mglE = 0; mglE < 3; mglE++)\n"
+        "      mglSmoothE[mglI][mglE] = dot(mglQ - mglP[(mglE + 1) % 3], mglN[mglE]) /"
+        " (abs(mglN[mglE].x) + abs(mglN[mglE].y));\n"
+        "    mglSmoothV[mglI].xy = mglQ / mglSmooth.xy * mglSmoothV[mglI].w;\n  }\n}\n";
+
+    // GL 4.6 14.6.4: in point mode a triangle is culled first, then its
+    // vertices are drawn as points; mglPointCull is (cull on, cull face,
+    // front face clockwise, 0)
+    static const char *cull_points_head =
+        "#version 430 core\nlayout(triangles) in;\nlayout(points, max_vertices = 3) out;\n"
+        "uniform vec4 mglPointCull;\n"
+        "bool mglPointKept()\n{\n"
+        "  vec3 mglA = gl_in[0].gl_Position.xyw, mglB = gl_in[1].gl_Position.xyw, mglC = gl_in[2].gl_Position.xyw;\n"
+        "  bool mglFront = (dot(mglA, cross(mglB, mglC)) > 0.0) != (mglPointCull.z > 0.5);\n"
+        "  if (mglPointCull.x < 0.5) return true;\n"
+        "  if (mglPointCull.y == float(0x0408)) return false;\n"
+        "  return mglPointCull.y == float(0x0404) ? !mglFront : mglFront;\n}\n";
+
+    if (input < 0 || input > 4 || (wide && (input == 0 || input > 2)) || ((smooth || cull_points) && input != 2))
         goto fail;
 
-    snprintf(head, sizeof(head), "%s", wide ? wide_heads[input - 1] : heads[input]);
+    snprintf(head, sizeof(head), "%s", wide ? wide_heads[input - 1] : cull_points ? cull_points_head : heads[input]);
     if (components && !strncmp(head, "#version 430", 12))
         memcpy(head + 9, "440", 3);
 
@@ -4639,7 +4753,9 @@ static char *passThrough(const char *tes_src, int input, bool wide, bool primiti
             goto fail;
 
     if ((wide && !bufAdd(&out, wide_pos)) || (wide && input == 2 && !bufAdd(&out, wide_hidden)) ||
-        !bufAdd(&out, "void main()\n{\n") ||
+        (smooth && !bufAdd(&out, smooth_head)) ||
+        !bufAdd(&out, "void main()\n{\n") || (smooth && !bufAdd(&out, "  mglSmoothSetup();\n")) ||
+        (cull_points && !bufAdd(&out, "  if (!mglPointKept())\n    return;\n")) ||
         (wide && !bufAdd(&out, input == 2 ? "  float mglTurn = mglWideTurn();\n  int mglHide = mglWideHidden();\n"
                                           : "  float mglTurn = 1.0;\n  int mglHide = 0;\n")))
         goto fail;
@@ -4683,6 +4799,8 @@ static char *passThrough(const char *tes_src, int input, bool wide, bool primiti
 
         if (wide)
             snprintf(line, sizeof(line), "  gl_Position = mglWideEdge(%d, %d, %d, mglTurn);\n", edge_i, edge_j, corner);
+        else if (smooth)
+            snprintf(line, sizeof(line), "  gl_Position = mglSmoothV[%d];\n  mglSmoothEdge = mglSmoothE[%d];\n", v, v);
         else
             snprintf(line, sizeof(line), "  gl_Position = gl_in[%d].gl_Position;\n", v);
 
@@ -4771,17 +4889,29 @@ fail:
 
 char *mglPassThroughGeometry(const char *tes_src, int input)
 {
-    return passThrough(tes_src, input, false, false, false);
+    return passThrough(tes_src, input, false, false, false, false, false);
 }
 
 // lines, or triangles drawn as lines, in; each line out as the quad a wide line covers
 char *mglWideLineGeometry(const char *vs_src, bool triangles)
 {
-    return passThrough(vs_src, triangles ? 2 : 1, true, false, true);
+    return passThrough(vs_src, triangles ? 2 : 1, true, false, true, false, false);
 }
 
 // primitives of class input (see passThrough)
 char *mglCullGeometry(const char *vs_src, int input, bool primitive_id)
 {
-    return passThrough(vs_src, input, false, primitive_id, true);
+    return passThrough(vs_src, input, false, primitive_id, true, false, false);
+}
+
+// triangles in; each out grown to the pixels it touches, with its edge distances
+char *mglSmoothPolygonGeometry(const char *vs_src)
+{
+    return passThrough(vs_src, 2, false, false, true, true, false);
+}
+
+// triangles in; the vertices of each one culling keeps out as points
+char *mglCulledPointsGeometry(const char *vs_src)
+{
+    return passThrough(vs_src, 2, false, false, true, false, true);
 }

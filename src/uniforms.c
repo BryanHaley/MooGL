@@ -2320,6 +2320,29 @@ void programUniformWrite(GLMContext ctx, Program *pptr, GLint location, const vo
     programUniformWritePlain(ctx, pptr, location, ptr, size);
 }
 
+// whether some stage declares layout(location = loc) on a uniform, which keeps
+// the location valid even when the uniform is not active
+static bool declaresUniformLocation(Program *pptr, GLint loc)
+{
+    for (int st = 0; st < _MAX_SHADER_TYPES; st++)
+    {
+        const char *src = pptr->stage_src[st];
+
+        for (const char *at = src ? strstr(src, "location") : NULL; at; at = strstr(at + 8, "location"))
+        {
+            const char *q = at + 8, *end;
+
+            while (*q == ' ' || *q == '\t') q++;
+            if (*q != '=' || strtol(q + 1, NULL, 0) != loc)
+                continue;
+            end = strchr(at, ';');
+            if (end && memmem(at, (size_t)(end - at), "uniform", 7))
+                return true;
+        }
+    }
+    return false;
+}
+
 // programUniformWrite once the location is known not to be a sampler or image
 static void programUniformWritePlain(GLMContext ctx, Program *pptr, GLint location, const void *ptr, GLsizei size)
 {
@@ -2338,6 +2361,10 @@ static void programUniformWritePlain(GLMContext ctx, Program *pptr, GLint locati
 
     GLint element = 0;
     SpirvResource *res = plainUniformByLocation(pptr, location, &element);
+
+    // GL 4.6 7.6.1: a location the program does not have
+    if (res == NULL && !declaresUniformLocation(pptr, location))
+        ERROR_RETURN(GL_INVALID_OPERATION);
 
     if (res && !setterMatches(ctx, res->gl_type))
         ERROR_RETURN(GL_INVALID_OPERATION);
@@ -2930,14 +2957,14 @@ void _name_##Transpose (const _name_ *matrix, _transposed_name_ *result) { \
         /* CRITICAL SECURITY FIX: Prevent integer overflow in uniform matrix allocation */ \
         if (count > SIZE_MAX / sizeof(_dst_type_)) { \
             MGL_ERR("MGL SECURITY ERROR: Uniform matrix count %d would cause allocation overflow\n", count); \
-            STATE(error) = GL_OUT_OF_MEMORY; \
+            ctx->error_func(ctx, __FUNCTION__, GL_OUT_OF_MEMORY); \
             return; \
         } \
         size_t alloc_size = count * sizeof(_dst_type_); \
         _dst_type_ *dst = (_dst_type_ *)malloc(alloc_size); \
         if (!dst) { \
             MGL_ERR("MGL SECURITY ERROR: Failed to allocate %zu bytes for uniform matrix\n", alloc_size); \
-            STATE(error) = GL_OUT_OF_MEMORY; \
+            ctx->error_func(ctx, __FUNCTION__, GL_OUT_OF_MEMORY); \
             return; \
         } \
         for (int i = 0; i < count; i++) { \

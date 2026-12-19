@@ -654,13 +654,12 @@ static int enter(GLMContext ctx, bool compute)
     if (STATE(program) || pp == NULL)
         return RUN;
 
-    // a pipeline GL would not validate is an error to draw with, except that
-    // one with nothing in it just draws nothing
+    // a pipeline GL would not validate is an error to draw with, an empty one too (11.1.3.11)
     const char *problem = mglPipelineProblem(pp);
 
-    if (problem && strcmp(problem, "no stage has a program"))
+    if (problem)
     {
-        STATE(error) = GL_INVALID_OPERATION;
+        ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
         return SKIP;
     }
 
@@ -669,7 +668,14 @@ static int enter(GLMContext ctx, bool compute)
         (pp->stage_programs[_GEOMETRY_SHADER] || pp->stage_programs[_TESS_CONTROL_SHADER] ||
          pp->stage_programs[_TESS_EVALUATION_SHADER]))
     {
-        STATE(error) = GL_INVALID_OPERATION;
+        ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
+        return SKIP;
+    }
+
+    // a control stage with nothing to take its patches
+    if (!compute && pp->stage_programs[_TESS_CONTROL_SHADER] && !pp->stage_programs[_TESS_EVALUATION_SHADER])
+    {
+        ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
         return SKIP;
     }
 
@@ -686,15 +692,10 @@ static int enter(GLMContext ctx, bool compute)
     ctx->error_suppress--;
     STATE(error) = err;
 
+    // a pipeline that validates but whose stages do not link as one program
+    // has mismatched interfaces: GL 4.6 7.4.1 says no error, inputs undefined
     if (p == NULL || !p->executable)
-    {
-        // stages that will not link together, a control stage with no
-        // evaluation stage say, make a pipeline GL refuses to draw with
-        if (!compute)
-            STATE(error) = GL_INVALID_OPERATION;
-
         return compute ? RUN : SKIP;
-    }
 
     STATE(program) = p;
     STATE(dirty_bits) |= DIRTY_PROGRAM;
@@ -722,10 +723,16 @@ static void leave(GLMContext ctx)
             return;                                   \
         MglWideDraw wide;                             \
         MglCullDraw cull = { NULL };                  \
+        MglSmoothDraw smooth = { NULL };              \
         mglWideLinesEnter(ctx, (compute) ? 0 : DRAW_MODE, &wide); \
         if (!(compute))                               \
             mglCullTwinEnter(ctx, DRAW_MODE, &cull);  \
+        if (!(compute) && !wide.was && !cull.was)     \
+            mglSmoothEnter(ctx, DRAW_MODE, &smooth);  \
+        if (!(compute) && !wide.was && !cull.was && !smooth.was) \
+            mglCulledPointsEnter(ctx, DRAW_MODE, &smooth); \
         fn args;                                      \
+        mglSmoothLeave(ctx, &smooth);                 \
         mglCullTwinLeave(ctx, &cull);                 \
         mglWideLinesLeave(ctx, &wide);                \
         if (how == RUN_SWAPPED)                       \

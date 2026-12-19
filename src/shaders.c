@@ -85,6 +85,81 @@ glslang_stage_t getGLSLStage(GLuint type)
     return 0;
 }
 
+// __VERSION__ as the shader's own version, where it is compiled as another;
+// padded in place so line and column numbers stay
+void mglESPinVersion(char *s, const char *version)
+{
+    for (char *p = strstr(s, "__VERSION__"); p; p = strstr(p + 1, "__VERSION__"))
+    {
+        bool start = p == s || !(isalnum((unsigned char)p[-1]) || p[-1] == '_');
+        bool end = !(isalnum((unsigned char)p[11]) || p[11] == '_');
+
+        if (start && end)
+        {
+            memset(p, ' ', 11);
+            memcpy(p, version, strlen(version));
+        }
+    }
+}
+
+// glslang under the GLSL ES rules alone; NULL, or the info log
+char *mglESValidate(GLMContext ctx, const char *src, GLenum type)
+{
+    glslang_input_t input = {
+        .language = GLSLANG_SOURCE_GLSL,
+        .stage = getGLSLStage(type),
+        .client = GLSLANG_CLIENT_NONE,
+        .target_language = GLSLANG_TARGET_NONE,
+        .code = src,
+        .default_version = 100,
+        .default_profile = GLSLANG_ES_PROFILE,
+        .messages = GLSLANG_MSG_DEFAULT_BIT,
+        .resource = (const glslang_resource_t *)mglGlslangResource(ctx),
+    };
+    glslang_shader_t *shader = glslang_shader_create(&input);
+    char *log = NULL;
+
+    if (shader == NULL)
+        return strdup("ERROR: the shader could not be parsed\n");
+
+    if (!glslang_shader_preprocess(shader, &input) || !glslang_shader_parse(shader, &input))
+    {
+        const char *info = glslang_shader_get_info_log(shader);
+
+        log = strdup(info && *info ? info : "ERROR: the shader did not compile\n");
+    }
+
+    glslang_shader_delete(shader);
+
+    return log;
+}
+
+// GLSL ES 3.00, which glslang makes SPIR-V from only as 3.10: checked under the
+// 3.00 rules, then compiled as 3.10 with __VERSION__ kept. *out is the source to
+// compile; the result is NULL or the info log.
+char *mglES300Source(GLMContext ctx, const char *src, GLenum type, char **out)
+{
+    char *log = mglESValidate(ctx, src, type);
+    char *copy, *digits;
+
+    *out = NULL;
+    if (log)
+        return log;
+
+    copy = strdup(src);
+    if (copy == NULL)
+        return strdup("ERROR: out of memory\n");
+
+    digits = strstr(copy, "#version");
+    digits = digits ? strstr(digits, "300") : NULL;
+    if (digits)
+        digits[1] = '1';
+
+    mglESPinVersion(copy, "300");
+    *out = copy;
+    return NULL;
+}
+
 void initGLSLInput(GLMContext ctx, GLuint type, const char *src, glslang_input_t *input)
 {
     // the fields set below are not all of them, and glslang reads the rest
@@ -303,7 +378,7 @@ Shader *newShader(GLMContext ctx, GLenum type, GLuint shader)
     // CRITICAL SECURITY FIX: Check malloc result instead of using assert()
     if (!ptr) {
         MGL_ERR("MGL SECURITY ERROR: Failed to allocate memory for shader\n");
-        STATE(error) = GL_OUT_OF_MEMORY;
+        ctx->error_func(ctx, __FUNCTION__, GL_OUT_OF_MEMORY);
         return NULL;
     }
 
@@ -2675,6 +2750,32 @@ static void compileShaderSource(GLMContext ctx, Shader *ptr)
     const char *src = ptr->src;
     char *es_src = NULL;
 
+    // ARB_ES3_compatibility: a desktop context takes GLSL ES 3.00 too
+    {
+        int version = 0;
+        char profile[8] = "";
+        const char *v = strstr(ptr->src, "#version");
+        bool es_context = false;
+
+#ifdef MGL_OGL_ES
+        es_context = ctx->es != NULL;
+#endif
+        if (!es_context && v && sscanf(v, "#version %d %7s", &version, profile) == 2 && version == 300 &&
+            !strcmp(profile, "es"))
+        {
+            char *problem = mglES300Source(ctx, ptr->src, ptr->type, &es_src);
+
+            if (problem)
+            {
+                free(ptr->log);
+                ptr->log = problem;
+                return;
+            }
+
+            src = es_src;
+        }
+    }
+
 #ifdef MGL_OGL_ES
     if (ctx->es)
     {
@@ -2918,7 +3019,10 @@ static void compileShaderSource(GLMContext ctx, Shader *ptr)
 
                 if (ptr->glm_type == _FRAGMENT_SHADER)
                 {
-                    char *numbered = rewriteNumSamples(fixed);
+                    // ES before 3.20 has it only through the extension
+                    bool es_without = glsl_input.default_profile == GLSLANG_ES_PROFILE &&
+                                      glsl_input.default_version < 320 && !strstr(fixed, "GL_OES_sample_variables");
+                    char *numbered = es_without ? NULL : rewriteNumSamples(fixed);
 
                     if (numbered)
                     {
@@ -3037,6 +3141,13 @@ static void compileShaderSource(GLMContext ctx, Shader *ptr)
 
         if (err && warn && strstr(warn, "extension GL_EXT_shader_integer_mix is being used"))
             err = 0;
+
+        // GLSL ES 3.10 3.4: an extension's features need its #extension. MGL's
+        // own spec constants use one the application never names.
+        for (const char *w = warn; err && w && glsl_input.default_profile == GLSLANG_ES_PROFILE &&
+                                   (w = strstr(w, "extension GL_")); w++)
+            if (strncmp(w + 10, "GL_EXT_spec_constant_composites ", 32))
+                err = 0;
     }
 
     if (!err)

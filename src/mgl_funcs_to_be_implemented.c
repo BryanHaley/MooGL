@@ -57,13 +57,13 @@ void mglBeginTransformFeedback(GLMContext ctx, GLenum primitiveMode)
 
 	if (!STATE(transform_feedback))
 	{
-		STATE(error) = GL_INVALID_OPERATION;
+		ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
 		return;
 	}
 
 	if (STATE(transform_feedback)->active)
 	{
-		STATE(error) = GL_INVALID_OPERATION;
+		ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
 		return;
 	}
 
@@ -112,7 +112,7 @@ void mglBeginTransformFeedback(GLMContext ctx, GLenum primitiveMode)
 		if (prog == NULL || needed == 0)
 		{
 			mglFeedbackBeginUnlock(held);
-			STATE(error) = GL_INVALID_OPERATION;
+			ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
 			return;
 		}
 
@@ -125,7 +125,7 @@ void mglBeginTransformFeedback(GLMContext ctx, GLenum primitiveMode)
 			if ((needed >> i) & 1u && xfb->buffers[i].buf == NULL && bound[i].buf == NULL)
 			{
 				mglFeedbackBeginUnlock(held);
-				STATE(error) = GL_INVALID_OPERATION;
+				ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
 				return;
 			}
 
@@ -148,7 +148,7 @@ void mglBindTransformFeedback(GLMContext ctx, GLenum target, GLuint id)
 {
     if (target != GL_TRANSFORM_FEEDBACK)
     {
-        STATE(error) = GL_INVALID_ENUM;
+        ctx->error_func(ctx, __FUNCTION__, GL_INVALID_ENUM);
         return;
     }
 
@@ -157,7 +157,7 @@ void mglBindTransformFeedback(GLMContext ctx, GLenum target, GLuint id)
         STATE(transform_feedback)->active && 
         !STATE(transform_feedback)->paused)
     {
-        STATE(error) = GL_INVALID_OPERATION;
+        ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
         return;
     }
 
@@ -578,7 +578,7 @@ void mglDeleteTransformFeedbacks(GLMContext ctx, GLsizei n, const GLuint *ids)
         // Can't delete if active
         if (ptr->active)
         {
-            STATE(error) = GL_INVALID_OPERATION;
+            ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
             continue;
         }
             
@@ -614,7 +614,7 @@ void mglEndTransformFeedback(GLMContext ctx)
 {
 	if (!STATE(transform_feedback) || !STATE(transform_feedback)->active)
 	{
-		STATE(error) = GL_INVALID_OPERATION;
+		ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
 		return;
 	}
 
@@ -869,7 +869,7 @@ void mglPauseTransformFeedback(GLMContext ctx)
 {
 	if (!STATE(transform_feedback) || !STATE(transform_feedback)->active || STATE(transform_feedback)->paused)
 	{
-		STATE(error) = GL_INVALID_OPERATION;
+		ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
 		return;
 	}
 
@@ -939,7 +939,7 @@ void mglPauseTransformFeedback(GLMContext ctx)
 void mglProvokingVertex(GLMContext ctx, GLenum mode)
 {
 	if (mode != GL_FIRST_VERTEX_CONVENTION && mode != GL_LAST_VERTEX_CONVENTION) {
-		STATE(error) = GL_INVALID_ENUM;
+		ctx->error_func(ctx, __FUNCTION__, GL_INVALID_ENUM);
 		return;
 	}
 
@@ -954,7 +954,7 @@ void mglResumeTransformFeedback(GLMContext ctx)
 {
 	if (!STATE(transform_feedback) || !STATE(transform_feedback)->active || !STATE(transform_feedback)->paused)
 	{
-		STATE(error) = GL_INVALID_OPERATION;
+		ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
 		return;
 	}
 

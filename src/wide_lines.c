@@ -130,29 +130,39 @@ void mglLinkHiddenLocked(GLMContext ctx, Program *twin)
     ctx->twin_in_hand = in_hand;
 }
 
-static Program *makeTwin(GLMContext ctx, Program *p, char *gs);
+static Program *makeTwin(GLMContext ctx, Program *p, char *gs, const char *fs);
 
-// NULL when it won't link. Shared with cull_distance.c. The share group's lock
-// is held while the twin takes and gives back names, so no other context
+// NULL when it won't link. Shared with cull_distance.c and polygon_smooth.c,
+// which may give its own fragment stage (taken, like gs). The share group's
+// lock is held while the twin takes and gives back names, so no other context
 // sees them, and let go while it compiles and links.
-Program *mglMakeGeometryTwin(GLMContext ctx, Program *p, char *gs)
+Program *mglMakeGeometryTwinWithFragment(GLMContext ctx, Program *p, char *gs, char *fs)
 {
     MGLShareGroup *g = ctx->state.share;
     Program *twin;
 
     if (gs == NULL)
+    {
+        free(fs);
         return NULL;
+    }
 
     if (g)
         pthread_mutex_lock(&g->lock);
-    twin = makeTwin(ctx, p, gs);
+    twin = makeTwin(ctx, p, gs, fs);
     if (g)
         pthread_mutex_unlock(&g->lock);
 
+    free(fs);
     return twin;
 }
 
-static Program *makeTwin(GLMContext ctx, Program *p, char *gs)
+Program *mglMakeGeometryTwin(GLMContext ctx, Program *p, char *gs)
+{
+    return mglMakeGeometryTwinWithFragment(ctx, p, gs, NULL);
+}
+
+static Program *makeTwin(GLMContext ctx, Program *p, char *gs, const char *fs)
 {
     GLuint name;
     Program *twin;
@@ -184,6 +194,9 @@ static Program *makeTwin(GLMContext ctx, Program *p, char *gs)
         for (int k = 0; k < 1 + MGL_STAGE_EXTRA_UNITS; k++)
         {
             const char *src = k == 0 ? p->stage_src[s] : p->unit_src[s][k - 1];
+
+            if (fs && s == _FRAGMENT_SHADER && k == 0)
+                src = fs;
 
             if (src == NULL)
                 break;

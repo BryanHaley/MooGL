@@ -272,7 +272,7 @@ typedef struct {
 } Staged;
 
 typedef struct {
-    Staged s[MAX_BINDABLE_BUFFERS];
+    Staged s[MAX_ATTRIBS];
     int n;
 } StagedSet;
 
@@ -374,7 +374,7 @@ static bool stageClientArrays(GLMContext ctx, GLuint lo, GLuint hi, GLsizei inst
 
     (void)lo;
 
-    for (GLuint b = 0; b < MAX_BINDABLE_BUFFERS; b++)
+    for (GLuint b = 0; b < MAX_ATTRIBS; b++)
     {
         BufferBinding *bind = &vao->bindings[b];
         size_t bytes = clientBindingBytes(vao, b, hi, instances, baseinstance);
@@ -475,7 +475,13 @@ static bool enterProgram(GLMContext ctx, GLenum mode, ProgramSwap *ps)
 
     if (STATE(program) == NULL && STATE(program_pipeline) == NULL)
     {
-        Program *ff = mglCompatArbProgram(ctx);
+        if (mglCompatArbInvalid(ctx))
+        {
+            ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
+            return false;
+        }
+
+        Program *ff = mglCompatArbProgram(ctx, mode);
 
         if (ff == NULL)
             ff = mglCompatFFProgram(ctx, mode);
@@ -762,7 +768,8 @@ static void drawOnce(GLMContext ctx, GLenum mode, GLint first, GLsizei count, GL
     {
         GLuint *v = (GLuint *)malloc((size_t)(count > 0 ? count : 1) * sizeof(GLuint));
         GLuint mask = type == GL_UNSIGNED_BYTE ? 0xFFu : type == GL_UNSIGNED_SHORT ? 0xFFFFu : 0xFFFFFFFFu;
-        bool restart = type && (ctx->state.caps.primitive_restart_fixed_index || ctx->state.caps.primitive_restart);
+        bool restart = type && (ctx->state.caps.primitive_restart_fixed_index ||
+                                (ctx->state.caps.primitive_restart && ctx->state.var.primitive_restart_index <= mask));
         GLuint restart_value = ctx->state.caps.primitive_restart_fixed_index ? mask :
                                (ctx->state.var.primitive_restart_index & mask);
         const void *src = type ? indexData(ctx, type, indices, count) : NULL;
@@ -812,7 +819,8 @@ static void drawOnce(GLMContext ctx, GLenum mode, GLint first, GLsizei count, GL
                 goto done;
 
             GLuint mask = type == GL_UNSIGNED_BYTE ? 0xFFu : type == GL_UNSIGNED_SHORT ? 0xFFFFu : 0xFFFFFFFFu;
-            bool restart = ctx->state.caps.primitive_restart_fixed_index || ctx->state.caps.primitive_restart;
+            bool restart = ctx->state.caps.primitive_restart_fixed_index ||
+                           (ctx->state.caps.primitive_restart && ctx->state.var.primitive_restart_index <= mask);
             GLuint restart_index = ctx->state.caps.primitive_restart_fixed_index ? mask :
                                    (ctx->state.var.primitive_restart_index & mask);
 
@@ -835,7 +843,7 @@ static void drawOnce(GLMContext ctx, GLenum mode, GLint first, GLsizei count, GL
 
         size_t need = 0;
 
-        for (GLuint b = 0; b < MAX_BINDABLE_BUFFERS; b++)
+        for (GLuint b = 0; b < MAX_ATTRIBS; b++)
         {
             size_t bytes = STATE(vao) ? clientBindingBytes(STATE(vao), b, hi, instances, baseinstance) : 0;
 
@@ -964,7 +972,7 @@ static bool drawSegments(GLMContext ctx, GLenum mode, GLint first, GLsizei count
     GLfloat *v, *recs, *win, mvp[16], s = 0.0f, width = STATE_VAR(line_width);
 
     if (what == 0 || C->line_segments || instances != 1 || (mode != GL_LINES && !strip) ||
-        STATE(program) || STATE(program_pipeline) || mglCompatArbProgram(ctx))
+        STATE(program) || STATE(program_pipeline) || mglCompatArbProgram(ctx, mode))
         return false;
 
     v = mglCompatFetchVertices(ctx, first, count, type, indices, basevertex, &n);

@@ -606,3 +606,131 @@ GPU_TEST(uniform_query, three_row_matrices_in_a_struct_with_a_sampler)
     glDeleteProgram(prog);
     mgl_target_destroy(&t);
 }
+
+// GL 4.6 7.6: a stage's default-block uniforms fill up to its
+// MAX_*_UNIFORM_COMPONENTS and no further
+GPU_TEST(uniform_query, the_default_block_holds_its_limit_and_no_more)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    GLint limit = 0;
+
+    glGetIntegerv(GL_MAX_FRAGMENT_UNIFORM_COMPONENTS, &limit);
+    CHECK(limit >= 1024);
+
+    for (int extra = 0; extra < 2; extra++)
+    {
+        char fs[512], log[1024] = "";
+
+        // vec4s, to stay inside GL_MAX_UNIFORM_LOCATIONS
+        int n = limit / 4 + extra;
+
+        snprintf(fs, sizeof fs,
+                 "#version 460 core\n"
+                 "uniform vec4 u[%d];\n"
+                 "out vec4 o;\n"
+                 "void main() { o = vec4(u[%d].x, u[0].x, 0.0, 1.0); }\n", n, n - 1);
+
+        GLuint prog = mgl_build_program(vs, fs, log, sizeof log);
+
+        CHECK_MSG((prog != 0) == (extra == 0), "%d components %s: %s", n * 4,
+                  prog ? "linked" : "did not link", log);
+
+        if (prog && extra == 0)
+        {
+            MGLTestTarget t;
+            GLuint vbo, vao = mgl_fullscreen_quad(&vbo);
+            GLfloat one[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+
+            if (mgl_target_create(&t, 4, 4, GL_RGBA8, 0))
+            {
+                mgl_target_bind(&t);
+                glUseProgram(prog);
+                glUniform4fv(glGetUniformLocation(prog, "u") + limit / 4 - 1, 1, one);
+                glDrawArrays(GL_TRIANGLES, 0, 6);
+
+                unsigned char *px = mgl_read_rgba8(&t);
+
+                CHECK_MSG(px && px[0] == 255, "the last element read %d", px ? px[0] : -1);
+                free(px);
+                mgl_target_destroy(&t);
+            }
+            glUseProgram(0);
+            glDeleteVertexArrays(1, &vao);
+            glDeleteBuffers(1, &vbo);
+        }
+        if (prog)
+            glDeleteProgram(prog);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// GL 4.6 7.6.1: a stage that uses more samplers than its texture units fails
+// to link
+GPU_TEST(uniform_query, a_stage_cannot_use_more_samplers_than_its_units)
+{
+    GLint units = 0;
+
+    glGetIntegerv(GL_MAX_COMPUTE_TEXTURE_IMAGE_UNITS, &units);
+
+    for (int extra = 0; extra < 2; extra++)
+    {
+        char cs[512], log[512];
+        GLuint prog;
+
+        snprintf(cs, sizeof cs,
+                 "#version 450\nlayout(local_size_x = 1) in;\n"
+                 "uniform sampler2D s[%d];\n"
+                 "layout(std430, binding = 0) buffer O { vec4 o; };\n"
+                 "void main() { vec4 v = vec4(0.0); for (int i = 0; i < %d; i++) v += textureLod(s[i], vec2(0.5), 0.0);"
+                 " o = v; }\n", units + extra, units + extra);
+        prog = mgl_build_compute_program(cs, log, sizeof log);
+        CHECK_MSG((prog != 0) == (extra == 0), "%d samplers with %d units: %s", units + extra, units,
+                  prog ? "linked" : log);
+        glDeleteProgram(prog);
+    }
+    mgl_drain_errors();
+}
+
+// GL 4.6 7.3.1.1: each member of each element of an array of arrays of
+// structs is an active uniform with its own location
+GPU_TEST(uniform_query, an_array_of_arrays_of_structs_has_a_location_per_member)
+{
+    static const char *cs =
+        "#version 450\nlayout(local_size_x = 1) in;\n"
+        "struct S { float f; vec2 v; };\n"
+        "uniform S s[2][3];\n"
+        "layout(std430, binding = 0) buffer O { vec4 o; };\n"
+        "void main() { o = vec4(s[1][2].f, s[0][1].v, s[1][0].f); }\n";
+    char log[512];
+    GLuint prog = mgl_build_compute_program(cs, log, sizeof log), buf;
+    GLfloat got[4] = { 0 };
+
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog)
+        return;
+
+    GLint a = glGetUniformLocation(prog, "s[1][2].f"), b = glGetUniformLocation(prog, "s[0][1].v");
+    GLint c = glGetUniformLocation(prog, "s[1][0].f");
+    CHECK_MSG(a >= 0 && b >= 0 && c >= 0 && a != c, "locations %d %d %d", a, b, c);
+
+    glUseProgram(prog);
+    glUniform1f(a, 0.5f);
+    glUniform2f(b, 1.5f, 2.5f);
+    glUniform1f(c, 3.5f);
+    glCreateBuffers(1, &buf);
+    glNamedBufferData(buf, sizeof got, NULL, GL_STATIC_READ);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glGetNamedBufferSubData(buf, 0, sizeof got, got);
+    CHECK_MSG(got[0] == 0.5f && got[1] == 1.5f && got[2] == 2.5f && got[3] == 3.5f, "read %g %g %g %g",
+              got[0], got[1], got[2], got[3]);
+
+    glUseProgram(0);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}

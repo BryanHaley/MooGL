@@ -24,6 +24,7 @@
  * the array draws, glBitmap) are recorded where they all end up instead.
  */
 
+#include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,7 +66,7 @@ enum {
     SIG_F, SIG_FF, SIG_FFF, SIG_FFFF, SIG_D, SIG_DDD, SIG_DDDD, SIG_DDDDDD,
     SIG_UF, SIG_UUF, SIG_UFV, SIG_UUFV, SIG_UIV, SIG_UUIV, SIG_UDV, SIG_FV, SIG_DV,
     // the sinks
-    SIG_CURRENT, SIG_VERTEX, SIG_RECORDS, SIG_RASTER, SIG_WINDOW, SIG_BITMAP, SIG_PIXELS, SIG_CALL_LISTS, SIG_EVAL,
+    SIG_CURRENT, SIG_VERTEX, SIG_RECORDS, SIG_RASTER, SIG_WINDOW, SIG_BITMAP, SIG_PIXELS, SIG_CALL_LISTS, SIG_EVAL, SIG_TEX_IMAGE,
 };
 
 static ListTable *listTable(GLMContext ctx)
@@ -376,7 +377,7 @@ static GLuint listNameAt(GLenum type, const void *lists, GLsizei i, bool *ok)
         case GL_UNSIGNED_SHORT: return ((const GLushort *)lists)[i];
         case GL_INT: return (GLuint)((const GLint *)lists)[i];
         case GL_UNSIGNED_INT: return ((const GLuint *)lists)[i];
-        case GL_FLOAT: return (GLuint)((const GLfloat *)lists)[i];
+        case GL_FLOAT: return (GLuint)(GLint)floorf(((const GLfloat *)lists)[i]);
         case GL_2_BYTES: { const GLubyte *b = (const GLubyte *)lists + 2 * i; return b[0] * 256u + b[1]; }
         case GL_3_BYTES: { const GLubyte *b = (const GLubyte *)lists + 3 * i; return (b[0] * 256u + b[1]) * 256u + b[2]; }
         case GL_4_BYTES:
@@ -519,6 +520,155 @@ void mglCompatRecordDrawPixels(GLMContext ctx, GLsizei w, GLsizei h, GLenum form
         memcpy(c->blob, packed, bytes);
 }
 
+// GL 4.6 compatibility 21.4.1: these draws are errors while compiling
+static void r_draw_arrays_instanced(GLMContext ctx, GLenum m, GLint f, GLsizei n, GLsizei i)
+{ ERROR_RETURN(GL_INVALID_OPERATION); }
+static void r_draw_elements_instanced(GLMContext ctx, GLenum m, GLsizei n, GLenum t, const void *p, GLsizei i)
+{ ERROR_RETURN(GL_INVALID_OPERATION); }
+static void r_draw_elements_instanced_base_vertex(GLMContext ctx, GLenum m, GLsizei n, GLenum t, const void *p,
+                                                  GLsizei i, GLint b)
+{ ERROR_RETURN(GL_INVALID_OPERATION); }
+static void r_draw_arrays_instanced_base_instance(GLMContext ctx, GLenum m, GLint f, GLsizei n, GLsizei i, GLuint b)
+{ ERROR_RETURN(GL_INVALID_OPERATION); }
+static void r_draw_elements_instanced_base_instance(GLMContext ctx, GLenum m, GLsizei n, GLenum t, const void *p,
+                                                    GLsizei i, GLuint b)
+{ ERROR_RETURN(GL_INVALID_OPERATION); }
+static void r_draw_elements_instanced_base_vertex_base_instance(GLMContext ctx, GLenum m, GLsizei n, GLenum t,
+                                                                const void *p, GLsizei i, GLint bv, GLuint bi)
+{ ERROR_RETURN(GL_INVALID_OPERATION); }
+static void r_draw_arrays_indirect(GLMContext ctx, GLenum m, const void *p) { ERROR_RETURN(GL_INVALID_OPERATION); }
+static void r_draw_elements_indirect(GLMContext ctx, GLenum m, GLenum t, const void *p)
+{ ERROR_RETURN(GL_INVALID_OPERATION); }
+static void r_multi_draw_arrays_indirect(GLMContext ctx, GLenum m, const void *p, GLsizei n, GLsizei s)
+{ ERROR_RETURN(GL_INVALID_OPERATION); }
+static void r_multi_draw_elements_indirect(GLMContext ctx, GLenum m, GLenum t, const void *p, GLsizei n, GLsizei s)
+{ ERROR_RETURN(GL_INVALID_OPERATION); }
+static void r_multi_draw_arrays_indirect_count(GLMContext ctx, GLenum m, const void *p, GLintptr n, GLsizei x, GLsizei s)
+{ ERROR_RETURN(GL_INVALID_OPERATION); }
+static void r_multi_draw_elements_indirect_count(GLMContext ctx, GLenum m, GLenum t, const void *p, GLintptr n,
+                                                 GLsizei x, GLsizei s)
+{ ERROR_RETURN(GL_INVALID_OPERATION); }
+static void r_dispatch_compute_indirect(GLMContext ctx, GLintptr p) { ERROR_RETURN(GL_INVALID_OPERATION); }
+
+// --- texture images ------------------------------------------------------------------
+
+typedef struct {
+    PixelStore unpack;
+    GLubyte pixels[];
+} TexImageBlob;
+
+static bool proxyTarget(GLenum target)
+{
+    switch (target)
+    {
+        case GL_PROXY_TEXTURE_1D: case GL_PROXY_TEXTURE_2D: case GL_PROXY_TEXTURE_3D:
+        case GL_PROXY_TEXTURE_1D_ARRAY: case GL_PROXY_TEXTURE_2D_ARRAY: case GL_PROXY_TEXTURE_CUBE_MAP:
+        case GL_PROXY_TEXTURE_CUBE_MAP_ARRAY: case GL_PROXY_TEXTURE_RECTANGLE:
+            return true;
+    }
+    return false;
+}
+
+const void *mglBufferCPUData(GLMContext ctx, Buffer *ptr);
+
+// the pixels are read now, as the unpack state and buffer have them
+static void texImage(GLMContext ctx, int dims, GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h,
+                     GLsizei d, GLint border, GLenum format, GLenum type, const void *pixels)
+{
+    Cmd *c;
+    TexImageBlob *b;
+    const GLubyte *src = (const GLubyte *)pixels;
+    Buffer *ub = STATE(buffers[_PIXEL_UNPACK_BUFFER]);
+    GLuint px = sizeForFormatType(format, type);
+    size_t bytes = 0;
+
+    if (proxyTarget(target))
+    {
+        if (dims == 1) LIVE(tex_image1D)(ctx, target, level, ifmt, w, border, format, type, pixels);
+        else if (dims == 2) LIVE(tex_image2D)(ctx, target, level, ifmt, w, h, border, format, type, pixels);
+        else LIVE(tex_image3D)(ctx, target, level, ifmt, w, h, d, border, format, type, pixels);
+        return;
+    }
+
+    if (ub)
+    {
+        const GLubyte *base = (const GLubyte *)mglBufferCPUData(ctx, ub);
+        src = base ? base + (size_t)pixels : NULL;
+    }
+
+    if (src && px && w > 0 && h > 0 && d > 0)
+    {
+        size_t pitch = mglPixelStoreRowPitch(&STATE(unpack), w, px);
+        size_t rows = STATE(unpack.image_height) > 0 ? (size_t)STATE(unpack.image_height) : (size_t)h;
+        size_t skip = dims == 3 ? mglPixelStoreSkipBytes(&STATE(unpack), h, px, pitch)
+                                : mglPixelStoreSkipBytes2D(&STATE(unpack), px, pitch);
+        bytes = skip + (size_t)(d - 1) * rows * pitch + (size_t)(h - 1) * pitch + (size_t)w * px;
+        if (ub && (size_t)pixels + bytes > (size_t)ub->size)
+            bytes = 0;
+    }
+
+    c = rec(ctx, SIG_TEX_IMAGE, 0);
+    if (c == NULL)
+        return;
+
+    c->a.u[0] = (GLuint)dims; c->a.u[1] = target; c->a.u[2] = (GLuint)level; c->a.u[3] = (GLuint)ifmt;
+    c->a.u[4] = (GLuint)w; c->a.u[5] = (GLuint)h; c->a.u[6] = (GLuint)d; c->a.u[7] = (GLuint)border;
+    c->a.u[8] = format; c->a.u[9] = type;
+
+    if (bytes)
+    {
+        b = (TexImageBlob *)malloc(sizeof(TexImageBlob) + bytes);
+        if (b)
+        {
+            b->unpack = STATE(unpack);
+            memcpy(b->pixels, src, bytes);
+        }
+        c->blob = b;
+    }
+
+    if (exec(ctx))
+    {
+        if (dims == 1) LIVE(tex_image1D)(ctx, target, level, ifmt, w, border, format, type, pixels);
+        else if (dims == 2) LIVE(tex_image2D)(ctx, target, level, ifmt, w, h, border, format, type, pixels);
+        else LIVE(tex_image3D)(ctx, target, level, ifmt, w, h, d, border, format, type, pixels);
+    }
+}
+
+static void r_tex_image1D(GLMContext ctx, GLenum target, GLint level, GLint ifmt, GLsizei w, GLint border,
+                          GLenum format, GLenum type, const void *pixels)
+{ texImage(ctx, 1, target, level, ifmt, w, 1, 1, border, format, type, pixels); }
+static void r_tex_image2D(GLMContext ctx, GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border,
+                          GLenum format, GLenum type, const void *pixels)
+{ texImage(ctx, 2, target, level, ifmt, w, h, 1, border, format, type, pixels); }
+static void r_tex_image3D(GLMContext ctx, GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLsizei d,
+                          GLint border, GLenum format, GLenum type, const void *pixels)
+{ texImage(ctx, 3, target, level, ifmt, w, h, d, border, format, type, pixels); }
+
+static void replayTexImage(GLMContext ctx, struct GLMDispatchTable *table, const Cmd *c)
+{
+    const GLuint *a = c->a.u;
+    const TexImageBlob *b = (const TexImageBlob *)c->blob;
+    PixelStore unpack = STATE(unpack);
+    Buffer *ub = STATE(buffers[_PIXEL_UNPACK_BUFFER]);
+    const void *pixels = b ? b->pixels : NULL;
+
+    if (b)
+        STATE(unpack) = b->unpack;
+    STATE(buffers[_PIXEL_UNPACK_BUFFER]) = NULL;
+
+    if (a[0] == 1)
+        table->tex_image1D(ctx, a[1], (GLint)a[2], (GLint)a[3], (GLsizei)a[4], (GLint)a[7], a[8], a[9], pixels);
+    else if (a[0] == 2)
+        table->tex_image2D(ctx, a[1], (GLint)a[2], (GLint)a[3], (GLsizei)a[4], (GLsizei)a[5], (GLint)a[7], a[8], a[9],
+                           pixels);
+    else
+        table->tex_image3D(ctx, a[1], (GLint)a[2], (GLint)a[3], (GLsizei)a[4], (GLsizei)a[5], (GLsizei)a[6],
+                           (GLint)a[7], a[8], a[9], pixels);
+
+    STATE(unpack) = unpack;
+    STATE(buffers[_PIXEL_UNPACK_BUFFER]) = ub;
+}
+
 // --- playback --------------------------------------------------------------------
 
 #define FN(T) ((T)(*(void **)((char *)table + c->offset)))
@@ -606,13 +756,16 @@ static void replay(GLMContext ctx, MGLDisplayList *l)
             case SIG_EVAL:
                 mglCompatEvalReplay(ctx, c->a.u, c->blob);
                 break;
+            case SIG_TEX_IMAGE:
+                replayTexImage(ctx, table, c);
+                break;
         }
     }
 
     C->no_record--;
 }
 
-static void cCallList(GLMContext ctx, GLuint list)
+static void callList(GLMContext ctx, GLuint list)
 {
     MGLDisplayList *l = findList(ctx, list);
 
@@ -622,6 +775,12 @@ static void cCallList(GLMContext ctx, GLuint list)
     C->list_nesting++;
     replay(ctx, l);
     C->list_nesting--;
+}
+
+static void cCallList(GLMContext ctx, GLuint list)
+{
+    ERROR_CHECK_RETURN(list != 0, GL_INVALID_VALUE);
+    callList(ctx, list);
 }
 
 static void cCallLists(GLMContext ctx, GLsizei n, GLenum type, const void *lists)
@@ -635,7 +794,7 @@ static void cCallLists(GLMContext ctx, GLsizei n, GLenum type, const void *lists
         GLuint name = listNameAt(type, lists, i, &ok);
 
         ERROR_CHECK_RETURN(ok, GL_INVALID_ENUM);
-        cCallList(ctx, C->list_base + name);
+        callList(ctx, C->list_base + name);
     }
 }
 
@@ -664,6 +823,13 @@ static void installRecorders(GLMContext ctx)
     SWAP(load_matrixf); SWAP(mult_matrixf); SWAP(load_transpose_matrixf); SWAP(mult_transpose_matrixf);
     SWAP(load_matrixd); SWAP(mult_matrixd); SWAP(load_transpose_matrixd); SWAP(mult_transpose_matrixd);
     SWAP(clip_plane); SWAP(copy_pixels); SWAP(call_list); SWAP(call_lists);
+    SWAP(tex_image1D); SWAP(tex_image2D); SWAP(tex_image3D);
+    SWAP(draw_arrays_instanced); SWAP(draw_elements_instanced); SWAP(draw_elements_instanced_base_vertex);
+    SWAP(draw_arrays_instanced_base_instance); SWAP(draw_elements_instanced_base_instance);
+    SWAP(draw_elements_instanced_base_vertex_base_instance); SWAP(draw_arrays_indirect);
+    SWAP(draw_elements_indirect); SWAP(multi_draw_arrays_indirect); SWAP(multi_draw_elements_indirect);
+    SWAP(multi_draw_arrays_indirect_count); SWAP(multi_draw_elements_indirect_count);
+    SWAP(dispatch_compute_indirect);
 }
 
 static GLuint cGenLists(GLMContext ctx, GLsizei range)

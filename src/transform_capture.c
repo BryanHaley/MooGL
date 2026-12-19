@@ -359,9 +359,96 @@ static bool anonymousMemberType(const char *src, const char *name, char *type, s
     return false;
 }
 
+// A member of "struct S { ... };", and its array length, 0 when not an array
+static bool structMemberType(const char *src, const char *strct, const char *member,
+                             char *type, size_t typelen, int *length)
+{
+    for (size_t i = 0; src[i]; i++)
+    {
+        if (!wordAt(src, i, "struct"))
+            continue;
+
+        size_t n = skipSpace(src, i + 6);
+
+        if (!wordAt(src, n, strct))
+            continue;
+
+        size_t open = skipSpace(src, n + strlen(strct)), close = open;
+
+        if (src[open] != '{')
+            continue;
+        while (src[close] && src[close] != '}')
+            close++;
+
+        for (size_t k = open + 1; k < close; k++)
+        {
+            if (!wordAt(src, k, member))
+                continue;
+
+            size_t e = k, b, after = skipSpace(src, k + strlen(member));
+
+            while (e > open && isspace((unsigned char)src[e - 1]))
+                e--;
+            b = e;
+            while (b > open && identChar(src[b - 1]))
+                b--;
+            if (b == e)
+                continue;
+
+            snprintf(type, typelen, "%.*s", (int)(e - b), src + b);
+            *length = src[after] == '[' ? atoi(src + after + 1) : 0;
+            return true;
+        }
+    }
+
+    return false;
+}
+
 static bool resolveVarying(const char *src, const char *name, char *expr, size_t exprlen,
                            char *type, size_t typelen, int *length)
 {
+    // a member of a struct output, "s.a" or "arr[1].b", is its own GLSL expression
+    {
+        size_t bl = strcspn(name, ".[");
+        char var[80], cur[64];
+        int len = 0;
+
+        snprintf(var, sizeof var, "%.*s", (int)bl, name);
+        if (strchr(name, '.') && varyingType(src, var, cur, sizeof cur, &len))
+        {
+            const char *p = name + bl;
+
+            while (*p)
+            {
+                if (*p == '[')
+                {
+                    p = strchr(p, ']');
+                    if (p == NULL)
+                        return false;
+                    p++;
+                    len = 0;
+                }
+                else if (*p == '.')
+                {
+                    char m[64];
+                    size_t ml = strcspn(p + 1, ".[");
+
+                    snprintf(m, sizeof m, "%.*s", (int)ml, p + 1);
+                    if (!structMemberType(src, cur, m, cur, sizeof cur, &len))
+                        return false;
+                    p += 1 + ml;
+                }
+                else
+                    return false;
+            }
+
+            snprintf(type, typelen, "%s", cur);
+            snprintf(expr, exprlen, "%s", name);
+            *length = len;
+            return true;
+        }
+    }
+
     const char *index = strchr(name, '[');
     char base[160];
 

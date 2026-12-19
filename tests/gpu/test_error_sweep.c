@@ -441,6 +441,42 @@ GPU_TEST(sweep, draws_with_nothing_bound)
     CHECK(1);
 }
 
+// GL 4.6 10.3.1: a draw with no vertex array bound is an error even when it
+// draws nothing
+GPU_TEST(sweep, an_empty_draw_still_checks_its_state)
+{
+    glBindVertexArray(0);
+
+    glDrawArrays(GL_TRIANGLES, 0, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glDrawElementsInstanced(GL_TRIANGLES, 0, GL_UNSIGNED_SHORT, NULL, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+}
+
+// GL 4.6 10.3.10: drawing elements with no element buffer bound has an
+// undefined result, but is not an error
+GPU_TEST(sweep, drawing_elements_with_no_element_buffer_is_not_an_error)
+{
+    static const char *vs = "#version 450\nvoid main() { gl_Position = vec4(0.0); }\n";
+    static const char *fs = "#version 450\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n";
+    char log[512];
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log), vao;
+
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glUseProgram(prog);
+    mgl_drain_errors();
+    glDrawElements(GL_TRIANGLES, 0, GL_UNSIGNED_INT, NULL);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, NULL);
+    glDrawElementsInstanced(GL_TRIANGLES, 3, GL_UNSIGNED_INT, NULL, 2);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUseProgram(0);
+    glBindVertexArray(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(prog);
+}
+
 /* ---------- pixel transfer ---------- */
 
 GPU_TEST(sweep, pixel_transfer_with_bad_arguments)

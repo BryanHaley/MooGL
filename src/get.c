@@ -18,6 +18,7 @@
  *
  */
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -176,6 +177,8 @@ static int bufferBaseForPname(GLenum pname)
 // viewport, scissor and depth range are per-index state. Index 0 is what the
 // plain glViewport / glScissor / glDepthRange calls write, so the indexed and
 // non-indexed getters can share one lookup.
+GLuint maxBindingsForIndexedTarget(GLMContext ctx, GLenum target);
+
 int mglIndexedStateValues(GLMContext ctx, GLenum pname, GLuint index, GLdouble *out)
 {
     int buffer_base = bufferBaseForPname(pname);
@@ -213,7 +216,12 @@ int mglIndexedStateValues(GLMContext ctx, GLenum pname, GLuint index, GLdouble *
     {
         const BufferBaseTarget *bound;
 
-        if (index >= MAX_BUFFER_BASE_BINDINGS) return -1;
+        static const GLenum targets[] = { [_UNIFORM_BUFFER] = GL_UNIFORM_BUFFER,
+            [_SHADER_STORAGE_BUFFER] = GL_SHADER_STORAGE_BUFFER, [_ATOMIC_COUNTER_BUFFER] = GL_ATOMIC_COUNTER_BUFFER,
+            [_TRANSFORM_FEEDBACK_BUFFER] = GL_TRANSFORM_FEEDBACK_BUFFER };
+
+        if (index >= MAX_BUFFER_BASE_BINDINGS || index >= maxBindingsForIndexedTarget(ctx, targets[buffer_base]))
+            return -1;
 
         bound = &ctx->state.buffer_base[buffer_base].buffers[index];
 
@@ -349,6 +357,30 @@ int mglIndexedStateValues(GLMContext ctx, GLenum pname, GLuint index, GLdouble *
             return 1;
         }
 
+        // GL 4.6 table 23.20: per draw buffer
+        case GL_BLEND_SRC_RGB: case GL_BLEND_SRC_ALPHA: case GL_BLEND_DST_RGB: case GL_BLEND_DST_ALPHA:
+        case GL_BLEND_EQUATION_RGB: case GL_BLEND_EQUATION_ALPHA: case GL_BLEND:
+            if (index >= MAX_COLOR_ATTACHMENTS || index >= ctx->state.var.max_draw_buffers) return -1;
+            switch (pname)
+            {
+                case GL_BLEND_SRC_RGB:          out[0] = ctx->state.var.blend_src_rgb[index]; break;
+                case GL_BLEND_SRC_ALPHA:        out[0] = ctx->state.var.blend_src_alpha[index]; break;
+                case GL_BLEND_DST_RGB:          out[0] = ctx->state.var.blend_dst_rgb[index]; break;
+                case GL_BLEND_DST_ALPHA:        out[0] = ctx->state.var.blend_dst_alpha[index]; break;
+                case GL_BLEND_EQUATION_RGB:     out[0] = ctx->state.var.blend_equation_rgb[index]; break;
+                case GL_BLEND_EQUATION_ALPHA:   out[0] = ctx->state.var.blend_equation_alpha[index]; break;
+                default:
+                    out[0] = ctx->state.caps.use_blend_i ? ctx->state.caps.blend_i[index] : ctx->state.caps.blend;
+                    break;
+            }
+            return 1;
+
+        case GL_COLOR_WRITEMASK:
+            if (index >= MAX_COLOR_ATTACHMENTS || index >= ctx->state.var.max_draw_buffers) return -1;
+            for (int i = 0; i < 4; i++)
+                out[i] = ctx->state.var.color_writemask[index][i];
+            return 4;
+
         case GL_SAMPLE_MASK_VALUE:
             if (index >= 1) return -1;
             out[0] = (GLdouble)(GLint)ctx->state.var.sample_mask_value;
@@ -403,9 +435,13 @@ void mglWriteTypedValues(void *data, GLuint type, const GLdouble *v, int count)
 #define MAX_LINE_WIDTH 1.0
 #endif
 
+static const char *const *glslVersions(GLMContext ctx, GLuint *n);
+GLuint64 mglQueryTimeNS(void);
+bool mglReadColorBufferReady(GLMContext ctx);
+
 static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
 {
-    // GL 4.6 2.2.2: colours and depths read as integers span the whole integer range
+    // GL 4.6 2.2.2: colours and depths read as integers use the INT entry of table 18.2
     if ((type == kInt || type == kInt64) && (pname == GL_COLOR_CLEAR_VALUE || pname == GL_BLEND_COLOR ||
                                              pname == GL_DEPTH_CLEAR_VALUE || pname == GL_DEPTH_RANGE))
     {
@@ -416,7 +452,8 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
 
         for (int i = 0; i < n; i++)
         {
-            double r = fmin(fmax((4294967295.0 * v[i] - 1.0) / 2.0, -2147483648.0), 2147483647.0);
+            // equation 2.4 with b = 32
+            double r = fmin(fmax(v[i], -1.0), 1.0) * 2147483647.0;
 
             if (type == kInt)
                 ((GLint *)data)[i] = (GLint)llround(r);
@@ -466,7 +503,7 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         case 0x0BE0: RET_TYPE_VAR(type, blend_dst_rgb[0]); break; // GL_BLEND_DST
         case 0x0BE1: RET_TYPE_VAR(type, blend_src_rgb[0]); break; // GL_BLEND_SRC
 
-        case 0x0BF0: RET_TYPE_VAR(type, logic_op_mode); break; // GL_LOGIC_OP_MODE
+        case 0x0BF0: RET_TYPE_VAR(type, logic_op); break; // GL_LOGIC_OP_MODE
         // GL_DRAW_BUFFER: the first draw buffer of the bound draw framebuffer,
         // whichever framebuffer a DSA call changed last
         case 0x0C01: {
@@ -697,7 +734,7 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
 
         // the bindings come from the bound objects
         case 0x8894: RET_TYPE_CONST(type, ctx->state.buffers[_ARRAY_BUFFER] ? ctx->state.buffers[_ARRAY_BUFFER]->name : 0); break; // GL_ARRAY_BUFFER_BINDING
-        case 0x8895: RET_TYPE_CONST(type, ctx->state.vao && ctx->state.vao->element_array.buffer ? ctx->state.vao->element_array.buffer->name : 0); break; // GL_ELEMENT_ARRAY_BUFFER_BINDING
+        case 0x8895: RET_TYPE_CONST(type, ctx->state.vao ? (ctx->state.vao->element_array.buffer ? ctx->state.vao->element_array.buffer->name : 0) : (ctx->state.element_array_no_vao ? ctx->state.element_array_no_vao->name : 0)); break; // GL_ELEMENT_ARRAY_BUFFER_BINDING
         case 0x8009: RET_TYPE_VAR(type, blend_equation_rgb[0]); break; // GL_BLEND_EQUATION_RGB
         case 0x8800: RET_TYPE_VAR(type, stencil_back_func); break; // GL_STENCIL_BACK_FUNC
         case 0x8801: RET_TYPE_VAR(type, stencil_back_fail); break; // GL_STENCIL_BACK_FAIL
@@ -730,6 +767,7 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         {
             GLenum rf, rt;
 
+            ERROR_CHECK_RETURN(mglReadColorBufferReady(ctx), GL_INVALID_OPERATION);
             mglReadColorFormatAndType(ctx, &rf, &rt);
             RET_TYPE_CONST(type, (pname == 0x8B9B) ? rf : rt);
             break;
@@ -780,6 +818,9 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         case 0x9124: RET_TYPE_VAR(type, max_geometry_output_components); break; // GL_MAX_GEOMETRY_OUTPUT_COMPONENTS
         case 0x9125: RET_TYPE_VAR(type, max_fragment_input_components); break; // GL_MAX_FRAGMENT_INPUT_COMPONENTS
         case 0x9126: RET_TYPE_VAR(type, context_profile_mask); break; // GL_CONTEXT_PROFILE_MASK
+        case 0x82E9: { GLuint n; glslVersions(ctx, &n); RET_TYPE_CONST(type, n); } break; // GL_NUM_SHADING_LANGUAGE_VERSIONS
+        case 0x82FB: RET_TYPE_CONST(type, GL_CONTEXT_RELEASE_BEHAVIOR_FLUSH); break; // GL_CONTEXT_RELEASE_BEHAVIOR
+        case 0x8E28: RET_TYPE_CONST(type, (GLint64)mglQueryTimeNS()); break; // GL_TIMESTAMP
         case 0x8E4F: RET_TYPE_VAR(type, provoking_vertex); break; // GL_PROVOKING_VERTEX
         case 0x9111: RET_TYPE_VAR(type, max_server_wait_timeout); break; // GL_MAX_SERVER_WAIT_TIMEOUT
         case 0x8E59: RET_TYPE_VAR(type, max_sample_mask_words); break; // GL_MAX_SAMPLE_MASK_WORDS
@@ -1267,6 +1308,8 @@ static const char * const mgl_extensions[] = {
     "GL_KHR_texture_compression_astc_ldr",
     "GL_EXT_texture_filter_anisotropic",
     "GL_EXT_texture_sRGB",
+    "GL_EXT_texture_sRGB_decode",
+    "GL_EXT_texture_format_BGRA8888",
     "GL_EXT_texture_compression_s3tc",
     // mix() on integers and booleans, core since GLSL 4.50, which glslang takes
     "GL_EXT_shader_integer_mix",
@@ -1274,6 +1317,7 @@ static const char * const mgl_extensions[] = {
     // check for the old string rather than the version.
     "GL_EXT_texture_integer",
     "GL_EXT_texture_shared_exponent",
+    "GL_KHR_blend_equation_advanced",
     "GL_EXT_texture_type_2_10_10_10_REV",
 };
 
@@ -1362,6 +1406,34 @@ const GLubyte *mglGetString(GLMContext ctx, GLenum name)
     }
 }
 
+// GL 4.6 7.1 and 22.2: the newest first, in the context's profile
+static const char *const kGlslCore[] = {
+    "460 core", "450 core", "440 core", "430 core", "420 core", "410 core", "400 core",
+    "330 core", "150 core", "140", "100", "300 es", "310 es",
+};
+#ifdef MGL_COMPAT_CONTEXTS
+static const char *const kGlslCompat[] = {
+    "460 compatibility", "460 core", "450 compatibility", "450 core", "440 compatibility", "440 core",
+    "430 compatibility", "430 core", "420 compatibility", "420 core", "410 compatibility", "410 core",
+    "400 compatibility", "400 core", "330 compatibility", "330 core", "150 compatibility", "150 core",
+    "140", "130", "120", "", "100", "300 es", "310 es",
+};
+#endif
+
+static const char *const *glslVersions(GLMContext ctx, GLuint *n)
+{
+#ifdef MGL_COMPAT_CONTEXTS
+    if (ctx->compat)
+    {
+        *n = sizeof kGlslCompat / sizeof kGlslCompat[0];
+        return kGlslCompat;
+    }
+#endif
+    (void)ctx;
+    *n = sizeof kGlslCore / sizeof kGlslCore[0];
+    return kGlslCore;
+}
+
 const GLubyte *mglGetStringi(GLMContext ctx, GLenum name, GLuint index)
 {
     switch(name)
@@ -1375,8 +1447,13 @@ const GLubyte *mglGetStringi(GLMContext ctx, GLenum name, GLuint index)
         }
 
         case GL_SHADING_LANGUAGE_VERSION:
-            ERROR_CHECK_RETURN_VALUE(index == 0, GL_INVALID_VALUE, NULL);
-            return mglGetString(ctx, GL_SHADING_LANGUAGE_VERSION);
+        {
+            GLuint n;
+            const char *const *v = glslVersions(ctx, &n);
+
+            ERROR_CHECK_RETURN_VALUE(index < n, GL_INVALID_VALUE, NULL);
+            return (const GLubyte *)v[index];
+        }
 
         // no SPIR-V extensions, so every index is out of range
         case GL_SPIR_V_EXTENSIONS:
@@ -1403,7 +1480,7 @@ void mglGetInteger64v(GLMContext ctx, GLenum pname, GLint64 *data)
             return;
 
         case GL_TIMESTAMP:
-            *data = 0;
+            *data = (GLint64)mglQueryTimeNS();
             return;
 
         default:
@@ -1479,165 +1556,430 @@ void mglGetIntegeri_v(GLMContext ctx, GLenum target, GLuint index, GLint *data)
     }
 }
 
-static GLboolean internalFormatSupported(GLenum internalformat)
-{
-    return mtlFormatForGLInternalFormat(internalformat) != 0;
-}
+/* ---------- internal format queries, GL 4.6 22.3 ---------- */
 
-static GLint internalFormatQuery(GLMContext ctx, GLenum target, GLenum internalformat, GLenum pname)
-{
-    switch(pname)
-    {
-        case GL_NUM_VIRTUAL_PAGE_SIZES_ARB:
-        case GL_VIRTUAL_PAGE_SIZE_X_ARB:
-        case GL_VIRTUAL_PAGE_SIZE_Y_ARB:
-        case GL_VIRTUAL_PAGE_SIZE_Z_ARB:
-            return mglSparseFormatQuery(ctx, target, internalformat, pname);
-
-        case GL_INTERNALFORMAT_SUPPORTED:
-            return internalFormatSupported(internalformat);
-
-        case GL_SAMPLES:
-            return 4;
-
-        case GL_NUM_SAMPLE_COUNTS:
-            return 1;
-
-        case GL_INTERNALFORMAT_PREFERRED:
-            return internalformat;
-
-        case GL_INTERNALFORMAT_RED_SIZE:
-            return bitcountForInternalFormat(internalformat, GL_RED);
-
-        case GL_INTERNALFORMAT_GREEN_SIZE:
-            return bitcountForInternalFormat(internalformat, GL_GREEN);
-
-        case GL_INTERNALFORMAT_BLUE_SIZE:
-            return bitcountForInternalFormat(internalformat, GL_BLUE);
-
-        case GL_INTERNALFORMAT_ALPHA_SIZE:
-            return bitcountForInternalFormat(internalformat, GL_ALPHA);
-
-        case GL_INTERNALFORMAT_DEPTH_SIZE:
-            return bitcountForInternalFormat(internalformat, GL_DEPTH_COMPONENT);
-
-        case GL_INTERNALFORMAT_STENCIL_SIZE:
-            return bitcountForInternalFormat(internalformat, GL_STENCIL_INDEX);
-
-        case GL_MAX_WIDTH:
-        case GL_MAX_HEIGHT:
-            return 16384;
-
-        case GL_MAX_DEPTH:
-            return (target == GL_TEXTURE_3D) ? 2048 : 1;
-
-        case GL_MAX_LAYERS:
-            return 2048;
-
-        case GL_TEXTURE_IMAGE_FORMAT:
-        case GL_GET_TEXTURE_IMAGE_FORMAT:
-            return mglFormatDesc(internalformat)->upload_format ? mglFormatDesc(internalformat)->upload_format : GL_NONE;
-
-        case GL_TEXTURE_IMAGE_TYPE:
-        case GL_GET_TEXTURE_IMAGE_TYPE:
-            return mglFormatDesc(internalformat)->upload_type ? mglFormatDesc(internalformat)->upload_type : GL_NONE;
-
-        // what Metal can do with the format on this device
-        case GL_COLOR_RENDERABLE:
-            return (mglFormatCaps(internalformat) & MGL_FMT_CAP_COLOR_ATT) ? GL_TRUE : GL_FALSE;
-
-        case GL_FRAMEBUFFER_RENDERABLE:
-        case GL_FRAMEBUFFER_BLEND:
-        {
-            uint16_t caps = mglFormatCaps(internalformat);
-            uint16_t need = (pname == GL_FRAMEBUFFER_BLEND) ? MGL_FMT_CAP_BLEND
-                          : (MGL_FMT_CAP_COLOR_ATT | MGL_FMT_CAP_DS_ATT);
-            return (caps & need) ? GL_FULL_SUPPORT : GL_NONE;
-        }
-
-        case GL_FILTER:
-            return (mglFormatCaps(internalformat) & MGL_FMT_CAP_FILTER) ? GL_FULL_SUPPORT : GL_NONE;
-
-        case GL_SHADER_IMAGE_LOAD:
-            return (mglFormatCaps(internalformat) & MGL_FMT_CAP_READ) ? GL_FULL_SUPPORT : GL_NONE;
-
-        case GL_SHADER_IMAGE_STORE:
-            return (mglFormatCaps(internalformat) & MGL_FMT_CAP_WRITE) ? GL_FULL_SUPPORT : GL_NONE;
-
-        case GL_SHADER_IMAGE_ATOMIC:
-            return (mglFormatCaps(internalformat) & MGL_FMT_CAP_ATOMIC) ? GL_FULL_SUPPORT : GL_NONE;
-
-        case GL_TEXTURE_VIEW:
-        case GL_MIPMAP:
-            return internalFormatSupported(internalformat) ? GL_FULL_SUPPORT : GL_NONE;
-
-        case GL_TEXTURE_COMPRESSED:
-            return mglFormatIsCompressed(internalformat) ? GL_TRUE : GL_FALSE;
-
-        case GL_TEXTURE_COMPRESSED_BLOCK_WIDTH:
-            return mglFormatDesc(internalformat)->block_w > 1 ? mglFormatDesc(internalformat)->block_w : 0;
-
-        case GL_TEXTURE_COMPRESSED_BLOCK_HEIGHT:
-            return mglFormatDesc(internalformat)->block_h > 1 ? mglFormatDesc(internalformat)->block_h : 0;
-
-        case GL_TEXTURE_COMPRESSED_BLOCK_SIZE:
-            return mglFormatIsCompressed(internalformat) ? mglFormatDesc(internalformat)->bytes_per_block * 8 : 0;
-
-        case GL_DEPTH_RENDERABLE:
-            return mglFormatDesc(internalformat)->bits[4] ? GL_TRUE : GL_FALSE;
-
-        case GL_STENCIL_RENDERABLE:
-            return mglFormatDesc(internalformat)->bits[5] ? GL_TRUE : GL_FALSE;
-
-        default:
-            return 0;
-    }
-}
+bool mglValidTexBufferFormat(GLenum internalformat);
+bool mglIsImageUnitFormat(GLenum f);
 
 static GLboolean validInternalFormatTarget(GLenum target)
 {
     switch(target)
     {
-        case GL_TEXTURE_1D:
-        case GL_TEXTURE_1D_ARRAY:
-        case GL_TEXTURE_2D:
-        case GL_TEXTURE_2D_ARRAY:
-        case GL_TEXTURE_3D:
-        case GL_TEXTURE_CUBE_MAP:
-        case GL_TEXTURE_CUBE_MAP_ARRAY:
-        case GL_TEXTURE_RECTANGLE:
-        case GL_TEXTURE_BUFFER:
-        case GL_TEXTURE_2D_MULTISAMPLE:
-        case GL_TEXTURE_2D_MULTISAMPLE_ARRAY:
-        case GL_RENDERBUFFER:
+        case GL_TEXTURE_1D: case GL_TEXTURE_1D_ARRAY: case GL_TEXTURE_2D: case GL_TEXTURE_2D_ARRAY:
+        case GL_TEXTURE_3D: case GL_TEXTURE_CUBE_MAP: case GL_TEXTURE_CUBE_MAP_ARRAY:
+        case GL_TEXTURE_RECTANGLE: case GL_TEXTURE_BUFFER: case GL_TEXTURE_2D_MULTISAMPLE:
+        case GL_TEXTURE_2D_MULTISAMPLE_ARRAY: case GL_RENDERBUFFER:
             return GL_TRUE;
     }
 
     return GL_FALSE;
 }
 
+// a sized internal format MGL knows, a base one standing for it, or 0
+static GLenum knownSized(GLenum f)
+{
+    GLenum sized;
+
+    if (f != 0 && mglFormatDesc(f)->gl_format == f)
+        return f;
+    sized = mglFormatSizedForBase(f);
+    return sized != f && sized != 0 && mglFormatDesc(sized)->gl_format == sized ? sized : 0;
+}
+
+// GL 4.6 9.4
+static bool colorRenderable(GLenum f, GLenum sized)
+{
+    return f == GL_RED || f == GL_RG || f == GL_RGB || f == GL_RGBA || mglFormatDesc(sized)->color_renderable;
+}
+
+static bool depthRenderable(GLenum sized)  { return mglFormatDesc(sized)->bits[4] != 0; }
+static bool stencilRenderable(GLenum sized) { return mglFormatDesc(sized)->bits[5] != 0; }
+
+static bool msTarget(GLenum t)
+{
+    return t == GL_TEXTURE_2D_MULTISAMPLE || t == GL_TEXTURE_2D_MULTISAMPLE_ARRAY || t == GL_RENDERBUFFER;
+}
+
+static bool sampledTarget(GLenum t) { return t != GL_RENDERBUFFER; }
+
+static bool mipmappedTarget(GLenum t)
+{
+    switch (t)
+    {
+        case GL_TEXTURE_1D: case GL_TEXTURE_1D_ARRAY: case GL_TEXTURE_2D: case GL_TEXTURE_2D_ARRAY:
+        case GL_TEXTURE_3D: case GL_TEXTURE_CUBE_MAP: case GL_TEXTURE_CUBE_MAP_ARRAY:
+            return true;
+    }
+    return false;
+}
+
+static bool layeredTarget(GLenum t)
+{
+    switch (t)
+    {
+        case GL_TEXTURE_1D_ARRAY: case GL_TEXTURE_2D_ARRAY: case GL_TEXTURE_3D: case GL_TEXTURE_CUBE_MAP:
+        case GL_TEXTURE_CUBE_MAP_ARRAY: case GL_TEXTURE_2D_MULTISAMPLE_ARRAY:
+            return true;
+    }
+    return false;
+}
+
+static bool formatSupportedFor(GLenum target, GLenum f, GLenum sized)
+{
+    const MGLFormatDesc *d = mglFormatDesc(sized);
+    bool compressed = d->kind == MGL_FMT_COMPRESSED;
+    bool ds = d->bits[4] || d->bits[5];
+
+    if (sized == 0)
+        return false;
+
+    switch (target)
+    {
+        case GL_TEXTURE_BUFFER:
+            return mglValidTexBufferFormat(f);
+        case GL_RENDERBUFFER: case GL_TEXTURE_2D_MULTISAMPLE: case GL_TEXTURE_2D_MULTISAMPLE_ARRAY:
+            return !compressed && (colorRenderable(f, sized) || ds);
+        case GL_TEXTURE_3D:
+            return !compressed && !ds;
+        case GL_TEXTURE_1D: case GL_TEXTURE_1D_ARRAY: case GL_TEXTURE_RECTANGLE:
+            return !compressed;
+        default:
+            return true;
+    }
+}
+
+static GLuint64 maxDim(GLMContext ctx, GLenum target, int which)
+{
+    GLuint64 size, layers = ctx->state.var.max_array_texture_layers;
+
+    switch (target)
+    {
+        case GL_TEXTURE_3D:             size = ctx->state.var.max_3d_texture_size; break;
+        case GL_TEXTURE_CUBE_MAP:
+        case GL_TEXTURE_CUBE_MAP_ARRAY: size = ctx->state.var.max_cube_map_texture_size; break;
+        case GL_TEXTURE_RECTANGLE:      size = ctx->state.var.max_rectangle_texture_size; break;
+        case GL_TEXTURE_BUFFER:         size = ctx->state.var.max_texture_buffer_size; break;
+        case GL_RENDERBUFFER:           size = ctx->state.var.max_renderbuffer_size; break;
+        default:                        size = ctx->state.var.max_texture_size; break;
+    }
+
+    switch (which)
+    {
+        case 0:
+            return size;
+        case 1:
+            if (target == GL_TEXTURE_1D || target == GL_TEXTURE_BUFFER)
+                return 0;
+            return target == GL_TEXTURE_1D_ARRAY ? layers : size;
+        default:
+            if (target == GL_TEXTURE_3D)
+                return size;
+            if (target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ||
+                target == GL_TEXTURE_CUBE_MAP_ARRAY)
+                return layers;
+            return 0;
+    }
+}
+
+static GLenum imageClass(GLenum f)
+{
+    switch (f)
+    {
+        case GL_RGBA32F: case GL_RGBA32UI: case GL_RGBA32I:                          return GL_IMAGE_CLASS_4_X_32;
+        case GL_RG32F: case GL_RG32UI: case GL_RG32I:                                return GL_IMAGE_CLASS_2_X_32;
+        case GL_R32F: case GL_R32UI: case GL_R32I:                                   return GL_IMAGE_CLASS_1_X_32;
+        case GL_RGBA16F: case GL_RGBA16UI: case GL_RGBA16I: case GL_RGBA16: case GL_RGBA16_SNORM:
+                                                                                     return GL_IMAGE_CLASS_4_X_16;
+        case GL_RG16F: case GL_RG16UI: case GL_RG16I: case GL_RG16: case GL_RG16_SNORM:
+                                                                                     return GL_IMAGE_CLASS_2_X_16;
+        case GL_R16F: case GL_R16UI: case GL_R16I: case GL_R16: case GL_R16_SNORM:   return GL_IMAGE_CLASS_1_X_16;
+        case GL_RGBA8UI: case GL_RGBA8I: case GL_RGBA8: case GL_RGBA8_SNORM:         return GL_IMAGE_CLASS_4_X_8;
+        case GL_RG8UI: case GL_RG8I: case GL_RG8: case GL_RG8_SNORM:                 return GL_IMAGE_CLASS_2_X_8;
+        case GL_R8UI: case GL_R8I: case GL_R8: case GL_R8_SNORM:                     return GL_IMAGE_CLASS_1_X_8;
+        case GL_R11F_G11F_B10F:                                                      return GL_IMAGE_CLASS_11_11_10;
+        case GL_RGB10_A2UI: case GL_RGB10_A2:                                        return GL_IMAGE_CLASS_10_10_10_2;
+    }
+    return GL_NONE;
+}
+
+// table 8.22
+static GLenum viewClass(GLenum sized)
+{
+    const MGLFormatDesc *d = mglFormatDesc(sized);
+
+    switch (sized)
+    {
+        case GL_COMPRESSED_RED_RGTC1: case GL_COMPRESSED_SIGNED_RED_RGTC1:   return GL_VIEW_CLASS_RGTC1_RED;
+        case GL_COMPRESSED_RG_RGTC2: case GL_COMPRESSED_SIGNED_RG_RGTC2:     return GL_VIEW_CLASS_RGTC2_RG;
+        case GL_COMPRESSED_RGBA_BPTC_UNORM: case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM:
+                                                                             return GL_VIEW_CLASS_BPTC_UNORM;
+        case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT:
+                                                                             return GL_VIEW_CLASS_BPTC_FLOAT;
+    }
+    if (d->kind == MGL_FMT_COMPRESSED || d->bits[4] || d->bits[5])
+        return GL_NONE;
+    switch (d->bytes_per_block)
+    {
+        case 1:  return GL_VIEW_CLASS_8_BITS;
+        case 2:  return GL_VIEW_CLASS_16_BITS;
+        case 3:  return GL_VIEW_CLASS_24_BITS;
+        case 4:  return GL_VIEW_CLASS_32_BITS;
+        case 6:  return GL_VIEW_CLASS_48_BITS;
+        case 8:  return GL_VIEW_CLASS_64_BITS;
+        case 12: return GL_VIEW_CLASS_96_BITS;
+        case 16: return GL_VIEW_CLASS_128_BITS;
+    }
+    return GL_NONE;
+}
+
+static GLenum componentType(GLenum sized, int c)
+{
+    const MGLFormatDesc *d = mglFormatDesc(sized);
+
+    if (c < 4)
+        return d->bits[c] || (d->kind == MGL_FMT_COMPRESSED && c < 3) ? mglFormatComponentType(sized) : GL_NONE;
+    if (c == 4)
+        return !d->bits[4] ? GL_NONE
+             : (sized == GL_DEPTH_COMPONENT32F || sized == GL_DEPTH32F_STENCIL8) ? GL_FLOAT : GL_UNSIGNED_NORMALIZED;
+    return d->bits[5] ? GL_UNSIGNED_INT : GL_NONE;
+}
+
+// sample counts in descending order, 0 when the format has none for this target
+static int sampleCounts(GLMContext ctx, GLenum target, GLenum f, GLenum sized, GLint *out)
+{
+    const MGLFormatDesc *d = mglFormatDesc(sized);
+    GLuint most = ctx->state.var.max_samples;
+    int n = 0;
+
+    if (!msTarget(target) || d->kind == MGL_FMT_COMPRESSED ||
+        !(colorRenderable(f, sized) || depthRenderable(sized) || stencilRenderable(sized)))
+        return 0;
+    if (d->kind == MGL_FMT_COLOR_INT || d->kind == MGL_FMT_COLOR_UINT)
+        most = ctx->state.var.max_integer_samples < most ? ctx->state.var.max_integer_samples : most;
+    for (GLuint s = most; s > 1; s /= 2)
+        out[n++] = (GLint)s;
+    return n;
+}
+
+// Writes up to count values; false for a pname 22.3 doesn't list
+static bool internalFormatQuery(GLMContext ctx, GLenum target, GLenum f, GLenum pname, GLsizei count, GLint64 *out)
+{
+    GLenum sized = knownSized(f);
+    const MGLFormatDesc *d = mglFormatDesc(sized);
+    bool sup = formatSupportedFor(target, f, sized);
+    bool compressed = sup && d->kind == MGL_FMT_COMPRESSED;
+    bool integer = d->kind == MGL_FMT_COLOR_INT || d->kind == MGL_FMT_COLOR_UINT;
+    bool color = sup && (d->bits[0] || d->bits[1] || d->bits[2] || d->bits[3] || compressed);
+    bool cr = sup && colorRenderable(f, sized) && !compressed;
+    bool dr = sup && depthRenderable(sized), sr = sup && stencilRenderable(sized);
+    GLint64 v = 0;
+
+    switch (pname)
+    {
+        case GL_NUM_VIRTUAL_PAGE_SIZES_ARB: case GL_VIRTUAL_PAGE_SIZE_X_ARB:
+        case GL_VIRTUAL_PAGE_SIZE_Y_ARB: case GL_VIRTUAL_PAGE_SIZE_Z_ARB:
+            v = mglSparseFormatQuery(ctx, target, f, pname);
+            break;
+
+        case GL_SAMPLES:
+        {
+            GLint s[8];
+            int n = sup ? sampleCounts(ctx, target, f, sized, s) : 0;
+
+            for (int i = 0; i < n && i < count; i++)
+                out[i] = s[i];
+            return true;
+        }
+
+        case GL_NUM_SAMPLE_COUNTS:
+        {
+            GLint s[8];
+
+            v = sup ? sampleCounts(ctx, target, f, sized, s) : 0;
+            break;
+        }
+
+        case GL_INTERNALFORMAT_SUPPORTED:       v = sup; break;
+        case GL_INTERNALFORMAT_PREFERRED:       v = sup ? (GLint64)sized : GL_NONE; break;
+        case GL_INTERNALFORMAT_RED_SIZE:        v = sup ? bitcountForInternalFormat(sized, GL_RED) : 0; break;
+        case GL_INTERNALFORMAT_GREEN_SIZE:      v = sup ? bitcountForInternalFormat(sized, GL_GREEN) : 0; break;
+        case GL_INTERNALFORMAT_BLUE_SIZE:       v = sup ? bitcountForInternalFormat(sized, GL_BLUE) : 0; break;
+        case GL_INTERNALFORMAT_ALPHA_SIZE:      v = sup ? bitcountForInternalFormat(sized, GL_ALPHA) : 0; break;
+        case GL_INTERNALFORMAT_DEPTH_SIZE:      v = sup ? d->bits[4] : 0; break;
+        case GL_INTERNALFORMAT_STENCIL_SIZE:    v = sup ? d->bits[5] : 0; break;
+        case GL_INTERNALFORMAT_SHARED_SIZE:     v = sup && sized == GL_RGB9_E5 ? 5 : 0; break;
+        case GL_INTERNALFORMAT_RED_TYPE:        v = sup ? componentType(sized, 0) : GL_NONE; break;
+        case GL_INTERNALFORMAT_GREEN_TYPE:      v = sup ? componentType(sized, 1) : GL_NONE; break;
+        case GL_INTERNALFORMAT_BLUE_TYPE:       v = sup ? componentType(sized, 2) : GL_NONE; break;
+        case GL_INTERNALFORMAT_ALPHA_TYPE:      v = sup ? componentType(sized, 3) : GL_NONE; break;
+        case GL_INTERNALFORMAT_DEPTH_TYPE:      v = sup ? componentType(sized, 4) : GL_NONE; break;
+        case GL_INTERNALFORMAT_STENCIL_TYPE:    v = sup ? componentType(sized, 5) : GL_NONE; break;
+
+        case GL_MAX_WIDTH:  v = sup ? (GLint64)maxDim(ctx, target, 0) : 0; break;
+        case GL_MAX_HEIGHT: v = sup ? (GLint64)maxDim(ctx, target, 1) : 0; break;
+        case GL_MAX_DEPTH:  v = sup ? (GLint64)maxDim(ctx, target, 2) : 0; break;
+        case GL_MAX_LAYERS:
+            v = !sup ? 0 : target == GL_TEXTURE_1D_ARRAY ? (GLint64)maxDim(ctx, target, 1)
+                         : target == GL_TEXTURE_3D ? 0 : (GLint64)maxDim(ctx, target, 2);
+            break;
+        case GL_MAX_COMBINED_DIMENSIONS:
+            if (sup)
+            {
+                GLuint64 p = maxDim(ctx, target, 0);
+                GLint s[8];
+
+                for (int i = 1; i < 3; i++)
+                    if (maxDim(ctx, target, i))
+                        p *= maxDim(ctx, target, i);
+                if (target == GL_TEXTURE_CUBE_MAP)
+                    p *= 6;
+                if (msTarget(target) && target != GL_RENDERBUFFER && sampleCounts(ctx, target, f, sized, s))
+                    p *= (GLuint64)s[0];
+                v = (GLint64)p;
+            }
+            break;
+
+        case GL_COLOR_COMPONENTS:   v = color; break;
+        case GL_DEPTH_COMPONENTS:   v = sup && d->bits[4]; break;
+        case GL_STENCIL_COMPONENTS: v = sup && d->bits[5]; break;
+        case GL_COLOR_RENDERABLE:   v = cr; break;
+        case GL_DEPTH_RENDERABLE:   v = dr; break;
+        case GL_STENCIL_RENDERABLE: v = sr; break;
+        case GL_COLOR_ENCODING:     v = !color ? GL_NONE : d->srgb ? GL_SRGB : GL_LINEAR; break;
+
+        case GL_FRAMEBUFFER_RENDERABLE:
+            v = (cr || dr || sr) && target != GL_TEXTURE_BUFFER ? GL_FULL_SUPPORT : GL_NONE;
+            break;
+        case GL_FRAMEBUFFER_RENDERABLE_LAYERED:
+            v = (cr || dr || sr) && layeredTarget(target) ? GL_FULL_SUPPORT : GL_NONE;
+            break;
+        case GL_FRAMEBUFFER_BLEND:
+            v = cr && !integer && (mglFormatCaps(sized) & MGL_FMT_CAP_BLEND) ? GL_FULL_SUPPORT : GL_NONE;
+            break;
+        case GL_READ_PIXELS:
+            v = cr || dr || sr ? GL_FULL_SUPPORT : GL_NONE;
+            break;
+        case GL_READ_PIXELS_FORMAT:
+            v = cr || dr || sr ? (GLint64)d->upload_format : GL_NONE;
+            break;
+        case GL_READ_PIXELS_TYPE:
+            v = cr || dr || sr ? (GLint64)d->upload_type : GL_NONE;
+            break;
+
+        case GL_TEXTURE_IMAGE_FORMAT: case GL_GET_TEXTURE_IMAGE_FORMAT:
+            v = sup && sampledTarget(target) && !msTarget(target) && target != GL_TEXTURE_BUFFER
+                ? (GLint64)d->upload_format : GL_NONE;
+            break;
+        case GL_TEXTURE_IMAGE_TYPE: case GL_GET_TEXTURE_IMAGE_TYPE:
+            v = sup && sampledTarget(target) && !msTarget(target) && target != GL_TEXTURE_BUFFER
+                ? (GLint64)d->upload_type : GL_NONE;
+            break;
+
+        case GL_MIPMAP:                     v = sup && mipmappedTarget(target); break;
+        case GL_MANUAL_GENERATE_MIPMAP:
+            v = sup && mipmappedTarget(target) && !compressed && !integer && color ? GL_FULL_SUPPORT : GL_NONE;
+            break;
+
+        case GL_TEXTURE_COMPRESSED:                 v = compressed; break;
+        case GL_TEXTURE_COMPRESSED_BLOCK_WIDTH:     v = compressed ? d->block_w : 0; break;
+        case GL_TEXTURE_COMPRESSED_BLOCK_HEIGHT:    v = compressed ? d->block_h : 0; break;
+        case GL_TEXTURE_COMPRESSED_BLOCK_SIZE:      v = compressed ? d->bytes_per_block : 0; break;
+
+        case GL_FILTER:
+            v = sup && sampledTarget(target) && !msTarget(target) && !integer && !(d->bits[5] && !d->bits[4]) &&
+                (mglFormatCaps(sized) & MGL_FMT_CAP_FILTER) ? GL_FULL_SUPPORT : GL_NONE;
+            break;
+        case GL_VERTEX_TEXTURE: case GL_TESS_CONTROL_TEXTURE: case GL_TESS_EVALUATION_TEXTURE:
+        case GL_GEOMETRY_TEXTURE: case GL_FRAGMENT_TEXTURE: case GL_COMPUTE_TEXTURE:
+            v = sup && sampledTarget(target) ? GL_FULL_SUPPORT : GL_NONE;
+            break;
+        case GL_TEXTURE_SHADOW: case GL_TEXTURE_GATHER_SHADOW:
+            v = sup && d->bits[4] && sampledTarget(target) && !msTarget(target) && target != GL_TEXTURE_3D &&
+                target != GL_TEXTURE_BUFFER ? GL_FULL_SUPPORT : GL_NONE;
+            break;
+        case GL_TEXTURE_GATHER:
+            v = sup && (target == GL_TEXTURE_2D || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_CUBE_MAP ||
+                        target == GL_TEXTURE_CUBE_MAP_ARRAY || target == GL_TEXTURE_RECTANGLE) ? GL_FULL_SUPPORT : GL_NONE;
+            break;
+
+        case GL_SHADER_IMAGE_LOAD: case GL_SHADER_IMAGE_STORE:
+            v = sup && sampledTarget(target) && mglIsImageUnitFormat(f) ? GL_FULL_SUPPORT : GL_NONE;
+            break;
+        case GL_SHADER_IMAGE_ATOMIC:
+            v = sup && sampledTarget(target) && (f == GL_R32I || f == GL_R32UI) ? GL_FULL_SUPPORT : GL_NONE;
+            break;
+        case GL_IMAGE_TEXEL_SIZE:
+            v = sup && sampledTarget(target) && mglIsImageUnitFormat(f) ? d->bytes_per_block * 8 : 0;
+            break;
+        case GL_IMAGE_COMPATIBILITY_CLASS:
+            v = sup && sampledTarget(target) && mglIsImageUnitFormat(f) ? imageClass(f) : GL_NONE;
+            break;
+        case GL_IMAGE_PIXEL_FORMAT:
+            v = sup && sampledTarget(target) && mglIsImageUnitFormat(f) ? (GLint64)d->upload_format : GL_NONE;
+            break;
+        case GL_IMAGE_PIXEL_TYPE:
+            v = sup && sampledTarget(target) && mglIsImageUnitFormat(f) ? (GLint64)d->upload_type : GL_NONE;
+            break;
+        case GL_IMAGE_FORMAT_COMPATIBILITY_TYPE:
+            v = sup && sampledTarget(target) && mglIsImageUnitFormat(f) ? GL_IMAGE_FORMAT_COMPATIBILITY_BY_SIZE : GL_NONE;
+            break;
+
+        case GL_SRGB_READ:  v = sup && d->srgb ? GL_FULL_SUPPORT : GL_NONE; break;
+        case GL_SRGB_WRITE: v = cr && d->srgb ? GL_FULL_SUPPORT : GL_NONE; break;
+
+        case GL_CLEAR_BUFFER:  v = mglValidTexBufferFormat(f) ? GL_FULL_SUPPORT : GL_NONE; break;
+        case GL_CLEAR_TEXTURE: v = sup && sampledTarget(target) && !compressed ? GL_FULL_SUPPORT : GL_NONE; break;
+
+        case GL_SIMULTANEOUS_TEXTURE_AND_DEPTH_TEST: case GL_SIMULTANEOUS_TEXTURE_AND_STENCIL_TEST:
+        case GL_SIMULTANEOUS_TEXTURE_AND_DEPTH_WRITE: case GL_SIMULTANEOUS_TEXTURE_AND_STENCIL_WRITE:
+            v = GL_NONE;
+            break;
+
+        case GL_TEXTURE_VIEW:
+            v = sup && sampledTarget(target) && target != GL_TEXTURE_BUFFER ? GL_FULL_SUPPORT : GL_NONE;
+            break;
+        case GL_VIEW_COMPATIBILITY_CLASS:
+            v = sup && sampledTarget(target) && target != GL_TEXTURE_BUFFER ? viewClass(sized) : GL_NONE;
+            break;
+
+        default:
+            return false;
+    }
+
+    if (count > 0)
+        out[0] = v;
+    return true;
+}
+
 void mglGetInternalformativ(GLMContext ctx, GLenum target, GLenum internalformat, GLenum pname, GLsizei count, GLint *params)
 {
+    GLint64 v[16];
+    GLsizei n = count < 16 ? count : 16;
+
     ERROR_CHECK_RETURN(validInternalFormatTarget(target), GL_INVALID_ENUM);
     ERROR_CHECK_RETURN(count >= 0, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(params || count == 0, GL_INVALID_VALUE);
 
-    if (count == 0)
-        return;
-
-    params[0] = internalFormatQuery(ctx, target, internalformat, pname);
+    for (GLsizei i = 0; i < n; i++)
+        v[i] = params[i];
+    ERROR_CHECK_RETURN(internalFormatQuery(ctx, target, internalformat, pname, n, v), GL_INVALID_ENUM);
+    for (GLsizei i = 0; i < n; i++)
+        params[i] = v[i] > INT_MAX ? INT_MAX : (GLint)v[i];
 }
 
 void mglGetInternalformati64v(GLMContext ctx, GLenum target, GLenum internalformat, GLenum pname, GLsizei count, GLint64 *params)
 {
+    GLint64 v[16];
+    GLsizei n = count < 16 ? count : 16;
+
     ERROR_CHECK_RETURN(validInternalFormatTarget(target), GL_INVALID_ENUM);
     ERROR_CHECK_RETURN(count >= 0, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(params || count == 0, GL_INVALID_VALUE);
 
-    if (count == 0)
-        return;
-
-    params[0] = (GLint64)internalFormatQuery(ctx, target, internalformat, pname);
+    for (GLsizei i = 0; i < n; i++)
+        v[i] = params[i];
+    ERROR_CHECK_RETURN(internalFormatQuery(ctx, target, internalformat, pname, n, v), GL_INVALID_ENUM);
+    memcpy(params, v, (size_t)n * sizeof *v);
 }
 
 /* ---------- indexed getters ---------- */

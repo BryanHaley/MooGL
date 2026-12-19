@@ -671,9 +671,9 @@ static bool restart_index(GLMContext ctx, GLenum type, GLuint *out)
         *out = mask;
         return true;
     }
-    if (ctx->state.caps.primitive_restart) {
-        /* only the low bits that fit the index type take part */
-        *out = ctx->state.var.primitive_restart_index & mask;
+    /* GL 4.6 10.3.6: an index the type cannot hold never matches */
+    if (ctx->state.caps.primitive_restart && ctx->state.var.primitive_restart_index <= mask) {
+        *out = ctx->state.var.primitive_restart_index;
         return true;
     }
     return false;

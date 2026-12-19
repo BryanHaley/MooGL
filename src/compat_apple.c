@@ -188,6 +188,20 @@ static bool generateMipmapParam(GLMContext ctx, GLenum target, GLint value)
     return true;
 }
 
+static void cCopyTexImage2D(GLMContext ctx, GLenum target, GLint level, GLenum internalformat, GLint x, GLint y,
+                            GLsizei width, GLsizei height, GLint border)
+{
+    C->next.copy_tex_image2D(ctx, target, level, internalformat, x, y, width, height, border);
+    autoMipmaps(ctx, target, level);
+}
+
+static void cCopyTexSubImage2D(GLMContext ctx, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x,
+                               GLint y, GLsizei width, GLsizei height)
+{
+    C->next.copy_tex_sub_image2D(ctx, target, level, xoffset, yoffset, x, y, width, height);
+    autoMipmaps(ctx, target, level);
+}
+
 static void cTexImage2D(GLMContext ctx, GLenum target, GLint level, GLint internalformat, GLsizei width,
                         GLsizei height, GLint border, GLenum format, GLenum type, const void *pixels)
 {
@@ -466,6 +480,8 @@ void mglCompatInstallApple(GLMContext ctx)
 {
     SET(tex_image2D, cTexImage2D);
     SET(tex_sub_image2D, cTexSubImage2D);
+    SET(copy_tex_image2D, cCopyTexImage2D);
+    SET(copy_tex_sub_image2D, cCopyTexSubImage2D);
     SET(pixel_storei, cPixelStorei);
     SET(pixel_storef, cPixelStoref);
     SET(tex_parameteri, cTexParameteri);

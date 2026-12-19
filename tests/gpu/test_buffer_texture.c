@@ -222,7 +222,16 @@ GPU_TEST(buffer_texture, level_queries_describe_the_range)
     glBufferData(GL_TEXTURE_BUFFER, 1024, NULL, GL_STATIC_DRAW);
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_BUFFER, tex);
+
+    // with no buffer yet there is no image, so no components
+    glGetTexLevelParameteriv(GL_TEXTURE_BUFFER, 0, GL_TEXTURE_RED_SIZE, &v);
+    CHECK_EQ_INT(v, 0);
+    glGetTexLevelParameteriv(GL_TEXTURE_BUFFER, 0, GL_TEXTURE_RED_TYPE, &v);
+    CHECK_EQ_INT(v, GL_NONE);
+
     glTexBufferRange(GL_TEXTURE_BUFFER, GL_R32F, buf, 256, 512);
+    glGetTexLevelParameteriv(GL_TEXTURE_BUFFER, 0, GL_TEXTURE_RED_SIZE, &v);
+    CHECK_EQ_INT(v, 32);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
     glGetTexLevelParameteriv(GL_TEXTURE_BUFFER, 0, GL_TEXTURE_BUFFER_DATA_STORE_BINDING, &v);
@@ -1524,4 +1533,48 @@ GPU_TEST(buffer_texture, an_rgb32_buffer_transform_feedback_captured_into_is_rea
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     mgl_target_destroy(&t);
+}
+
+// GL 4.6 8.26: a buffer texture bound as an image of another format of the
+// same size reads and writes the same bits
+GPU_TEST(buffer_texture, an_image_buffer_can_take_another_format)
+{
+    static const char *cs =
+        "#version 450\nlayout(local_size_x = 4) in;\n"
+        "layout(r32i, binding = 0) readonly uniform iimageBuffer src;\n"
+        "layout(r32i, binding = 1) writeonly uniform iimageBuffer dst;\n"
+        "void main() { int i = int(gl_GlobalInvocationID.x); imageStore(dst, i, imageLoad(src, 3 - i)); }\n";
+    GLfloat in[4] = { 1.5f, -2.0f, 3.25f, 1e6f }, out[4] = { 0 };
+    GLuint prog, buf[2], tex[2];
+    char log[1024];
+
+    prog = mgl_build_compute_program(cs, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog) return;
+
+    glGenBuffers(2, buf);
+    glGenTextures(2, tex);
+    for (int i = 0; i < 2; i++)
+    {
+        glBindBuffer(GL_TEXTURE_BUFFER, buf[i]);
+        glBufferData(GL_TEXTURE_BUFFER, sizeof in, i ? NULL : in, GL_DYNAMIC_DRAW);
+        glBindTexture(GL_TEXTURE_BUFFER, tex[i]);
+        glTexBuffer(GL_TEXTURE_BUFFER, GL_R32F, buf[i]);
+        glBindImageTexture(i, tex[i], 0, GL_FALSE, 0, i ? GL_WRITE_ONLY : GL_READ_ONLY, GL_R32I);
+    }
+
+    glUseProgram(prog);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glUseProgram(0);
+
+    glBindBuffer(GL_TEXTURE_BUFFER, buf[1]);
+    glGetBufferSubData(GL_TEXTURE_BUFFER, 0, sizeof out, out);
+    CHECK_MSG(out[0] == in[3] && out[1] == in[2] && out[2] == in[1] && out[3] == in[0],
+              "buffer holds %g %g %g %g, want the input reversed", out[0], out[1], out[2], out[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteTextures(2, tex);
+    glDeleteBuffers(2, buf);
+    glDeleteProgram(prog);
 }

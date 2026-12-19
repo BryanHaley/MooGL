@@ -587,6 +587,53 @@ GPU_TEST(geometry_blocks, a_block_member_location_survives_the_rewrite)
     glDeleteProgram(f);
 }
 
+// A separable geometry program's uniforms have locations, and what is set
+// there reaches the draw through a pipeline
+GPU_TEST(geometry_blocks, a_separate_geometry_programs_uniform_reaches_the_draw)
+{
+    static const char *vs =
+        "#version 460 core\nlayout(location = 0) in vec2 p;\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "in gl_PerVertex { vec4 gl_Position; } gl_in[];\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "uniform vec4 tint;\n"
+        "layout(location = 0) out vec4 c;\n"
+        "void main() {\n"
+        "  for (int i = 0; i < 3; i++) { c = tint; gl_Position = gl_in[i].gl_Position; EmitVertex(); }\n"
+        "}\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec4 c;\n"
+        "out vec4 o;\n"
+        "void main() { o = c; }\n";
+    GLuint v = glCreateShaderProgramv(GL_VERTEX_SHADER, 1, &vs);
+    GLuint g = glCreateShaderProgramv(GL_GEOMETRY_SHADER, 1, &gs);
+    GLuint f = glCreateShaderProgramv(GL_FRAGMENT_SHADER, 1, &fs);
+    GLuint pipe = 0;
+    GLint loc = glGetUniformLocation(g, "tint");
+    unsigned char c[4] = { 0 };
+
+    CHECK_MSG(loc >= 0, "tint has location %d", loc);
+    glProgramUniform4f(g, loc, 0.0f, 1.0f, 0.0f, 1.0f);
+    glGenProgramPipelines(1, &pipe);
+    glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, v);
+    glUseProgramStages(pipe, GL_GEOMETRY_SHADER_BIT, g);
+    glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, f);
+    glBindProgramPipeline(pipe);
+    if (!drawAndRead(0, c)) SKIP("no target");
+    CHECK_MSG(c[1] > 200 && c[0] < 60, "centre = %d,%d,%d - want green", c[0], c[1], c[2]);
+    glBindProgramPipeline(0);
+    glDeleteProgramPipelines(1, &pipe);
+    glDeleteProgram(v);
+    glDeleteProgram(g);
+    glDeleteProgram(f);
+}
+
 /* ---------- the built-in block, redeclared ---------- */
 
 // Green on the right of the quad, and on the left too unless `clipped`.
@@ -841,4 +888,47 @@ GPU_TEST(geometry_blocks, a_redeclared_per_vertex_block_keeps_the_log_lines)
     }
 
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// GL 4.6 7.4.1: a struct varying matches by name between the stages, and the
+// geometry stage can copy a whole element of it
+GPU_TEST(geometry_blocks, a_whole_struct_varying_is_copied_through)
+{
+    static const char *vs =
+        "#version 450\n"
+        "layout(location = 0) in vec4 p;\n"
+        "struct S { mediump float val; };\n"
+        "out S vtx_var;\n"
+        "void main() { vtx_var.val = 1.0; gl_Position = p; }\n";
+    static const char *gs =
+        "#version 450\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "struct S { mediump float val; };\n"
+        "in S vtx_var[];\n"
+        "out S geo_var;\n"
+        "void main() {\n"
+        "  for (int ndx = 0; ndx < 3; ++ndx) {\n"
+        "    geo_var = vtx_var[ndx];\n"
+        "    gl_Position = gl_in[ndx].gl_Position;\n"
+        "    EmitVertex();\n"
+        "  }\n"
+        "}\n";
+    static const char *fs =
+        "#version 450\n"
+        "struct S { mediump float val; };\n"
+        "in S geo_var;\n"
+        "layout(location = 0) out vec4 o;\n"
+        "void main() { o = vec4(0.0, geo_var.val, 0.0, 1.0); }\n";
+    char log[1024];
+    GLuint prog = linkVGF(vs, gs, fs, log, sizeof log);
+
+    unsigned char c[4] = { 0 };
+
+    CHECK_MSG(prog != 0, "did not link: %s", log);
+    if (!prog)
+        return;
+    if (!drawAndRead(prog, c)) SKIP("no target");
+    CHECK_MSG(c[1] > 200 && c[0] < 60, "centre = %d,%d,%d - want green", c[0], c[1], c[2]);
+    glDeleteProgram(prog);
 }

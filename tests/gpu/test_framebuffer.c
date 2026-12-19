@@ -415,11 +415,27 @@ GPU_TEST(fbo_query, default_framebuffer_attachment_is_queryable)
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_LEFT,
-                                          GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+    // GL 4.6 table 9.1 takes FRONT and BACK as well
+    static const GLenum names[] = { GL_BACK_LEFT, GL_BACK, GL_FRONT };
 
-    CHECK_MSG(type == GL_FRAMEBUFFER_DEFAULT, "default attachment type 0x%x", type);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    for (int i = 0; i < 3; i++)
+    {
+        type = -1;
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, names[i],
+                                              GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+
+        CHECK_MSG(type == GL_FRAMEBUFFER_DEFAULT, "0x%x: default attachment type 0x%x", names[i], type);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    }
+
+    // GL 4.6 9.2.3: a default framebuffer image has no object name to query,
+    // and with no stereo the right buffers are NONE, which answers it with 0
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &type);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_RIGHT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+    CHECK_EQ_INT(type, GL_NONE);
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_RIGHT, GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE, &type);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
 }
 
 GPU_TEST(fbo_query, framebuffer_parameters_on_bound_object)
@@ -464,9 +480,9 @@ GPU_TEST(fbo_query, bad_texture_target_errors_not_aborts)
     glBindTexture(GL_TEXTURE_2D, tex);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 16, 16);
 
-    // GL_TEXTURE_3D is not a legal textarget for FramebufferTexture2D
+    // GL_TEXTURE_3D is not a legal textarget for FramebufferTexture2D (9.2.8)
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_3D, tex, 0);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteFramebuffers(1, &fbo);
@@ -1707,46 +1723,26 @@ GPU_TEST(framebuffer, no_attachments_with_three_samples_draws)
     glDeleteFramebuffers(1, &fbo);
 }
 
-GPU_TEST(framebuffer, draws_into_an_rgb9_e5_renderbuffer)
+// GL 4.6 table 8.12: RGB9_E5 is not color-renderable. EXT_texture_shared_exponent,
+// which MooGL lists, still lets a renderbuffer take it
+GPU_TEST(framebuffer, an_rgb9_e5_renderbuffer_never_completes_a_framebuffer)
 {
-    static const char *VS =
-        "#version 450 core\n"
-        "layout(location = 0) in vec2 p;\n"
-        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
-    static const char *FS = "#version 450 core\nout vec4 o;\nvoid main() { o = vec4(0.5, 0.25, 2.0, 1.0); }\n";
-    char log[1024] = { 0 };
-    GLuint prog = mgl_build_program(VS, FS, log, sizeof log), rbo, fbo, vao, vbo;
-    GLfloat px[3] = { 0 };
+    GLuint fbo = 0, rbo = 0;
 
-    CHECK_MSG(prog != 0, "%s", log);
-    if (!prog)
-        return;
-
+    glGenFramebuffers(1, &fbo);
     glGenRenderbuffers(1, &rbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glBindRenderbuffer(GL_RENDERBUFFER, rbo);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_RGB9_E5, 8, 8);
-    glGenFramebuffers(1, &fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo);
-
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
-    {
-        glViewport(0, 0, 8, 8);
-        glUseProgram(prog);
-        vao = mgl_fullscreen_quad(&vbo);
-        glDrawArrays(GL_TRIANGLES, 0, 6);
-        glReadPixels(4, 4, 1, 1, GL_RGB, GL_FLOAT, px);
-        CHECK_MSG(px[0] == 0.5f && px[1] == 0.25f && px[2] == 2.0f, "read %f %f %f", px[0], px[1], px[2]);
-        glDeleteVertexArrays(1, &vao);
-        glDeleteBuffers(1, &vbo);
-    }
+    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
-    glUseProgram(0);
-    glDeleteProgram(prog);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glDeleteFramebuffers(1, &fbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
     glDeleteRenderbuffers(1, &rbo);
+    glDeleteFramebuffers(1, &fbo);
 }
 
 // fill a renderbuffer, delete it and make another the same size, which Metal
@@ -2094,7 +2090,8 @@ GPU_TEST(framebuffer, an_integer_attachment_clears_between_draws)
         "#version 460 core\n"
         "layout(location = 0) out uvec4 o;\n"
         "void main() { o = uvec4(7); }\n";
-    static const GLuint v[4] = { 1, 2, 3, 4 };
+    // past 2^24, where a float loses the low bits
+    static const GLuint v[4] = { 0xDEADBEEFu, 0xFFFFFFFFu, 16777217u, 4 };
     char log[1024];
     GLuint prog, vao, vbo, tex, fbo, got[4];
 
@@ -2114,8 +2111,8 @@ GPU_TEST(framebuffer, an_integer_attachment_clears_between_draws)
     glDisable(GL_SCISSOR_TEST);
 
     glReadPixels(16, 32, 1, 1, GL_RGBA_INTEGER, GL_UNSIGNED_INT, got);
-    CHECK_MSG(got[0] == 1 && got[1] == 2 && got[2] == 3 && got[3] == 4, "left %u,%u,%u,%u, want 1,2,3,4",
-              got[0], got[1], got[2], got[3]);
+    CHECK_MSG(!memcmp(got, v, sizeof v), "left %x,%x,%x,%x, want %x,%x,%x,%x",
+              got[0], got[1], got[2], got[3], v[0], v[1], v[2], v[3]);
     glReadPixels(48, 32, 1, 1, GL_RGBA_INTEGER, GL_UNSIGNED_INT, got);
     CHECK_MSG(got[0] == 7 && got[1] == 7 && got[2] == 7 && got[3] == 7, "right %u,%u,%u,%u, want 7",
               got[0], got[1], got[2], got[3]);

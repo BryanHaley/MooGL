@@ -1621,3 +1621,275 @@ GPU_TEST(tessellation, evaluation_stage_reads_gl_in_and_adds_to_a_buffer_atomica
     glDeleteProgram(prog);
     mgl_target_destroy(&t);
 }
+
+// GLSL 4.60 7.1: each stage's built-in gl_PerVertex is its own, so 4.50 stages
+// that pass gl_Position through gl_out and gl_in link, redeclared or not
+GPU_TEST(tessellation, glsl_450_stages_link_through_gl_out_and_gl_in)
+{
+    static const char *vs =
+        "#version 450\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "void main() { gl_Position = vec4(0.0); }\n";
+    static const char *tcs[2] = {
+        "#version 450\n"
+        "layout(vertices = 1) out;\n"
+        "in gl_PerVertex { vec4 gl_Position; } gl_in[];\n"
+        "out gl_PerVertex { vec4 gl_Position; } gl_out[];\n"
+        "void main() {\n"
+        "    gl_out[gl_InvocationID].gl_Position = gl_in[0].gl_Position;\n"
+        "    gl_TessLevelOuter[0] = 2.0; gl_TessLevelOuter[1] = 2.0; gl_TessLevelOuter[2] = 2.0;\n"
+        "    gl_TessLevelInner[0] = 2.0;\n"
+        "}\n",
+        "#version 450\n"
+        "layout(vertices = 1) out;\n"
+        "void main() {\n"
+        "    gl_out[gl_InvocationID].gl_Position = gl_in[0].gl_Position;\n"
+        "    gl_TessLevelOuter[0] = 2.0; gl_TessLevelOuter[1] = 2.0; gl_TessLevelOuter[2] = 2.0;\n"
+        "    gl_TessLevelInner[0] = 2.0;\n"
+        "}\n",
+    };
+    static const char *tes[2] = {
+        "#version 450\n"
+        "layout(triangles, point_mode) in;\n"
+        "in gl_PerVertex { vec4 gl_Position; } gl_in[];\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "void main() { gl_Position = gl_in[0].gl_Position; }\n",
+        "#version 450\n"
+        "layout(triangles, point_mode) in;\n"
+        "void main() { gl_Position = gl_in[0].gl_Position; }\n",
+    };
+    static const char *fs = "#version 450\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n";
+
+    for (int i = 0; i < 2; i++)
+    {
+        char log[2048];
+        GLuint prog = linkStages(vs, tcs[i], tes[i], fs, log, sizeof log);
+
+        CHECK_MSG(prog != 0, "%s link failed: %s", i ? "implicit" : "redeclared", log);
+        glDeleteProgram(prog);
+    }
+}
+
+// GL 4.6 11.1.2.1 and 13.3: transform feedback behind tessellation records
+// what the evaluation stage makes, for every domain, with the levels read from
+// a six-vertex patch. The vertex stage declares gl_Position but never writes it.
+GPU_TEST(tessellation, feedback_records_every_domain)
+{
+    // inner 2 leaves one middle point, so every outer segment is one triangle
+    static const struct { const char *layout; GLenum mode; GLuint want; } cases[] = {
+        { "triangles", GL_TRIANGLES, 2 + 3 + 2 },
+        { "quads", GL_TRIANGLES, 2 + 3 + 2 + 2 },
+        { "isolines", GL_LINES, 2 * 3 },
+    };
+    static const GLfloat levels[6] = { 2, 2, 2, 3, 2, 2 };
+    static const char *vs =
+        "#version 450\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "in float a;\n"
+        "out float v;\n"
+        "void main() { v = a; }\n";
+    static const char *tcs =
+        "#version 450\n"
+        "layout(vertices = 1) out;\n"
+        "in gl_PerVertex { vec4 gl_Position; } gl_in[];\n"
+        "in float v[];\n"
+        "void main() {\n"
+        "    gl_TessLevelInner[0] = v[0]; gl_TessLevelInner[1] = v[1];\n"
+        "    gl_TessLevelOuter[0] = v[2]; gl_TessLevelOuter[1] = v[3];\n"
+        "    gl_TessLevelOuter[2] = v[4]; gl_TessLevelOuter[3] = v[5];\n"
+        "}\n";
+    static const char *fs = "#version 450\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n";
+
+    for (unsigned c = 0; c < sizeof cases / sizeof cases[0]; c++)
+    {
+        char tes[512], log[2048];
+        const char *name = "captured";
+        GLuint prog = glCreateProgram(), sh[4], buf, vbo, vao, q, got = 0;
+        const char *src[4] = { vs, tcs, tes, fs };
+        GLenum stage[4] = { GL_VERTEX_SHADER, GL_TESS_CONTROL_SHADER, GL_TESS_EVALUATION_SHADER, GL_FRAGMENT_SHADER };
+        GLint ok = 0;
+
+        snprintf(tes, sizeof tes,
+                 "#version 450\n"
+                 "layout(%s, equal_spacing, ccw) in;\n"
+                 "out vec3 captured;\n"
+                 "void main() { captured = gl_TessCoord; gl_Position = vec4(gl_TessCoord, 1.0); }\n",
+                 cases[c].layout);
+        for (int i = 0; i < 4; i++)
+        {
+            sh[i] = compileOne(stage[i], src[i]);
+            CHECK_MSG(sh[i] != 0, "%s stage %d did not compile", cases[c].layout, i);
+            if (sh[i])
+                glAttachShader(prog, sh[i]);
+        }
+        glBindAttribLocation(prog, 0, "a");
+        glTransformFeedbackVaryings(prog, 1, &name, GL_INTERLEAVED_ATTRIBS);
+        glLinkProgram(prog);
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        CHECK_MSG(ok, "%s did not link: %s", cases[c].layout, log);
+
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glGenBuffers(1, &vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof levels, levels, GL_STATIC_DRAW);
+        glVertexAttribPointer(0, 1, GL_FLOAT, GL_FALSE, 0, 0);
+        glEnableVertexAttribArray(0);
+        glGenBuffers(1, &buf);
+        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buf);
+        glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 4096, NULL, GL_DYNAMIC_READ);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buf);
+        glGenQueries(1, &q);
+
+        glUseProgram(prog);
+        glPatchParameteri(GL_PATCH_VERTICES, 6);
+        glEnable(GL_RASTERIZER_DISCARD);
+        glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, q);
+        glBeginTransformFeedback(cases[c].mode);
+        glDrawArrays(GL_PATCHES, 0, 6);
+        glEndTransformFeedback();
+        glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+        glDisable(GL_RASTERIZER_DISCARD);
+        glGetQueryObjectuiv(q, GL_QUERY_RESULT, &got);
+
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        CHECK_MSG(got == cases[c].want, "%s recorded %u primitives, want %u", cases[c].layout, got, cases[c].want);
+
+        glUseProgram(0);
+        glPatchParameteri(GL_PATCH_VERTICES, 3);
+        glDeleteQueries(1, &q);
+        glDeleteBuffers(1, &buf);
+        glDeleteBuffers(1, &vbo);
+        glDeleteVertexArrays(1, &vao);
+        glDeleteProgram(prog);
+        for (int i = 0; i < 4; i++)
+            glDeleteShader(sh[i]);
+    }
+}
+
+// GL 4.6 7.3.1: a separable program with only an evaluation stage still has
+// that stage's active uniforms
+GPU_TEST(tessellation, a_separate_evaluation_programs_uniform_has_a_location)
+{
+    static const char *tes =
+        "#version 450\n"
+        "layout(triangles, point_mode) in;\n"
+        "in gl_PerVertex { vec4 gl_Position; } gl_in[];\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "uniform float scale;\n"
+        "void main() { gl_Position = gl_in[0].gl_Position * scale; }\n";
+    GLuint p = glCreateShaderProgramv(GL_TESS_EVALUATION_SHADER, 1, &tes);
+    GLint linked = 0;
+
+    glGetProgramiv(p, GL_LINK_STATUS, &linked);
+    CHECK_EQ_INT(linked, GL_TRUE);
+    CHECK_MSG(glGetUniformLocation(p, "scale") >= 0, "scale has no location");
+    glDeleteProgram(p);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// GL 4.6 11.2.2: an edge two patches share, with the same level and corners,
+// gives the same vertices in both. Neighbouring quads here are mirror images,
+// and any bit of difference in a position moves it visibly.
+GPU_TEST(tessellation, quads_sharing_an_edge_leave_no_crack)
+{
+    static const char *vs =
+        "#version 450\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(location = 1) in float k;\n"
+        "out vec2 tp;\nout float tk;\n"
+        "void main() { tp = p; tk = k; }\n";
+    static const char *tcs =
+        "#version 450\n"
+        "layout(vertices = 4) out;\n"
+        "in vec2 tp[];\nin float tk[];\nout vec2 ep[];\n"
+        "void main() {\n"
+        "  ep[gl_InvocationID] = tp[gl_InvocationID];\n"
+        "  gl_TessLevelInner[0] = 5.0; gl_TessLevelInner[1] = 5.0;\n"
+        "  gl_TessLevelOuter[0] = 1.0 + 59.0 * 0.5 * (tk[0] + tk[2]);\n"
+        "  gl_TessLevelOuter[1] = 1.0 + 59.0 * 0.5 * (tk[1] + tk[0]);\n"
+        "  gl_TessLevelOuter[2] = 1.0 + 59.0 * 0.5 * (tk[3] + tk[1]);\n"
+        "  gl_TessLevelOuter[3] = 1.0 + 59.0 * 0.5 * (tk[2] + tk[3]);\n"
+        "}\n";
+    static const char *tes_fmt =
+        "#version 450\n"
+        "layout(quads, %s) in;\n"
+        "in vec2 ep[];\n"
+        "void main() {\n"
+        "  float x = gl_TessCoord.x, y = gl_TessCoord.y;\n"
+        "  vec2 pos = (1.0-x)*(1.0-y)*ep[0] + x*(1.0-y)*ep[1] + (1.0-x)*y*ep[2] + x*y*ep[3];\n"
+        "  uvec2 b = floatBitsToUint(pos);\n"
+        "  pos += float((bitCount(b.x) + bitCount(b.y)) & 1) * 0.04;\n"
+        "  gl_Position = vec4(pos, 0.0, 1.0);\n"
+        "}\n";
+    static const char *fs = "#version 450\nout vec4 o;\nvoid main() { o = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    static const char *spacing[] = { "equal_spacing", "fractional_even_spacing", "fractional_odd_spacing" };
+    float pos[25][2], k[25];
+    GLushort idx[64];
+    int n = 0;
+
+    for (int i = 0; i < 5; i++)
+        for (int j = 0; j < 5; j++)
+        {
+            pos[i * 5 + j][0] = -1.0f + 2.0f * (j + 0.5f) / 5.0f;
+            pos[i * 5 + j][1] = -1.0f + 2.0f * (i + 0.5f) / 5.0f;
+            k[i * 5 + j] = (float)(i * 5 + j) / 24.0f;
+        }
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            for (int m = 0; m < 2; m++)
+                for (int c = 0; c < 2; c++)
+                    idx[n++] = (GLushort)((i + (i + m) % 2) * 5 + j + (j + c) % 2);
+
+    for (int s = 0; s < 3; s++)
+    {
+        char tes[1024], log[512];
+        MGLTestTarget t;
+        GLuint vao, vbo[3], prog;
+        int holes = 0;
+
+        snprintf(tes, sizeof tes, tes_fmt, spacing[s]);
+        prog = linkStages(vs, tcs, tes, fs, log, sizeof log);
+        CHECK_MSG(prog != 0, "%s", log);
+        if (!prog || !mgl_target_create(&t, 128, 128, GL_RGBA8, 0))
+            continue;
+
+        mgl_target_bind(&t);
+        glViewport(0, 0, 128, 128);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glGenBuffers(3, vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo[0]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof pos, pos, GL_STATIC_DRAW);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+        glEnableVertexAttribArray(0);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo[1]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof k, k, GL_STATIC_DRAW);
+        glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 0, 0);
+        glEnableVertexAttribArray(1);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, vbo[2]);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, idx, GL_STATIC_DRAW);
+        glUseProgram(prog);
+        glPatchParameteri(GL_PATCH_VERTICES, 4);
+        glDrawElements(GL_PATCHES, 64, GL_UNSIGNED_SHORT, 0);
+
+        // inside the outer ring of the grid, everything is covered
+        unsigned char *px = mgl_read_rgba8(&t);
+        for (int y = 24; px && y < 104; y++)
+            for (int x = 24; x < 104; x++)
+                if (px[(y * 128 + x) * 4 + 1] == 0)
+                    holes++;
+        free(px);
+        CHECK_MSG(holes == 0, "%s: %d uncovered pixels between patches", spacing[s], holes);
+
+        glUseProgram(0);
+        glDeleteProgram(prog);
+        glDeleteBuffers(3, vbo);
+        glDeleteVertexArrays(1, &vao);
+        mgl_target_destroy(&t);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}

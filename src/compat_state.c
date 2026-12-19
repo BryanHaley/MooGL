@@ -30,6 +30,13 @@
 #include "compat.h"
 #include "moogl_version.h"
 
+#ifndef GL_CLAMP_VERTEX_COLOR
+#define GL_CLAMP_VERTEX_COLOR 0x891A
+#define GL_CLAMP_FRAGMENT_COLOR 0x891B
+#endif
+#define GL_CURRENT_MATRIX_ARB 0x8641
+#define GL_TRANSPOSE_CURRENT_MATRIX_ARB 0x88B7
+
 #ifdef MGL_COMPAT_CONTEXTS
 
 #define C (ctx->compat)
@@ -115,8 +122,17 @@ GLfloat *mglCompatTextureMatrix(GLMContext ctx, GLuint unit)
     return C->texture[unit].s[C->texture[unit].depth].m;
 }
 
+GLfloat *mglCompatProgramMatrix(GLMContext ctx, GLuint i)
+{
+    return C->program_m[i].s[C->program_m[i].depth].m;
+}
+
 static MGLMatrixStack *currentStack(GLMContext ctx)
 {
+    // ARB_vertex_program 2.14.6: GL_MATRIX0_ARB and on
+    if (C->matrix_mode >= 0x88C0 && C->matrix_mode < 0x88C0 + MGL_PROGRAM_MATRICES)
+        return &C->program_m[C->matrix_mode - 0x88C0];
+
     switch (C->matrix_mode)
     {
         case GL_MODELVIEW:  return &C->modelview;
@@ -188,6 +204,12 @@ static void cMatrixMode(GLMContext ctx, GLenum mode)
         case GL_TEXTURE:
             C->matrix_mode = mode;
             return;
+    }
+
+    if (mode >= 0x88C0 && mode < 0x88C0 + MGL_PROGRAM_MATRICES)
+    {
+        C->matrix_mode = mode;
+        return;
     }
 
     ERROR_RETURN(GL_INVALID_ENUM);
@@ -555,9 +577,8 @@ static void cGetLightiv(GLMContext ctx, GLenum light, GLenum pname, GLint *param
         params[i] = (GLint)lroundf(f[i]);
 }
 
-static void materialv(GLMContext ctx, GLenum face, GLenum pname, const GLfloat *p)
+static void storeMaterial(GLMContext ctx, GLenum face, GLenum pname, const GLfloat *p)
 {
-    C->values_serial++;
     int first, last;
 
     switch (face)
@@ -592,6 +613,23 @@ static void materialv(GLMContext ctx, GLenum face, GLenum pname, const GLfloat *
                 ERROR_RETURN(GL_INVALID_ENUM);
         }
     }
+}
+
+static void materialv(GLMContext ctx, GLenum face, GLenum pname, const GLfloat *p)
+{
+    mglCompatDrawSoFar(ctx);
+    C->values_serial++;
+    storeMaterial(ctx, face, pname, p);
+}
+
+// GL 4.6 compatibility 12.2.3: with COLOR_MATERIAL on, the current colour is
+// written into the material it names
+void mglCompatTrackColor(GLMContext ctx)
+{
+    if (!C->color_material)
+        return;
+    C->values_serial++;
+    storeMaterial(ctx, C->color_material_face, C->color_material_mode, STATE(attrib_constant[MGL_ATTR_COLOR].v.f));
 }
 
 static void cMaterialf(GLMContext ctx, GLenum face, GLenum pname, GLfloat param)
@@ -722,10 +760,12 @@ static void cColorMaterial(GLMContext ctx, GLenum face, GLenum mode)
                        mode == GL_SPECULAR || mode == GL_AMBIENT_AND_DIFFUSE, GL_INVALID_ENUM);
     C->color_material_face = face;
     C->color_material_mode = mode;
+    mglCompatTrackColor(ctx);
 }
 
 static void cShadeModel(GLMContext ctx, GLenum mode)
 {
+    NOT_IN_BEGIN();
     ERROR_CHECK_RETURN(mode == GL_FLAT || mode == GL_SMOOTH, GL_INVALID_ENUM);
     C->shade_model = mode;
 }
@@ -806,7 +846,7 @@ static void texEnvv(GLMContext ctx, GLenum target, GLenum pname, const GLfloat *
 
         case GL_TEXTURE_ENV_COLOR:
             for (int i = 0; i < 4; i++)
-                e->color[i] = ints ? intColor((GLint)p[i]) : p[i];
+                e->color[i] = fminf(fmaxf(ints ? intColor((GLint)p[i]) : p[i], 0.0f), 1.0f);
             break;
 
         case GL_COMBINE_RGB:
@@ -1204,14 +1244,28 @@ static void cLineStipple(GLMContext ctx, GLint factor, GLushort pattern)
     C->stipple_pattern = pattern;
 }
 
+static GLubyte reverseBits(GLubyte b)
+{
+    b = (GLubyte)((b & 0xF0) >> 4 | (b & 0x0F) << 4);
+    b = (GLubyte)((b & 0xCC) >> 2 | (b & 0x33) << 2);
+    return (GLubyte)((b & 0xAA) >> 1 | (b & 0x55) << 1);
+}
+
+// kept most significant bit first; UNPACK_LSB_FIRST and PACK_LSB_FIRST flip it
 static void cPolygonStipple(GLMContext ctx, const GLubyte *mask)
 {
     memcpy(C->polygon_stipple_mask, mask, sizeof(C->polygon_stipple_mask));
+    if (STATE(unpack.lsb_first))
+        for (size_t i = 0; i < sizeof(C->polygon_stipple_mask); i++)
+            C->polygon_stipple_mask[i] = reverseBits(C->polygon_stipple_mask[i]);
 }
 
 static void cGetPolygonStipple(GLMContext ctx, GLubyte *mask)
 {
     memcpy(mask, C->polygon_stipple_mask, sizeof(C->polygon_stipple_mask));
+    if (STATE(pack.lsb_first))
+        for (size_t i = 0; i < sizeof(C->polygon_stipple_mask); i++)
+            mask[i] = reverseBits(mask[i]);
 }
 
 static void cPixelZoom(GLMContext ctx, GLfloat x, GLfloat y)
@@ -1249,10 +1303,10 @@ static void cIndexMask(GLMContext ctx, GLuint mask) { (void)ctx; (void)mask; }
 
 static void cClearAccum(GLMContext ctx, GLfloat r, GLfloat g, GLfloat b, GLfloat a)
 {
-    C->accum_clear[0] = r;
-    C->accum_clear[1] = g;
-    C->accum_clear[2] = b;
-    C->accum_clear[3] = a;
+    C->accum_clear[0] = fminf(fmaxf(r, -1.0f), 1.0f);
+    C->accum_clear[1] = fminf(fmaxf(g, -1.0f), 1.0f);
+    C->accum_clear[2] = fminf(fmaxf(b, -1.0f), 1.0f);
+    C->accum_clear[3] = fminf(fmaxf(a, -1.0f), 1.0f);
 }
 
 static void cPointParameterfv(GLMContext ctx, GLenum pname, const GLfloat *params)
@@ -1370,17 +1424,41 @@ static bool isEvaluatorCap(GLenum cap)
            (cap >= GL_MAP2_COLOR_4 && cap <= GL_MAP2_VERTEX_4);
 }
 
+static bool unitCap(GLenum cap)
+{
+    switch (cap)
+    {
+        case GL_TEXTURE_1D: case GL_TEXTURE_2D: case GL_TEXTURE_3D: case GL_TEXTURE_CUBE_MAP:
+        case GL_TEXTURE_RECTANGLE: case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R:
+        case GL_TEXTURE_GEN_Q:
+            return true;
+    }
+    return false;
+}
+
 static bool setLegacyCap(GLMContext ctx, GLenum cap, GLboolean on)
 {
     GLbitfield bit = 0, *bits;
-    GLboolean *flag = legacyCap(ctx, cap, &bit, &bits);
+    GLboolean *flag;
+
+    // GL 4.6 compatibility 16.1: units past MAX_TEXTURE_UNITS have no enables
+    if (unitCap(cap) && activeEnv(ctx) == NULL)
+    {
+        ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
+        return true;
+    }
+
+    flag = legacyCap(ctx, cap, &bit, &bits);
 
     if (flag)
     {
-        // fog and the colour sum are read by mgl_FogMode and mgl_ColorSum
-        if (*flag != on && (cap == GL_FOG || cap == GL_COLOR_SUM))
+        // fog, the colour sum and lighting are read by mgl_FogMode, mgl_ColorSum
+        // and mgl_TwoSideColor
+        if (*flag != on && (cap == GL_FOG || cap == GL_COLOR_SUM || cap == GL_LIGHTING))
             C->enables_serial++;
         *flag = on;
+        if (cap == GL_COLOR_MATERIAL)
+            mglCompatTrackColor(ctx);
         return true;
     }
 
@@ -1403,12 +1481,14 @@ static bool setLegacyCap(GLMContext ctx, GLenum cap, GLboolean on)
 
 static void cEnable(GLMContext ctx, GLenum cap)
 {
+    NOT_IN_BEGIN();
     if (setLegacyCap(ctx, cap, GL_TRUE) || mglCompatArbCap(ctx, cap, 1, NULL))
         return;
 
     if (cap == GL_VERTEX_PROGRAM_TWO_SIDE)
     {
-        C->two_side = GL_TRUE;
+        C->vp_two_side = GL_TRUE;
+        C->enables_serial++;
         return;
     }
 
@@ -1421,12 +1501,14 @@ static void cEnable(GLMContext ctx, GLenum cap)
 
 static void cDisable(GLMContext ctx, GLenum cap)
 {
+    NOT_IN_BEGIN();
     if (setLegacyCap(ctx, cap, GL_FALSE) || mglCompatArbCap(ctx, cap, 0, NULL))
         return;
 
     if (cap == GL_VERTEX_PROGRAM_TWO_SIDE)
     {
-        C->two_side = GL_FALSE;
+        C->vp_two_side = GL_FALSE;
+        C->enables_serial++;
         return;
     }
 
@@ -1452,7 +1534,7 @@ static GLboolean cIsEnabled(GLMContext ctx, GLenum cap)
         return arb;
 
     if (cap == GL_VERTEX_PROGRAM_TWO_SIDE)
-        return C->two_side;
+        return C->vp_two_side;
 
     switch (cap)
     {
@@ -1469,6 +1551,13 @@ static GLboolean cIsEnabled(GLMContext ctx, GLenum cap)
 static int depthOf(MGLMatrixStack *s)
 {
     return s->depth + 1;
+}
+
+int mglCompatCurrentStackDepth(GLMContext ctx)
+{
+    MGLMatrixStack *s = currentStack(ctx);
+
+    return s ? depthOf(s) : 1;
 }
 
 // get.c: what the bound draw framebuffer has, for the legacy *_BITS queries
@@ -1503,6 +1592,11 @@ static int legacyGet(GLMContext ctx, GLenum pname, GLdouble *out)
         case GL_NUM_EXTENSIONS: out[0] = mglCompatNumExtensions(ctx); return 1;
         case GL_UNPACK_CLIENT_STORAGE_APPLE: out[0] = C->client_storage; return 1;
         case GL_MATRIX_MODE: out[0] = C->matrix_mode; return 1;
+        // vertex and fragment colour clamping can't be changed (coverage.md, left out)
+        case GL_CLAMP_VERTEX_COLOR: out[0] = GL_TRUE; return 1;
+        case GL_CLAMP_FRAGMENT_COLOR: out[0] = GL_FIXED_ONLY; return 1;
+        case GL_CURRENT_MATRIX_ARB: m = currentMatrix(ctx); if (!m) return 0; break;
+        case GL_TRANSPOSE_CURRENT_MATRIX_ARB: m = currentMatrix(ctx); if (!m) return 0; transposed = true; break;
         case GL_MODELVIEW_MATRIX: m = mglCompatModelview(ctx); break;
         case GL_PROJECTION_MATRIX: m = mglCompatProjection(ctx); break;
         case GL_TEXTURE_MATRIX: m = mglCompatTextureMatrix(ctx, unit); break;
@@ -1911,6 +2005,8 @@ static void setDefaults(GLMContext ctx)
         initStack(&C->texture[i], MGL_TEXTURE_DEPTH);
         defaultTexEnv(&C->tex[i]);
     }
+    for (int i = 0; i < MGL_PROGRAM_MATRICES; i++)
+        initStack(&C->program_m[i], MGL_PROGRAM_MATRIX_DEPTH);
 
     for (int i = 0; i < MGL_COMPAT_LIGHTS; i++)
         defaultLight(&C->lights[i], i);

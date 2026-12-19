@@ -345,6 +345,122 @@ bool mentions(const char *src, const char *word)
     return false;
 }
 
+// whether a plain variable's declaration carries a location of its own;
+// glslang's location mapping fills in the rest
+bool declaresLocation(const char *src, const std::string &name)
+{
+    size_t n = name.size();
+
+    if (src == nullptr || n == 0)
+        return true;
+
+    for (const char *at = std::strstr(src, name.c_str()); at; at = std::strstr(at + 1, name.c_str()))
+    {
+        if ((at != src && (std::isalnum((unsigned char)at[-1]) || at[-1] == '_')) ||
+            std::isalnum((unsigned char)at[n]) || at[n] == '_')
+            continue;
+
+        const char *stmt = at;
+
+        while (stmt > src && stmt[-1] != ';' && stmt[-1] != '}' && stmt[-1] != '{')
+            stmt--;
+
+        std::string decl(stmt, at);
+
+        if (decl.find("location") != std::string::npos)
+            return true;
+    }
+
+    return false;
+}
+
+bool hasWord(const std::string &text, const char *word)
+{
+    size_t n = std::strlen(word);
+
+    for (size_t at = text.find(word); at != std::string::npos; at = text.find(word, at + 1))
+        if ((at == 0 || !(std::isalnum((unsigned char)text[at - 1]) || text[at - 1] == '_')) &&
+            !(std::isalnum((unsigned char)text[at + n]) || text[at + n] == '_'))
+            return true;
+
+    return false;
+}
+
+// The qualifiers before an "in" or "out" interface block's name, and its
+// member list. False when src does not declare it.
+bool blockDeclaration(const char *src, const std::string &block, bool outputs, std::string *head, std::string *body)
+{
+    size_t n = block.size();
+
+    if (src == nullptr || n == 0)
+        return false;
+
+    for (const char *at = std::strstr(src, block.c_str()); at; at = std::strstr(at + 1, block.c_str()))
+    {
+        if ((at != src && (std::isalnum((unsigned char)at[-1]) || at[-1] == '_')) ||
+            std::isalnum((unsigned char)at[n]) || at[n] == '_')
+            continue;
+
+        const char *open = at + n;
+
+        while (std::isspace((unsigned char)*open))
+            open++;
+
+        const char *close = *open == '{' ? std::strchr(open, '}') : nullptr;
+
+        if (close == nullptr)
+            continue;
+
+        const char *stmt = at;
+
+        while (stmt > src && stmt[-1] != ';' && stmt[-1] != '}' && stmt[-1] != '{')
+            stmt--;
+
+        std::string h(stmt, at);
+
+        if (!hasWord(h, outputs ? "out" : "in"))
+            continue;
+
+        *head = h;
+        *body = std::string(open, close);
+        return true;
+    }
+
+    return false;
+}
+
+// The qualifiers before a plain "in" or "out" variable's name, such as a
+// struct one whose members GL lists. False when src does not declare it.
+bool variableDeclaration(const char *src, const std::string &var, bool outputs, std::string *head)
+{
+    size_t n = var.size();
+
+    if (src == nullptr || n == 0)
+        return false;
+
+    for (const char *at = std::strstr(src, var.c_str()); at; at = std::strstr(at + 1, var.c_str()))
+    {
+        if ((at != src && (std::isalnum((unsigned char)at[-1]) || at[-1] == '_')) ||
+            std::isalnum((unsigned char)at[n]) || at[n] == '_')
+            continue;
+
+        const char *stmt = at;
+
+        while (stmt > src && stmt[-1] != ';' && stmt[-1] != '}' && stmt[-1] != '{')
+            stmt--;
+
+        std::string h(stmt, at);
+
+        if (hasWord(h, outputs ? "out" : "in"))
+        {
+            *head = h;
+            return true;
+        }
+    }
+
+    return false;
+}
+
 // glslang lists every member of the built-in gl_PerVertex block; GL lists the
 // ones the shader writes or reads
 bool unusedBuiltin(const std::string &name, const char *src)
@@ -370,19 +486,8 @@ void addPipe(Kind &kind, glslang::TProgram &prog, bool outputs, int stage, const
         if (internalName(o.name) || type == nullptr || unusedBuiltin(o.name, src))
             continue;
 
+        // GL 4.6 7.3.1.1 names a per-vertex array like any other array
         std::string name = o.name;
-
-        // the per-vertex array of a geometry or tessellation stage is not part
-        // of the name GL reports
-        bool per_vertex = !type->getQualifier().patch &&
-                          ((!outputs && (stage == EShLangTessControl || stage == EShLangTessEvaluation ||
-                                         stage == EShLangGeometry)) ||
-                           (outputs && stage == EShLangTessControl));
-        size_t sub = name.find("[0]");
-
-        if (per_vertex && type->isArray() && sub != std::string::npos &&
-            name.find('.') == std::string::npos)
-            name.erase(sub, 3);
 
         bool added;
         int at = kind.find(name, &added);
@@ -395,13 +500,38 @@ void addPipe(Kind &kind, glslang::TProgram &prog, bool outputs, int stage, const
             r.type = (GLenum)o.glDefineType;
             r.array_size = o.size > 0 ? o.size : 1;
 
-            if (per_vertex && sub != std::string::npos && name.find("[0]") == std::string::npos)
-                r.array_size = 1;
-
             r.location = q.hasLocation() ? (int)q.layoutLocation : -1;
+
+            // GL 4.6 7.3.1: an input or output between stages with no location qualifier has none
+            bool vertex_in = !outputs && stage == EShLangVertex;
+            bool fragment_out = outputs && stage == EShLangFragment;
+
+            if (!vertex_in && !fragment_out && name.find('.') == std::string::npos &&
+                name.compare(0, 3, "gl_") != 0 && !declaresLocation(src, name.substr(0, name.find('['))))
+                r.location = -1;
             r.location_index = q.hasIndex() ? (int)q.layoutIndex : 0;
             r.component = q.hasComponent() ? (int)q.layoutComponent : 0;
             r.per_patch = q.patch ? 1 : 0;
+
+            // a block member takes patch and location from its block's declaration
+            std::string head, body;
+
+            if (name.find('.') != std::string::npos && name.compare(0, 3, "gl_") != 0 &&
+                blockDeclaration(src, name.substr(0, name.find_first_of(".[")), outputs, &head, &body))
+            {
+                if (hasWord(head, "patch"))
+                    r.per_patch = 1;
+                if (!vertex_in && !fragment_out && !hasWord(head, "location") && !hasWord(body, "location"))
+                    r.location = -1;
+            }
+            else if (name.find('.') != std::string::npos && name.compare(0, 3, "gl_") != 0 &&
+                     variableDeclaration(src, name.substr(0, name.find_first_of(".[")), outputs, &head))
+            {
+                if (hasWord(head, "patch"))
+                    r.per_patch = 1;
+                if (!vertex_in && !fragment_out && !hasWord(head, "location"))
+                    r.location = -1;
+            }
             r.xfb_buffer = q.hasXfbBuffer() ? (int)q.layoutXfbBuffer : -1;
             r.xfb_offset = q.hasXfbOffset() ? (int)q.layoutXfbOffset : -1;
         }

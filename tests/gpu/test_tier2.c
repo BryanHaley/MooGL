@@ -809,7 +809,7 @@ GPU_TEST(misc_state, conditional_render_pairs_up)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
 
     glBeginConditionalRender(999123, GL_QUERY_WAIT);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
 
     glBeginConditionalRender(q, GL_QUERY_WAIT);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);

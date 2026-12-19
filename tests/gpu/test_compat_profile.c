@@ -304,10 +304,8 @@ GPU_TEST(compat_profile, core_context_takes_legacy_pixel_formats)
     closeCore(c);
 }
 
-// E.2.2: textures, framebuffers, renderbuffers and indexed buffer bindings
-// take an ungenerated name; glBindBuffer, samplers, vertex arrays, pipelines
-// and transform feedback objects refuse one, as core says.
-GPU_TEST(compat_profile, core_context_binds_some_names_it_never_generated)
+// E.2.2: core binds only generated names
+GPU_TEST(compat_profile, core_context_refuses_names_it_never_generated)
 {
     GLMContext c = openCore();
     const GLuint never = 900;
@@ -317,14 +315,14 @@ GPU_TEST(compat_profile, core_context_binds_some_names_it_never_generated)
         return;
 
     glBindTexture(GL_TEXTURE_2D, never);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
-    CHECK_EQ_INT(glIsTexture(never), GL_TRUE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    CHECK_EQ_INT(glIsTexture(never), GL_FALSE);
     glBindFramebuffer(GL_FRAMEBUFFER, never + 1);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
     glBindRenderbuffer(GL_RENDERBUFFER, never + 2);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, never + 3);
-    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
 
     glBindBuffer(GL_ARRAY_BUFFER, never + 4);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
@@ -1793,12 +1791,41 @@ GPU_TEST(compat_profile, a_uniform_named_sample_keeps_its_name)
     closeCompat(c, &t);
 }
 
-GPU_TEST(compat_profile, glsl_430_without_a_profile_may_use_texture2D)
+// GLSL 4.60 3.3, with MGL_LENIENT_GLSL=0: from 1.50 no profile means core, and from
+// 4.20 core has no texture2D
+GPU_TEST(compat_profile, a_430_shader_with_no_profile_cannot_use_texture2D)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const char *fs =
+        "#version 430\n"
+        "layout (binding = 0) uniform sampler2D Tex;\n"
+        "layout (location = 0) out vec4 colour;\n"
+        "void main() { colour = texture2D(Tex, vec2(0.25, 0.25), 1.0); }\n";
+    GLuint sh;
+    GLint ok = GL_TRUE;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    setenv("MGL_LENIENT_GLSL", "0", 1);
+    sh = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(sh, 1, &fs, NULL);
+    glCompileShader(sh);
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    CHECK(ok == GL_FALSE);
+
+    glDeleteShader(sh);
+    closeCompat(c, &t);
+}
+
+// the default outside the tests: NVIDIA's way, which shaders like Project Zomboid's count on
+GPU_TEST(compat_profile, lenient_glsl_lets_a_430_shader_with_no_profile_use_texture2D)
 {
     MGLTestTarget t;
     unsigned char p[4];
     GLMContext c = openCompat(&t);
-        // like Project Zomboid's blitSimple; its 4.30 features stay
     const char *fs[1] = {
         "#version 430\n"
         "layout (binding = 0) uniform sampler2D Tex;\n"
@@ -1811,9 +1838,11 @@ GPU_TEST(compat_profile, glsl_430_without_a_profile_may_use_texture2D)
     if (!c)
         return;
 
+    setenv("MGL_LENIENT_GLSL", "1", 1);
     tex = checker();
     buf = attribQuad();
     prog = linkUnits(posOnly, fs, 1);
+    setenv("MGL_LENIENT_GLSL", "0", 1);
 
     if (prog)
     {

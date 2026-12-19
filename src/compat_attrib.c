@@ -58,6 +58,7 @@ struct MGLAttribFrame_t {
     AttribConstant attrib_constant[MAX_ATTRIBS];
     GLuint active_texture;
     GLuint tex_names[MGL_COMPAT_UNITS][UNIT_TARGETS];
+    TextureParameter tex_params[MGL_COMPAT_UNITS][UNIT_TARGETS];
 
     GLboolean edge_flag;
     GLfloat raster_pos[4], raster_color[4], raster_secondary[4], raster_tex[4], raster_distance;
@@ -79,7 +80,7 @@ struct MGLAttribFrame_t {
     MGLLight lights[MGL_COMPAT_LIGHTS];
     MGLMaterial material[2];
     GLfloat model_ambient[4];
-    GLboolean local_viewer, two_side;
+    GLboolean local_viewer, two_side, vp_two_side;
     GLenum color_control;
     GLboolean color_material;
     GLenum color_material_face, color_material_mode, shade_model;
@@ -96,6 +97,7 @@ struct MGLAttribFrame_t {
     GLint grid1_n, grid2_n[2];
     GLfloat grid1[2], grid2[4];
     GLenum perspective_hint, point_hint, line_hint, polygon_hint, fog_hint;
+    GLMHints hints;
     GLuint list_base;
     MGLTexEnv tex[MGL_COMPAT_UNITS];
 };
@@ -106,7 +108,7 @@ struct MGLClientFrame_t {
     VertexArray *vao;
     GLuint vao_name;
     VertexArray arrays;
-    GLuint buffer_names[MAX_BINDABLE_BUFFERS];
+    GLuint buffer_names[MAX_ATTRIBS];
     GLuint element_name;
     GLuint array_buffer;
     GLuint client_active;
@@ -140,6 +142,8 @@ static void cPushAttrib(GLMContext ctx, GLbitfield mask)
         {
             Texture *tex = STATE(texture_units[u].textures[unit_targets[t].index]);
             f->tex_names[u][t] = tex ? tex->name : 0;
+            if (tex)
+                f->tex_params[u][t] = tex->params;
         }
 
 #define SAVE(field) memcpy(&f->field, &C->field, sizeof(f->field))
@@ -150,7 +154,7 @@ static void cPushAttrib(GLMContext ctx, GLbitfield mask)
     SAVE(polygon_mode); SAVE(polygon_stipple); SAVE(polygon_stipple_mask);
     SAVE(zoom_x); SAVE(zoom_y); SAVE(pixel_scale); SAVE(pixel_bias); SAVE(map_color);
     SAVE(lighting); SAVE(lights_on); SAVE(lights); SAVE(material); SAVE(model_ambient);
-    SAVE(local_viewer); SAVE(two_side); SAVE(color_control); SAVE(color_material);
+    SAVE(local_viewer); SAVE(two_side); SAVE(vp_two_side); SAVE(color_control); SAVE(color_material);
     SAVE(color_material_face); SAVE(color_material_mode); SAVE(shade_model);
     SAVE(fog); SAVE(fog_mode); SAVE(fog_coord_src); SAVE(fog_color); SAVE(fog_density);
     SAVE(fog_start); SAVE(fog_end); SAVE(fog_index);
@@ -158,6 +162,7 @@ static void cPushAttrib(GLMContext ctx, GLbitfield mask)
     SAVE(color_sum); SAVE(auto_normal); SAVE(map1_on); SAVE(map2_on);
     SAVE(grid1_n); SAVE(grid2_n); SAVE(grid1); SAVE(grid2);
     SAVE(perspective_hint); SAVE(point_hint); SAVE(line_hint); SAVE(polygon_hint); SAVE(fog_hint);
+    f->hints = STATE(hints);
     SAVE(list_base); SAVE(tex);
 #undef SAVE
 
@@ -185,6 +190,30 @@ static void restoreTextures(GLMContext ctx, MGLAttribFrame *f)
         }
     }
 
+    // the bound textures' sampling parameters belong to the texture group
+    for (int u = 0; u < MGL_COMPAT_UNITS; u++)
+        for (int t = 0; t < UNIT_TARGETS; t++)
+        {
+            Texture *tex = STATE(texture_units[u].textures[unit_targets[t].index]);
+            const TextureParameter *s = &f->tex_params[u][t];
+            TextureParameter *d;
+
+            if (tex == NULL || tex->name == 0 || tex->name != f->tex_names[u][t])
+                continue;
+
+            d = &tex->params;
+            memcpy(d->border_color, s->border_color, sizeof(d->border_color));
+            memcpy(d->border_color_i, s->border_color_i, sizeof(d->border_color_i));
+            memcpy(d->border_color_ui, s->border_color_ui, sizeof(d->border_color_ui));
+            d->compare_func = s->compare_func; d->compare_mode = s->compare_mode;
+            d->lod_bias = s->lod_bias; d->min_filter = s->min_filter; d->mag_filter = s->mag_filter;
+            d->min_lod = s->min_lod; d->max_lod = s->max_lod;
+            d->base_level = s->base_level; d->max_level = s->max_level;
+            d->wrap_s = s->wrap_s; d->wrap_t = s->wrap_t; d->wrap_r = s->wrap_r;
+            tex->dirty_bits |= DIRTY_TEXTURE_PARAM;
+            STATE(dirty_bits) |= DIRTY_TEX;
+        }
+
     mglActiveTexture(ctx, GL_TEXTURE0 + f->active_texture);
 }
 
@@ -207,7 +236,7 @@ static void cPopAttrib(GLMContext ctx)
     if (m & GL_CURRENT_BIT)
     {
         memcpy(STATE(attrib_constant), f->attrib_constant, sizeof(f->attrib_constant));
-        STATE(attrib_constant_dirty) = (1u << MAX_ATTRIBS) - 1;
+        STATE(attrib_constant_dirty) = ~0u;
         LOAD(edge_flag); LOAD(raster_pos); LOAD(raster_color); LOAD(raster_secondary); LOAD(raster_tex);
         LOAD(raster_distance); LOAD(raster_valid);
     }
@@ -247,7 +276,7 @@ static void cPopAttrib(GLMContext ctx)
     if (m & GL_LIGHTING_BIT)
     {
         LOAD(lighting); LOAD(lights_on); LOAD(lights); LOAD(material); LOAD(model_ambient);
-        LOAD(local_viewer); LOAD(two_side); LOAD(color_control); LOAD(color_material);
+        LOAD(local_viewer); LOAD(two_side); LOAD(vp_two_side); LOAD(color_control); LOAD(color_material);
         LOAD(color_material_face); LOAD(color_material_mode); LOAD(shade_model);
     }
 
@@ -315,6 +344,7 @@ static void cPopAttrib(GLMContext ctx)
     if (m & GL_HINT_BIT)
     {
         LOAD(perspective_hint); LOAD(point_hint); LOAD(line_hint); LOAD(polygon_hint); LOAD(fog_hint);
+        STATE(hints) = f->hints;
     }
 
     if (m & GL_EVAL_BIT)
@@ -396,7 +426,7 @@ static void cPushClientAttrib(GLMContext ctx, GLbitfield mask)
     if (vao)
     {
         f->arrays = *vao;
-        for (int b = 0; b < MAX_BINDABLE_BUFFERS; b++)
+        for (int b = 0; b < MAX_ATTRIBS; b++)
             f->buffer_names[b] = vao->bindings[b].buffer ? vao->bindings[b].buffer->name : 0;
         f->element_name = vao->element_array.buffer ? vao->element_array.buffer->name : 0;
     }
@@ -439,7 +469,7 @@ static void cPopClientAttrib(GLMContext ctx)
             vao->name = name;
             vao->mtl_data = mtl;
 
-            for (int b = 0; b < MAX_BINDABLE_BUFFERS; b++)
+            for (int b = 0; b < MAX_ATTRIBS; b++)
             {
                 if (f->buffer_names[b])
                     vao->bindings[b].buffer = bufferNamed(ctx, f->buffer_names[b]);
@@ -450,7 +480,8 @@ static void cPopClientAttrib(GLMContext ctx)
             vao->element_array.buffer = bufferNamed(ctx, f->element_name);
             vao->dirty_bits |= DIRTY_VAO | DIRTY_VAO_BUFFER_BASE;
             STATE(vao) = vao;
-            STATE(dirty_bits) |= DIRTY_VAO;
+            STATE(buffers[_ELEMENT_ARRAY_BUFFER]) = vao->element_array.buffer;
+            STATE(dirty_bits) |= DIRTY_VAO | DIRTY_BUFFER;
         }
 
         mglBindBuffer(ctx, GL_ARRAY_BUFFER, bufferNamed(ctx, f->array_buffer) ? f->array_buffer : 0);

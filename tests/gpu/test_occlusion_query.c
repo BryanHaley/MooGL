@@ -262,3 +262,23 @@ GPU_TEST(occlusion_query, a_clear_inside_a_query_adds_no_samples)
     glDeleteBuffers(1, &vbo);
     mgl_target_destroy(&t);
 }
+
+// GL 4.6 4.2.1: one occlusion query at a time, whichever of its three targets
+GPU_TEST(occlusion_query, the_occlusion_targets_share_one_active_query)
+{
+    GLuint q[2];
+
+    glGenQueries(2, q);
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, q[0]);
+    glBeginQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE, q[1]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glBeginQuery(GL_SAMPLES_PASSED, q[1]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+
+    glBeginQuery(GL_SAMPLES_PASSED, q[1]);
+    glEndQuery(GL_SAMPLES_PASSED);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteQueries(2, q);
+}

@@ -49,6 +49,7 @@ static bool capInPipeline(GLenum cap)
         case GL_RASTERIZER_DISCARD:
         case GL_FRAMEBUFFER_SRGB:
         case GL_PROGRAM_POINT_SIZE:
+        case GL_DEPTH_CLAMP:
             return true;
     }
 
@@ -371,14 +372,16 @@ void mglLogicOp(GLMContext ctx, GLenum opcode)
         case GL_AND_INVERTED:
         case GL_OR_REVERSE:
         case GL_OR_INVERTED:
+        case GL_INVERT:
             ctx->state.var.logic_op = opcode;
             break;
 
+        // GL 4.6 17.3.9 says INVALID_VALUE, not INVALID_ENUM
         default:
-            ERROR_RETURN(GL_INVALID_ENUM);
+            ERROR_RETURN(GL_INVALID_VALUE);
     }
 
-    ctx->state.dirty_bits |= DIRTY_RENDER_STATE;
+    ctx->state.dirty_bits |= DIRTY_STATE | DIRTY_RENDER_STATE | DIRTY_ALPHA_STATE;
 }
 
 void mglStencilFunc(GLMContext ctx, GLenum func, GLint ref, GLuint mask)
@@ -686,6 +689,9 @@ void mglDepthRange(GLMContext ctx, GLdouble n, GLdouble f)
     }
 
     ctx->state.dirty_bits |= DIRTY_RENDER_STATE;
+    // the depth clamp range is part of the fragment stage
+    if (ctx->state.caps.depth_clamp)
+        ctx->state.dirty_bits |= DIRTY_STATE;
 }
 
 // GL clamps a viewport's size to GL_MAX_VIEWPORT_DIMS
@@ -694,6 +700,12 @@ static GLfloat viewportSize(GLMContext ctx, GLfloat v)
     GLfloat most = (GLfloat)(ctx->state.var.max_viewport_dims ? ctx->state.var.max_viewport_dims : 16384);
 
     return v > most ? most : v;
+}
+
+// GL 4.6 13.8.1: the origin is clamped to GL_VIEWPORT_BOUNDS_RANGE
+static GLfloat viewportOrigin(GLfloat v)
+{
+    return v < -32768.0f ? -32768.0f : v > 32767.0f ? 32767.0f : v;
 }
 
 void mglViewport(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei height)
@@ -714,8 +726,8 @@ void mglViewport(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei height
     // glViewport sets every viewport at once
     for (int i = 0; i < MAX_VIEWPORTS; i++)
     {
-        ctx->state.viewport[i].x = (GLfloat)x;
-        ctx->state.viewport[i].y = (GLfloat)y;
+        ctx->state.viewport[i].x = viewportOrigin((GLfloat)x);
+        ctx->state.viewport[i].y = viewportOrigin((GLfloat)y);
         ctx->state.viewport[i].w = w;
         ctx->state.viewport[i].h = h;
     }
@@ -745,7 +757,7 @@ int mglCapState(GLMContext ctx, GLenum cap)
         case GL_TEXTURE_3D:
         case GL_TEXTURE_CUBE_MAP:
             return 0;
-        case GL_BLEND: RET_CAP(blend);
+        case GL_BLEND: return ctx->state.caps.use_blend_i ? ctx->state.caps.blend_i[0] != 0 : ctx->state.caps.blend != 0;
         case GL_COLOR_LOGIC_OP: RET_CAP(color_logic_op);
         case GL_CULL_FACE: RET_CAP(cull_face);
         case GL_DEPTH_CLAMP: RET_CAP(depth_clamp);
@@ -903,7 +915,8 @@ void mglBlendEquation(GLMContext ctx, GLenum mode)
             break;
 
         default:
-            ERROR_RETURN(GL_INVALID_ENUM);
+            // KHR_blend_equation_advanced; not for the separate forms
+            ERROR_CHECK_RETURN(mglBlendIsAdvanced(mode), GL_INVALID_ENUM);
     }
 
     bool same = true;
@@ -933,7 +946,8 @@ void mglBlendEquationi(GLMContext ctx, GLuint buf, GLenum mode)
             break;
 
         default:
-            ERROR_RETURN(GL_INVALID_ENUM);
+            // KHR_blend_equation_advanced; not for the separate forms
+            ERROR_CHECK_RETURN(mglBlendIsAdvanced(mode), GL_INVALID_ENUM);
     }
 
     ERROR_CHECK_RETURN(buf >=0 && buf < MAX_COLOR_ATTACHMENTS, GL_INVALID_VALUE);
@@ -1261,6 +1275,7 @@ static GLdouble clampDepth(GLdouble d)
     return d;
 }
 
+
 void mglViewportArrayv(GLMContext ctx, GLuint first, GLsizei count, const GLfloat *v)
 {
     if (viewportRangeOK(ctx, first, count) == false)
@@ -1277,8 +1292,8 @@ void mglViewportArrayv(GLMContext ctx, GLuint first, GLsizei count, const GLfloa
 
     for (GLsizei i = 0; i < count; i++)
     {
-        ctx->state.viewport[first + i].x = v[i * 4 + 0];
-        ctx->state.viewport[first + i].y = v[i * 4 + 1];
+        ctx->state.viewport[first + i].x = viewportOrigin(v[i * 4 + 0]);
+        ctx->state.viewport[first + i].y = viewportOrigin(v[i * 4 + 1]);
         ctx->state.viewport[first + i].w = viewportSize(ctx, v[i * 4 + 2]);
         ctx->state.viewport[first + i].h = viewportSize(ctx, v[i * 4 + 3]);
     }
@@ -1291,8 +1306,8 @@ void mglViewportIndexedf(GLMContext ctx, GLuint index, GLfloat x, GLfloat y, GLf
     ERROR_CHECK_RETURN(index < MAX_VIEWPORTS, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(w >= 0.0f && h >= 0.0f, GL_INVALID_VALUE);
 
-    ctx->state.viewport[index].x = x;
-    ctx->state.viewport[index].y = y;
+    ctx->state.viewport[index].x = viewportOrigin(x);
+    ctx->state.viewport[index].y = viewportOrigin(y);
     ctx->state.viewport[index].w = viewportSize(ctx, w);
     ctx->state.viewport[index].h = viewportSize(ctx, h);
 
@@ -1367,6 +1382,9 @@ void mglDepthRangeArrayv(GLMContext ctx, GLuint first, GLsizei count, const GLdo
     }
 
     ctx->state.dirty_bits |= DIRTY_RENDER_STATE;
+    // the depth clamp range is part of the fragment stage
+    if (ctx->state.caps.depth_clamp)
+        ctx->state.dirty_bits |= DIRTY_STATE;
 }
 
 void mglDepthRangeIndexed(GLMContext ctx, GLuint index, GLdouble n, GLdouble f)
@@ -1377,6 +1395,9 @@ void mglDepthRangeIndexed(GLMContext ctx, GLuint index, GLdouble n, GLdouble f)
     ctx->state.depth_range[index].zfar  = clampDepth(f);
 
     ctx->state.dirty_bits |= DIRTY_RENDER_STATE;
+    // the depth clamp range is part of the fragment stage
+    if (ctx->state.caps.depth_clamp)
+        ctx->state.dirty_bits |= DIRTY_STATE;
 }
 
 /* ---------- tessellation patch parameters ---------- */
@@ -1387,7 +1408,7 @@ void mglDepthRangeIndexed(GLMContext ctx, GLuint index, GLdouble n, GLdouble f)
 void mglPatchParameteri(GLMContext ctx, GLenum pname, GLint value)
 {
     ERROR_CHECK_RETURN(pname == GL_PATCH_VERTICES, GL_INVALID_ENUM);
-    ERROR_CHECK_RETURN(value > 0, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(value > 0 && value <= ctx->state.var.max_patch_vertices, GL_INVALID_VALUE);
 
     ctx->state.var.patch_vertices = value;
 
@@ -1491,7 +1512,10 @@ void mglBeginConditionalRender(GLMContext ctx, GLuint id, GLenum mode)
 
     q = findQuery(ctx, id);
 
-    ERROR_CHECK_RETURN(q, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(q, GL_INVALID_VALUE);
+    ERROR_CHECK_RETURN(q->target == GL_SAMPLES_PASSED || q->target == GL_ANY_SAMPLES_PASSED ||
+                       q->target == GL_ANY_SAMPLES_PASSED_CONSERVATIVE || q->target == GL_TRANSFORM_FEEDBACK_OVERFLOW ||
+                       q->target == GL_TRANSFORM_FEEDBACK_STREAM_OVERFLOW, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(q->active == GL_FALSE, GL_INVALID_OPERATION);
 
     ctx->state.var.conditional_render_query = id;

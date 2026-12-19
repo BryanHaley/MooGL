@@ -25,6 +25,8 @@
 #include "glm_context.h"
 #include "glslang_c_interface.h"
 
+#define MGL_UNIFORM_COMPONENTS (MGL_GL_UNIFORM_LOCATIONS & ~3u)
+
 const glslang_resource_t* glslang_default_resource(void);
 
 // raise a limit to at least what GL 4.6 requires, keeping anything larger
@@ -81,8 +83,9 @@ void mglInitLimits(GLMContext ctx)
     at_least(&v->max_vertex_attrib_bindings, 16);
     at_least(&v->max_vertex_attrib_relative_offset, 2047);
     at_least(&v->max_vertex_attrib_stride, 2048);
-    at_least(&v->max_vertex_uniform_components, 1024);
-    at_least(&v->max_vertex_uniform_vectors, 256);
+    // near NVIDIA's 4096, but no more than there are locations for a float array
+    at_least(&v->max_vertex_uniform_components, MGL_UNIFORM_COMPONENTS);
+    at_least(&v->max_vertex_uniform_vectors, MGL_UNIFORM_COMPONENTS / 4);
     at_least(&v->max_vertex_uniform_blocks, 14);
     at_least(&v->max_vertex_output_components, 128);
     at_least(&v->max_vertex_texture_image_units, 32);
@@ -91,8 +94,8 @@ void mglInitLimits(GLMContext ctx)
     at_least(&v->max_vertex_atomic_counter_buffers, 8);
     at_least(&v->max_vertex_streams, 4);
 
-    at_least(&v->max_fragment_uniform_components, 1024);
-    at_least(&v->max_fragment_uniform_vectors, 256);
+    at_least(&v->max_fragment_uniform_components, MGL_UNIFORM_COMPONENTS);
+    at_least(&v->max_fragment_uniform_vectors, MGL_UNIFORM_COMPONENTS / 4);
     at_least(&v->max_fragment_uniform_blocks, 14);
     at_least(&v->max_fragment_input_components, 128);
     at_least(&v->max_texture_image_units, 32);
@@ -102,7 +105,7 @@ void mglInitLimits(GLMContext ctx)
     at_least(&v->max_draw_buffers, 8);
     at_least(&v->max_dual_source_draw_buffers, 1);
 
-    at_least(&v->max_geometry_uniform_components, 1024);
+    at_least(&v->max_geometry_uniform_components, MGL_UNIFORM_COMPONENTS);
     at_least(&v->max_geometry_uniform_blocks, 14);
     at_least(&v->max_geometry_input_components, 128);
     at_least(&v->max_geometry_output_components, 128);
@@ -123,21 +126,21 @@ void mglInitLimits(GLMContext ctx)
     at_least(&v->max_tess_control_total_output_components, 4096);
     at_least(&v->max_tess_control_texture_image_units, 32);
     at_least(&v->max_tess_control_image_uniforms, 8);
-    at_least(&v->max_tess_control_uniform_components, 1024);
+    at_least(&v->max_tess_control_uniform_components, MGL_UNIFORM_COMPONENTS);
     at_least(&v->max_tess_control_uniform_blocks, 14);
     at_least(&v->max_tess_control_atomic_counters, 8);
     at_least(&v->max_tess_control_atomic_counter_buffers, 8);
     at_least(&v->max_tess_evaluation_input_components, 128);
     at_least(&v->max_tess_evaluation_output_components, 128);
     at_least(&v->max_tess_evaluation_texture_image_units, 32);
-    at_least(&v->max_tess_evaluation_uniform_components, 1024);
+    at_least(&v->max_tess_evaluation_uniform_components, MGL_UNIFORM_COMPONENTS);
     at_least(&v->max_tess_evaluation_uniform_blocks, 14);
     at_least(&v->max_tess_evaluation_atomic_counters, 8);
     // images bind in this stage the same way as in the others
     at_least(&v->max_tess_evaluation_image_uniforms, 8);
     at_least(&v->max_tess_evaluation_atomic_counter_buffers, 8);
 
-    at_least(&v->max_compute_uniform_components, 1024);
+    at_least(&v->max_compute_uniform_components, MGL_UNIFORM_COMPONENTS);
     at_least(&v->max_compute_uniform_blocks, 14);
     at_least(&v->max_compute_texture_image_units, 32);
     at_least(&v->max_compute_image_uniforms, 16);

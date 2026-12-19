@@ -326,7 +326,15 @@ GPU_TEST(geometry_shader, limits_meet_the_floor)
 
 // Records what each gl_in[] slot holds, one point per slot, so a test can
 // read back exactly which vertices the geometry stage was handed.
+static GLuint linkRecorderWith(const char *layout_in, int n_in, const char *read);
+
 static GLuint linkRecorder(const char *layout_in, int n_in)
+{
+    return linkRecorderWith(layout_in, n_in, "gl_in[i].gl_Position.x");
+}
+
+// read is what each emitted vertex records, with i the vertex it is on
+static GLuint linkRecorderWith(const char *layout_in, int n_in, const char *read)
 {
     static const char *vs =
         "#version 430 core\n"
@@ -336,7 +344,7 @@ static GLuint linkRecorder(const char *layout_in, int n_in)
         "#version 430 core\n"
         "out vec4 o;\n"
         "void main() { o = vec4(1.0); }\n";
-    char gs[512], log[2048] = "";
+    char gs[640], log[2048] = "";
     const char *names[] = { "got" };
     GLint ok = 0;
 
@@ -346,8 +354,8 @@ static GLuint linkRecorder(const char *layout_in, int n_in)
              "layout(points, max_vertices = %d) out;\n"
              "out float got;\n"
              "void main() {\n"
-             "    for (int i = 0; i < %d; i++) { got = gl_in[i].gl_Position.x; EmitVertex(); }\n"
-             "}\n", layout_in, n_in, n_in);
+             "    for (int i = 0; i < %d; i++) { got = %s; EmitVertex(); }\n"
+             "}\n", layout_in, n_in, n_in, read);
 
     GLuint prog = glCreateProgram();
     GLuint v = compileOne(GL_VERTEX_SHADER, vs, log, sizeof log);
@@ -450,6 +458,23 @@ GPU_TEST(geometry_shader, indexed_adjacency_reads_the_named_vertices)
             CHECK_MSG(got[k] == (GLfloat)(idx32[k] + 1), "%s index %d recorded vertex %g, want %u",
                       wide ? "32 bit" : "16 bit", k, got[k], idx32[k] + 1);
     }
+
+    glDeleteProgram(prog);
+}
+
+// An index into gl_in can itself use gl_in
+GPU_TEST(geometry_shader, gl_in_index_can_use_gl_in_length)
+{
+    GLuint prog = linkRecorderWith("triangles", 3, "gl_in[gl_in.length() - 1 - i].gl_Position.x");
+    GLfloat got[3] = { 0 };
+
+    if (!prog)
+        return;
+
+    recordDraw(prog, GL_TRIANGLES, 3, NULL, 0, 3, 0, got, 3);
+
+    for (int k = 0; k < 3; k++)
+        CHECK_MSG(got[k] == (GLfloat)(2 - k), "vertex %d recorded %g, want %d", k, got[k], 2 - k);
 
     glDeleteProgram(prog);
 }
@@ -2080,4 +2105,42 @@ GPU_TEST(geometry_shader, a_vertex_stage_of_two_shader_objects_feeds_the_geometr
     glDeleteBuffers(1, &vbo);
     glDeleteProgram(prog);
     mgl_target_destroy(&t);
+}
+
+// GL 4.6 7.6.1: every active uniform outside a block has a location, whichever
+// stage uses it
+GPU_TEST(geometry_shader, an_image_only_the_geometry_stage_uses_has_a_location)
+{
+    static const char *vs = "#version 450\nvoid main() { gl_Position = vec4(0.0); }\n";
+    static const char *gs =
+        "#version 450\n"
+        "layout(points) in;\n"
+        "layout(points, max_vertices = 1) out;\n"
+        "layout(binding = 1, rgba8i) readonly uniform iimageCube target;\n"
+        "void main() { gl_Position = vec4(float(imageSize(target).x)); EmitVertex(); }\n";
+    static const char *fs = "#version 450\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n";
+    char log[1024];
+    GLuint prog = linkVGF(vs, gs, fs, log, sizeof log);
+
+    CHECK_MSG(prog != 0, "did not link: %s", log);
+    if (!prog)
+        return;
+
+    GLint loc = glGetUniformLocation(prog, "target");
+    GLuint index = glGetProgramResourceIndex(prog, GL_UNIFORM, "target");
+    GLenum prop = GL_LOCATION;
+    GLint res_loc = -2;
+
+    glGetProgramResourceiv(prog, GL_UNIFORM, index, 1, &prop, 1, NULL, &res_loc);
+    CHECK_MSG(loc >= 0 && res_loc == loc, "location %d, resource location %d", loc, res_loc);
+    glDeleteProgram(prog);
+
+    // and in a separable program that holds only that stage
+    prog = glCreateShaderProgramv(GL_GEOMETRY_SHADER, 1, &gs);
+    loc = glGetUniformLocation(prog, "target");
+    index = glGetProgramResourceIndex(prog, GL_UNIFORM, "target");
+    res_loc = -2;
+    glGetProgramResourceiv(prog, GL_UNIFORM, index, 1, &prop, 1, NULL, &res_loc);
+    CHECK_MSG(loc >= 0 && res_loc == loc, "separable: location %d, resource location %d", loc, res_loc);
+    glDeleteProgram(prog);
 }

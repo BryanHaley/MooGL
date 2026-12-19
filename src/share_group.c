@@ -51,7 +51,7 @@ static bool vertexArrayHolds(const VertexArray *vao, const Buffer *buf)
     if (vao == NULL)
         return false;
 
-    for (int a = 0; a < MAX_BINDABLE_BUFFERS; a++)
+    for (int a = 0; a < MAX_ATTRIBS; a++)
         if (vao->bindings[a].buffer == buf)
             return true;
 

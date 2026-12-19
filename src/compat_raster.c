@@ -65,6 +65,106 @@ const void *mglBufferCPUData(GLMContext ctx, Buffer *ptr);
 
 // --- the raster position ------------------------------------------------------------
 
+static GLfloat dot3(const GLfloat *a, const GLfloat *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+static void normalize3(GLfloat *v)
+{
+    GLfloat l = sqrtf(dot3(v, v));
+    if (l > 0.0f)
+        for (int i = 0; i < 3; i++)
+            v[i] /= l;
+}
+
+// GL 4.6 compatibility 12.2.1 on the CPU, front face, for the raster
+// position and feedback
+void mglCompatLight(GLMContext ctx, const GLfloat *eye, const GLfloat *obj_normal, GLfloat *color, GLfloat *secondary)
+{
+    const MGLMaterial *m = &C->material[0];
+    GLfloat inv[16], n[3], v[3], col[4], spec[3] = { 0, 0, 0 };
+
+    if (!mglMatInvert(mglCompatModelview(ctx), inv))
+        mglMatIdentity(inv);
+    // the inverse transpose
+    for (int i = 0; i < 3; i++)
+        n[i] = obj_normal[0] * inv[i * 4 + 0] + obj_normal[1] * inv[i * 4 + 1] + obj_normal[2] * inv[i * 4 + 2];
+    if (C->normalize || C->rescale_normal)
+        normalize3(n);
+
+    if (C->local_viewer)
+    {
+        for (int i = 0; i < 3; i++)
+            v[i] = -eye[i];
+        normalize3(v);
+    }
+    else
+    {
+        v[0] = 0; v[1] = 0; v[2] = 1;
+    }
+
+    for (int i = 0; i < 3; i++)
+        col[i] = m->emission[i] + m->ambient[i] * C->model_ambient[i];
+    col[3] = m->diffuse[3];
+
+    for (int l = 0; l < MGL_COMPAT_LIGHTS; l++)
+    {
+        const MGLLight *L = &C->lights[l];
+        GLfloat d[3], att = 1.0f, spot = 1.0f, ndl, h[3];
+
+        if (!((C->lights_on >> l) & 1))
+            continue;
+
+        if (L->position[3] != 0.0f)
+        {
+            GLfloat dist;
+            for (int i = 0; i < 3; i++)
+                d[i] = L->position[i] / L->position[3] - eye[i] / (eye[3] != 0.0f ? eye[3] : 1.0f);
+            dist = sqrtf(dot3(d, d));
+            normalize3(d);
+            att = 1.0f / (L->attenuation[0] + L->attenuation[1] * dist + L->attenuation[2] * dist * dist);
+        }
+        else
+        {
+            memcpy(d, L->position, sizeof(d));
+            normalize3(d);
+        }
+
+        if (L->spot_cutoff != 180.0f)
+        {
+            GLfloat sd[3] = { L->spot_direction[0], L->spot_direction[1], L->spot_direction[2] }, c;
+            normalize3(sd);
+            c = -dot3(d, sd);
+            spot = c >= cosf(L->spot_cutoff * (GLfloat)M_PI / 180.0f) ? powf(fmaxf(c, 0.0f), L->spot_exponent) : 0.0f;
+        }
+
+        ndl = fmaxf(dot3(n, d), 0.0f);
+        for (int i = 0; i < 3; i++)
+            h[i] = d[i] + v[i];
+        normalize3(h);
+
+        for (int i = 0; i < 3; i++)
+        {
+            GLfloat s = ndl > 0.0f ? powf(fmaxf(dot3(n, h), 0.0f), m->shininess) * m->specular[i] * L->specular[i] : 0.0f;
+            col[i] += att * spot * (m->ambient[i] * L->ambient[i] + ndl * m->diffuse[i] * L->diffuse[i]);
+            spec[i] += att * spot * s;
+        }
+    }
+
+    if (C->color_control == GL_SEPARATE_SPECULAR_COLOR)
+    {
+        for (int i = 0; i < 3; i++)
+            secondary[i] = fminf(fmaxf(spec[i], 0.0f), 1.0f);
+        secondary[3] = 0.0f;
+    }
+    else
+    {
+        for (int i = 0; i < 3; i++)
+            col[i] += spec[i];
+        memset(secondary, 0, 4 * sizeof(GLfloat));
+    }
+    for (int i = 0; i < 4; i++)
+        color[i] = fminf(fmaxf(col[i], 0.0f), 1.0f);
+}
+
 void mglCompatRasterPos(GLMContext ctx, GLboolean window, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
     const GLfloat *cur = mglCompatCurrent(ctx, MGL_ATTR_COLOR);
@@ -83,15 +183,16 @@ void mglCompatRasterPos(GLMContext ctx, GLboolean window, GLfloat x, GLfloat y, 
 
     memcpy(C->raster_color, cur, sizeof(C->raster_color));
     memcpy(C->raster_secondary, sec, sizeof(C->raster_secondary));
-    mglMatTransform(mglCompatTextureMatrix(ctx, 0), tc, C->raster_tex);
 
     if (window)
     {
+        // no texture matrix and no lighting for WindowPos
+        memcpy(C->raster_tex, tc, sizeof(C->raster_tex));
         C->raster_pos[0] = x;
         C->raster_pos[1] = y;
         C->raster_pos[2] = (GLfloat)(n + fmin(fmax(z, 0.0), 1.0) * (f - n));
         C->raster_pos[3] = 1.0f;
-        C->raster_distance = 0.0f;
+        C->raster_distance = C->fog_coord_src == GL_FOG_COORD ? mglCompatCurrent(ctx, MGL_ATTR_FOG)[0] : 0.0f;
         C->raster_valid = GL_TRUE;
     }
     else
@@ -99,8 +200,11 @@ void mglCompatRasterPos(GLMContext ctx, GLboolean window, GLfloat x, GLfloat y, 
         GLfloat obj[4] = { x, y, z, w }, eye[4], clip[4];
         ViewportRect *vp = &STATE(viewport[0]);
 
+        mglMatTransform(mglCompatTextureMatrix(ctx, 0), tc, C->raster_tex);
         mglMatTransform(mglCompatModelview(ctx), obj, eye);
         mglMatTransform(mglCompatProjection(ctx), eye, clip);
+        if (C->lighting)
+            mglCompatLight(ctx, eye, mglCompatCurrent(ctx, MGL_ATTR_NORMAL), C->raster_color, C->raster_secondary);
 
         C->raster_valid = fabsf(clip[0]) <= clip[3] && fabsf(clip[1]) <= clip[3] && fabsf(clip[2]) <= clip[3] &&
                           clip[3] > 0.0f;
@@ -116,7 +220,8 @@ void mglCompatRasterPos(GLMContext ctx, GLboolean window, GLfloat x, GLfloat y, 
             C->raster_pos[1] = vp->y + (clip[1] / clip[3] + 1.0f) * vp->h * 0.5f;
             C->raster_pos[2] = (GLfloat)(n + (clip[2] / clip[3] + 1.0) * (f - n) * 0.5);
             C->raster_pos[3] = clip[3];
-            C->raster_distance = fabsf(eye[2]);
+            C->raster_distance = C->fog_coord_src == GL_FOG_COORD ? mglCompatCurrent(ctx, MGL_ATTR_FOG)[0]
+                                                                  : fabsf(eye[2]);
         }
     }
 
@@ -453,6 +558,8 @@ static void pixelMap(GLMContext ctx, GLenum map, GLsizei size, const void *value
             t[i] = index ? (GLfloat)((const GLuint *)src)[i] : (GLfloat)((const GLuint *)src)[i] / 4294967295.0f;
         else
             t[i] = index ? (GLfloat)((const GLushort *)src)[i] : (GLfloat)((const GLushort *)src)[i] / 65535.0f;
+        if (!index)
+            t[i] = fminf(fmaxf(t[i], 0.0f), 1.0f);
     }
     *n = (GLuint)size;
 }
@@ -702,6 +809,10 @@ static void cDrawPixels(GLMContext ctx, GLsizei w, GLsizei h, GLenum format, GLe
 {
     ERROR_CHECK_RETURN(w >= 0 && h >= 0, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(!C->in_begin, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(format != GL_RED_INTEGER && format != GL_GREEN_INTEGER && format != GL_BLUE_INTEGER &&
+                       format != 0x8D97 && format != GL_RG_INTEGER && format != GL_RGB_INTEGER &&
+                       format != GL_RGBA_INTEGER && format != GL_BGR_INTEGER && format != GL_BGRA_INTEGER,
+                       GL_INVALID_OPERATION);
 
     if (!mglCompatRecording(ctx))
     {

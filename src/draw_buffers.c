@@ -224,6 +224,37 @@ static void countDraw(GLMContext ctx, GLenum mode, GLsizei count, GLenum type, c
     mglCountDrawStatistics(ctx, verts, prims, instances);
 }
 
+// The primitives an element draw makes, each restart index ending a run
+GLuint64 mglElementPrimitives(GLMContext ctx, GLenum mode, GLsizei count, GLenum type, const void *indices)
+{
+    Buffer *eb = type && ctx->state.vao ? ctx->state.vao->element_array.buffer : NULL;
+    size_t elem = indexTypeSize(type), at = (size_t)(uintptr_t)indices;
+    uint32_t restart = ctx->state.var.primitive_restart_index;
+    GLuint64 prims = 0, run = 0;
+
+    if (ctx->state.caps.primitive_restart_fixed_index)
+        restart = elem == 1 ? 0xFFu : elem == 2 ? 0xFFFFu : 0xFFFFFFFFu;
+    if (count <= 0 || !(ctx->state.caps.primitive_restart || ctx->state.caps.primitive_restart_fixed_index) ||
+        !eb || !eb->data.buffer_data || !elem || at + (size_t)count * elem > (size_t)eb->size)
+        return count > 0 ? primitivesIn(ctx, mode, (GLuint64)count) : 0;
+
+    const uint8_t *from = (const uint8_t *)eb->data.buffer_data + at;
+
+    for (GLsizei k = 0; k < count; k++)
+    {
+        uint32_t v = elem == 1 ? from[k] : elem == 2 ? ((const uint16_t *)from)[k] : ((const uint32_t *)from)[k];
+
+        if (v == restart)
+        {
+            prims += primitivesIn(ctx, mode, run);
+            run = 0;
+        }
+        else
+            run++;
+    }
+    return prims + primitivesIn(ctx, mode, run);
+}
+
 // The same for each command an indirect draw reads, once anything the GPU
 // was writing into them has landed.
 static void countIndirect(GLMContext ctx, GLenum mode, GLenum type, const void *indirect,
@@ -315,9 +346,9 @@ bool processVAO(GLMContext ctx)
     if (vao->dirty_bits & DIRTY_VAO_BUFFER_BASE)
     {
         // map buffer bindings to vertex array
-        for(int i=0; i<ctx->state.max_vertex_attribs; i++)
+        for(int i=0; i<MAX_ATTRIBS; i++)
         {
-            if (vao->enabled_attribs & (0x1 << i))
+            if (vao->enabled_attribs & (0x1u << i))
             {
                 if (VAO_BINDING(vao, i)->buffer == NULL)
                 {
@@ -337,11 +368,41 @@ bool processVAO(GLMContext ctx)
     return true;
 }
 
+static bool isSrc1Factor(GLenum f)
+{
+    return f == GL_SRC1_COLOR || f == GL_ONE_MINUS_SRC1_COLOR || f == GL_SRC1_ALPHA || f == GL_ONE_MINUS_SRC1_ALPHA;
+}
+
+// GL 4.6 17.3.6.3: a second colour input limits the draw buffers in use
+static bool dualSourceFits(GLMContext ctx)
+{
+    Framebuffer *fbo = ctx->state.framebuffer;
+    bool dual = false;
+
+    if (fbo == NULL)
+        return true;
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+        dual |= isSrc1Factor(ctx->state.var.blend_src_rgb[i]) || isSrc1Factor(ctx->state.var.blend_dst_rgb[i]) ||
+                isSrc1Factor(ctx->state.var.blend_src_alpha[i]) || isSrc1Factor(ctx->state.var.blend_dst_alpha[i]);
+    if (!dual)
+        return true;
+    for (GLsizei i = (GLsizei)ctx->state.var.max_dual_source_draw_buffers; i < fbo->n_draw_buffers; i++)
+        if (fbo->draw_buffers[i] != GL_NONE)
+            return false;
+    return true;
+}
+
 bool validate_vao(GLMContext ctx, bool uses_elements)
 {
     // an incomplete framebuffer is its own error, and it is the one GL keeps
     if (!mglDrawFramebufferComplete(ctx))
         return false;
+
+    if (!dualSourceFits(ctx))
+    {
+        ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
+        return false;
+    }
 
     if (!VAO()) {
         MGL_ERR("MGL Error: validate_vao: VAO is NULL\n");
@@ -391,15 +452,15 @@ bool validate_vao(GLMContext ctx, bool uses_elements)
         enabled_attribs >>= 1;
     } while(enabled_attribs);
 
-    if (uses_elements)
-    {
-        if (!ctx->state.vao->element_array.buffer) {
-            MGL_ERR("MGL Error: validate_vao: element buffer missing\n");
-            return false;
-        }
-    }
+    (void)uses_elements;
 
     return true;
+}
+
+// GL 4.6 10.3.10: with no element buffer the result is undefined, not an error
+static bool noIndices(GLMContext ctx)
+{
+    return ctx->state.vao && !ctx->state.vao->element_array.buffer;
 }
 
 // What a geometry shader's input layout says the draw mode has to be.
@@ -426,6 +487,8 @@ static bool mode_feeds_gs(GLenum gs_in, GLenum mode)
     return true;
 }
 
+bool mglSamplerUnitsClash(GLMContext ctx, Program *p);
+
 bool validate_program(GLMContext ctx, GLenum mode)
 {
     Program *prog = ctx->state.program;
@@ -451,6 +514,12 @@ bool validate_program(GLMContext ctx, GLenum mode)
     }
 
     if (prog->tess_geom_mismatch)
+        return false;
+
+    if (mglSamplerUnitsClash(ctx, prog))
+        return false;
+
+    if (!mglAdvancedBlendDrawOk(ctx, prog))
         return false;
 
     // behind tessellation the geometry stage is fed by the evaluation stage
@@ -543,8 +612,6 @@ void mglDrawArrays(GLMContext ctx, GLenum mode, GLint first, GLsizei count)
         ERROR_RETURN(GL_INVALID_VALUE);
     }
 
-    if (count == 0) { return; }
-
     if(validate_vao(ctx, false) == false)
     {
         MGL_ERR("MGL Error: mglDrawArrays: validate_vao failed\n");
@@ -557,6 +624,10 @@ void mglDrawArrays(GLMContext ctx, GLenum mode, GLint first, GLsizei count)
         ERROR_RETURN(GL_INVALID_OPERATION);
         return;
     }
+
+    // an empty draw still gets its errors
+    if (count == 0)
+        return;
 
     if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
         return;
@@ -578,7 +649,6 @@ void mglDrawElements(GLMContext ctx, GLenum mode, GLsizei count, GLenum type, co
         ERROR_RETURN(GL_INVALID_VALUE);
     }
 
-    if (count == 0) { return; }
 
     if (!check_element_type(type)) { ERROR_RETURN(GL_INVALID_ENUM); return; }
 
@@ -593,7 +663,14 @@ void mglDrawElements(GLMContext ctx, GLenum mode, GLsizei count, GLenum type, co
 
     if (!validate_program(ctx, mode)) { endClientIndices(ctx, staged); ERROR_RETURN(GL_INVALID_OPERATION); return; }
 
-    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
+    // an empty draw still gets its errors
+    if (count == 0)
+    {
+        endClientIndices(ctx, staged);
+        return;
+    }
+
+    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode) || noIndices(ctx))
     {
         endClientIndices(ctx, staged);
         return;
@@ -615,7 +692,6 @@ void mglDrawRangeElements(GLMContext ctx, GLenum mode, GLuint start, GLuint end,
     ERROR_CHECK_RETURN(end >= start, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(count >= 0, GL_INVALID_VALUE);
 
-    if (count == 0) { return; }
 
     if (!check_element_type(type)) { ERROR_RETURN(GL_INVALID_ENUM); return; }
 
@@ -630,7 +706,14 @@ void mglDrawRangeElements(GLMContext ctx, GLenum mode, GLuint start, GLuint end,
 
     if (!validate_program(ctx, mode)) { endClientIndices(ctx, staged); ERROR_RETURN(GL_INVALID_OPERATION); return; }
 
-    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
+    // an empty draw still gets its errors
+    if (count == 0)
+    {
+        endClientIndices(ctx, staged);
+        return;
+    }
+
+    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode) || noIndices(ctx))
     {
         endClientIndices(ctx, staged);
         return;
@@ -661,11 +744,9 @@ void mglDrawArraysInstanced(GLMContext ctx, GLenum mode, GLint first, GLsizei co
         ERROR_RETURN(GL_INVALID_VALUE);
     }
 
-    if (count == 0) { return; }
 
     ERROR_CHECK_RETURN(instancecount >= 0, GL_INVALID_VALUE);
 
-    if (instancecount == 0) { return; }
 
     if(validate_vao(ctx, false) == false)
     {
@@ -674,6 +755,12 @@ void mglDrawArraysInstanced(GLMContext ctx, GLenum mode, GLint first, GLsizei co
     }
 
     if (!validate_program(ctx, mode)) { ERROR_RETURN(GL_INVALID_OPERATION); return; }
+
+    // an empty draw still gets its errors
+    if (count == 0 || instancecount == 0)
+    {
+        return;
+    }
 
     if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
         return;
@@ -691,13 +778,11 @@ void mglDrawElementsInstanced(GLMContext ctx, GLenum mode, GLsizei count, GLenum
 
     ERROR_CHECK_RETURN(count >= 0, GL_INVALID_VALUE);
 
-    if (count == 0) { return; }
 
     if (!check_element_type(type)) { ERROR_RETURN(GL_INVALID_ENUM); return; }
 
     ERROR_CHECK_RETURN(instancecount >= 0, GL_INVALID_VALUE);
 
-    if (instancecount == 0) { return; }
 
     bool staged = beginClientIndices(ctx, count, type, &indices);
 
@@ -710,7 +795,14 @@ void mglDrawElementsInstanced(GLMContext ctx, GLenum mode, GLsizei count, GLenum
 
     if (!validate_program(ctx, mode)) { endClientIndices(ctx, staged); ERROR_RETURN(GL_INVALID_OPERATION); return; }
 
-    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
+    // an empty draw still gets its errors
+    if (count == 0 || instancecount == 0)
+    {
+        endClientIndices(ctx, staged);
+        return;
+    }
+
+    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode) || noIndices(ctx))
     {
         endClientIndices(ctx, staged);
         return;
@@ -730,7 +822,6 @@ void mglDrawElementsBaseVertex(GLMContext ctx, GLenum mode, GLsizei count, GLenu
     ERROR_CHECK_RETURN(check_draw_modes(mode), GL_INVALID_ENUM);
 
     ERROR_CHECK_RETURN(count >= 0, GL_INVALID_VALUE);
-    if (count == 0) return;
 
     ERROR_CHECK_RETURN(check_element_type(type), GL_INVALID_ENUM);
 
@@ -744,7 +835,14 @@ void mglDrawElementsBaseVertex(GLMContext ctx, GLenum mode, GLsizei count, GLenu
 
     if (!validate_program(ctx, mode)) { endClientIndices(ctx, staged); ERROR_RETURN(GL_INVALID_OPERATION); }
 
-    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
+    // an empty draw still gets its errors
+    if (count == 0)
+    {
+        endClientIndices(ctx, staged);
+        return;
+    }
+
+    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode) || noIndices(ctx))
     {
         endClientIndices(ctx, staged);
         return;
@@ -769,7 +867,6 @@ void mglDrawRangeElementsBaseVertex(GLMContext ctx, GLenum mode, GLuint start, G
 
     ERROR_CHECK_RETURN(end >= start, GL_INVALID_VALUE);
 
-    if (count == 0) { return; }
 
     bool staged = beginClientIndices(ctx, count, type, &indices);
 
@@ -781,7 +878,14 @@ void mglDrawRangeElementsBaseVertex(GLMContext ctx, GLenum mode, GLuint start, G
 
     if (!validate_program(ctx, mode)) { endClientIndices(ctx, staged); ERROR_RETURN(GL_INVALID_OPERATION); }
 
-    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
+    // an empty draw still gets its errors
+    if (count == 0)
+    {
+        endClientIndices(ctx, staged);
+        return;
+    }
+
+    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode) || noIndices(ctx))
     {
         endClientIndices(ctx, staged);
         return;
@@ -806,7 +910,6 @@ void mglDrawElementsInstancedBaseVertex(GLMContext ctx, GLenum mode, GLsizei cou
 
     ERROR_CHECK_RETURN(instancecount >= 0, GL_INVALID_VALUE);
 
-    if (count == 0 || instancecount == 0) { return; }
 
     bool staged = beginClientIndices(ctx, count, type, &indices);
 
@@ -818,7 +921,14 @@ void mglDrawElementsInstancedBaseVertex(GLMContext ctx, GLenum mode, GLsizei cou
 
     if (!validate_program(ctx, mode)) { endClientIndices(ctx, staged); ERROR_RETURN(GL_INVALID_OPERATION); }
 
-    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
+    // an empty draw still gets its errors
+    if (count == 0 || instancecount == 0)
+    {
+        endClientIndices(ctx, staged);
+        return;
+    }
+
+    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode) || noIndices(ctx))
     {
         endClientIndices(ctx, staged);
         return;
@@ -886,12 +996,15 @@ void mglDrawElementsIndirect(GLMContext ctx, GLenum mode, GLenum type, const voi
         ERROR_RETURN(GL_INVALID_OPERATION);
     }
 
+    // unlike the direct forms, these name the missing element buffer an error (10.4)
+    ERROR_CHECK_RETURN(!noIndices(ctx), GL_INVALID_OPERATION);
+
     ERROR_CHECK_RETURN(validate_program(ctx, mode), GL_INVALID_OPERATION);
 
     GLenum err = indirect_error(ctx, indirect, 1, 0, 5 * sizeof(GLuint));
     ERROR_CHECK_RETURN(err == GL_NO_ERROR, err);
 
-    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
+    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode) || noIndices(ctx))
         return;
 
     ctx->state.draw_indexed = GL_TRUE;
@@ -911,7 +1024,6 @@ void mglDrawArraysInstancedBaseInstance(GLMContext ctx, GLenum mode, GLint first
 
     ERROR_CHECK_RETURN(check_draw_modes(mode), GL_INVALID_ENUM);
 
-    if (count == 0 || instancecount == 0) { return; }
 
     if(validate_vao(ctx, false) == false)
     {
@@ -919,6 +1031,12 @@ void mglDrawArraysInstancedBaseInstance(GLMContext ctx, GLenum mode, GLint first
     }
 
     ERROR_CHECK_RETURN(validate_program(ctx, mode), GL_INVALID_OPERATION);
+
+    // an empty draw still gets its errors
+    if (count == 0 || instancecount == 0)
+    {
+        return;
+    }
 
     if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
         return;
@@ -940,7 +1058,6 @@ void mglDrawElementsInstancedBaseInstance(GLMContext ctx, GLenum mode, GLsizei c
 
     ERROR_CHECK_RETURN(check_element_type(type), GL_INVALID_ENUM);
 
-    if (count == 0 || instancecount == 0) { return; }
 
     bool staged = beginClientIndices(ctx, count, type, &indices);
 
@@ -952,7 +1069,14 @@ void mglDrawElementsInstancedBaseInstance(GLMContext ctx, GLenum mode, GLsizei c
 
     if (!validate_program(ctx, mode)) { endClientIndices(ctx, staged); ERROR_RETURN(GL_INVALID_OPERATION); }
 
-    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
+    // an empty draw still gets its errors
+    if (count == 0 || instancecount == 0)
+    {
+        endClientIndices(ctx, staged);
+        return;
+    }
+
+    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode) || noIndices(ctx))
     {
         endClientIndices(ctx, staged);
         return;
@@ -977,7 +1101,6 @@ void mglDrawElementsInstancedBaseVertexBaseInstance(GLMContext ctx, GLenum mode,
 
     ERROR_CHECK_RETURN(check_element_type(type), GL_INVALID_ENUM);
 
-    if (count == 0 || instancecount == 0) { return; }
 
     bool staged = beginClientIndices(ctx, count, type, &indices);
 
@@ -989,7 +1112,14 @@ void mglDrawElementsInstancedBaseVertexBaseInstance(GLMContext ctx, GLenum mode,
 
     if (!validate_program(ctx, mode)) { endClientIndices(ctx, staged); ERROR_RETURN(GL_INVALID_OPERATION); }
 
-    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
+    // an empty draw still gets its errors
+    if (count == 0 || instancecount == 0)
+    {
+        endClientIndices(ctx, staged);
+        return;
+    }
+
+    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode) || noIndices(ctx))
     {
         endClientIndices(ctx, staged);
         return;
@@ -1068,7 +1198,7 @@ void mglMultiDrawElements(GLMContext ctx, GLenum mode, const GLsizei *count, GLe
 
     ERROR_CHECK_RETURN(validate_program(ctx, mode), GL_INVALID_OPERATION);
 
-    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
+    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode) || noIndices(ctx))
         return;
 
     ctx->state.draw_indexed = GL_TRUE;
@@ -1101,7 +1231,7 @@ void mglMultiDrawElementsBaseVertex(GLMContext ctx, GLenum mode, const GLsizei *
 
     ERROR_CHECK_RETURN(validate_program(ctx, mode), GL_INVALID_OPERATION);
 
-    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
+    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode) || noIndices(ctx))
         return;
 
     ctx->state.draw_indexed = GL_TRUE;
@@ -1160,12 +1290,15 @@ void mglMultiDrawElementsIndirect(GLMContext ctx, GLenum mode, GLenum type, cons
         ERROR_RETURN(GL_INVALID_OPERATION);
     }
 
+    // unlike the direct forms, these name the missing element buffer an error (10.4)
+    ERROR_CHECK_RETURN(!noIndices(ctx), GL_INVALID_OPERATION);
+
     ERROR_CHECK_RETURN(validate_program(ctx, mode), GL_INVALID_OPERATION);
 
     GLenum err = indirect_error(ctx, indirect, drawcount, stride, 5 * sizeof(GLuint));
     ERROR_CHECK_RETURN(err == GL_NO_ERROR, err);
 
-    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode))
+    if (mglConditionalRenderSkips(ctx) || cullsEverything(ctx, mode) || noIndices(ctx))
         return;
 
     ctx->state.draw_indexed = GL_TRUE;

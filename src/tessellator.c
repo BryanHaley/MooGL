@@ -111,12 +111,13 @@ static int subdivide(float level, int spacing, float *t)
     float full = even ? 1.0f / (float)n : 1.0f / f;
     float part = even ? full : (1.0f - (float)(n - 2) * full) * 0.5f;
 
+    // on a 2^-23 grid, so 1 - t is exact in float and a shader's 1 - x lands
+    // on the mirrored cut
     for (int i = 0; i <= n / 2; i++)
     {
-        if (even)
-            t[i] = (float)i / (float)n;
-        else
-            t[i] = i == 0 ? 0.0f : part + (float)(i - 1) * full;
+        float c = even ? (float)i / (float)n : i == 0 ? 0.0f : part + (float)(i - 1) * full;
+
+        t[i] = ldexpf(rintf(ldexpf(c, 23)), -23);
     }
 
     for (int i = n / 2 + 1; i <= n; i++)
@@ -161,6 +162,8 @@ static void stitch(Out *o, const int *a, const float *pa, int m, const int *b, c
 
 #define SIDE_MAX (MGL_TES_MAX_LEVEL + 2)
 
+static int widenInner(float *level, int spacing, float *t);
+
 static void tessTriangles(Out *o, int spacing, const float *outer, const float *inner)
 {
     float t_in[SIDE_MAX], t_out[3][SIDE_MAX];
@@ -180,7 +183,11 @@ static void tessTriangles(Out *o, int spacing, const float *outer, const float *
     }
 
     if (n_in == 1)
-        n_in = subdivide(innerAtLeastTwo(inner[0], spacing), spacing, t_in);
+    {
+        float level = inner[0];
+
+        n_in = widenInner(&level, spacing, t_in);
+    }
 
     // corners P=(0,0,1), Q=(0,1,0), R=(1,0,0); outer[0] runs P->Q (u=0),
     // outer[2] Q->R (w=0), outer[1] R->P (v=0)

@@ -40,18 +40,20 @@ BIN_DIR = os.path.join(CTS, 'build/external/openglcts/modules')
 MUSTPASS = os.path.join(CTS, 'external/openglcts/data/gl_cts/data/mustpass/gl')
 EXCLUDE = os.path.join(ROOT, 'tests/conformance/cts-exclude.txt')
 
-# Khronos's first configuration for each list, always on an FBO surface
+# Khronos's first configuration for each list. The KHR lists run on an FBO
+# surface; the dEQP lists don't name one, and their default framebuffer
+# queries need the context's own.
 FBO_64 = ['--deqp-surface-type=fbo', '--deqp-gl-config-name=rgba8888d24s8',
           '--deqp-surface-width=64', '--deqp-surface-height=64', '--deqp-base-seed=1']
-FBO_256_MS0 = ['--deqp-surface-type=fbo', '--deqp-gl-config-name=rgba8888d24s8ms0',
-               '--deqp-surface-width=256', '--deqp-surface-height=256']
+DEQP_256_MS0 = ['--deqp-gl-config-name=rgba8888d24s8ms0', '--deqp-surface-width=256',
+                '--deqp-surface-height=256']
 
 SUITES = {
     'KHR-GL46':        {'pattern': 'KHR-GL46.*', 'args': FBO_64},
     'KHR-GL42-COMPAT': {'pattern': 'KHR-GL42-COMPAT.*', 'args': FBO_64},
     'KHR-Single-GL46': {'pattern': 'KHR-Single-GL46.*', 'args': FBO_64},
-    'dEQP-GL45-ES3':   {'list': 'aosp_mustpass/main/gl45-es3-main.txt', 'args': FBO_256_MS0},
-    'dEQP-GL45-ES31':  {'list': 'aosp_mustpass/main/gl45-es31-main.txt', 'args': FBO_256_MS0},
+    'dEQP-GL45-ES3':   {'list': 'aosp_mustpass/main/gl45-es3-main.txt', 'args': DEQP_256_MS0},
+    'dEQP-GL45-ES31':  {'list': 'aosp_mustpass/main/gl45-es31-main.txt', 'args': DEQP_256_MS0},
 }
 
 FINAL = re.compile(r'<Result StatusCode="([^"]+)"')
@@ -74,6 +76,8 @@ def excluded(name, rules):
 def glcts_env(lib):
     env = dict(os.environ)
     env['MGL_LIBRARY_PATH'] = lib
+    # the conformance tests want GLSL as the spec has it
+    env['MGL_LENIENT_GLSL'] = '0'
     return env
 
 

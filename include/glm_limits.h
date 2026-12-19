@@ -22,7 +22,14 @@
 #define glm_limits_h
 
 
+// The 16 generic attributes, and in a compatibility build the old fixed
+// attributes at the top of Metal's 31 (mgl_compat.h). The slots from 16 up
+// also hold the second halves of dvec3 and dvec4 inputs.
+#if defined(MGL_COMPAT_PROFILE) && defined(MGL_GL_CORE)
+#define MAX_ATTRIBS 31
+#else
 #define MAX_ATTRIBS 16
+#endif
 #define MAX_VIEWPORTS 16
 #define MAX_MAPPED_BUFFERS 160
 #define MAX_COLOR_ATTACHMENTS 8

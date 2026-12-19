@@ -22,6 +22,7 @@
  * 7.6 (buffer variable layout), not from what the driver does.
  */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1844,4 +1845,34 @@ GPU_TEST(ssbo, a_dispatch_with_an_unbound_storage_block_still_runs)
         CHECK_MSG(got[i] == 7, "invocation %d wrote %u, want 7", i, got[i]);
     glDeleteBuffers(1, &out);
     glDeleteProgram(prog);
+}
+
+// GLSL 4.60 4.3.9: a block in two stages has the same member types, so a
+// runtime-sized last member only matches another runtime-sized one
+GPU_TEST(ssbo, a_runtime_sized_member_matches_only_another)
+{
+    static const char *vs =
+        "#version 430 core\n"
+        "layout(std430, binding = 0) buffer B { int data; float tail[]; } b;\n"
+        "void main() { gl_Position = vec4(b.tail[0]); }\n";
+    static const char *fs_fmt =
+        "#version 430 core\n"
+        "layout(std430, binding = 0) buffer B { int data; float tail[%s]; } b;\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(b.tail[3]); }\n";
+    const char *sizes[2] = { "", "5" };
+
+    for (int i = 0; i < 2; i++)
+    {
+        char fs[512], log[1024] = "";
+
+        snprintf(fs, sizeof fs, fs_fmt, sizes[i]);
+
+        GLuint prog = mgl_build_program(vs, fs, log, sizeof log);
+
+        CHECK_MSG((prog != 0) == (i == 0), "tail[%s] %s", sizes[i], prog ? "linked" : "did not link");
+        if (prog)
+            glDeleteProgram(prog);
+    }
+    mgl_drain_errors();
 }

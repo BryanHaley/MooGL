@@ -170,6 +170,15 @@ GPU_TEST(texture_query, get_tex_parameter_I_forms)
     glGetTexParameterIuiv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &uv);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
+    // a float parameter read as an integer rounds to the nearest (GL 4.6 2.2.2)
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_LOD, -74.6f);
+    glGetTexParameterIiv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LOD, &iv);
+    CHECK_EQ_INT(iv, -75);
+    glGetTextureParameterIiv(tex, GL_TEXTURE_MAX_LOD, &iv);
+    CHECK_EQ_INT(iv, -75);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
     glDeleteTextures(1, &tex);
 }
 

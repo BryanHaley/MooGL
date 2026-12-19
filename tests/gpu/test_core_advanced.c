@@ -1073,6 +1073,31 @@ GPU_TEST(core_advanced, debug_callback_reports_an_api_error_synchronously)
     mgl_drain_errors();
 }
 
+// GL 4.6 20.2: every error raises a debug message, the transform feedback
+// binding's included
+GPU_TEST(core_advanced, a_transform_feedback_binding_error_reaches_the_debug_callback)
+{
+    DebugLog log;
+    GLuint tf;
+
+    memset(&log, 0, sizeof log);
+    glGenTransformFeedbacks(1, &tf);
+    glEnable(GL_DEBUG_OUTPUT);
+    glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+    glDebugMessageControl(GL_DONT_CARE, GL_DONT_CARE, GL_DONT_CARE, 0, NULL, GL_TRUE);
+    glDebugMessageCallback(recordDebug, &log);
+
+    glBindTransformFeedback(0x1234, tf);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_ENUM);
+    CHECK_EQ_INT(log.calls, 1);
+
+    glDebugMessageCallback(NULL, NULL);
+    glDisable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+    glDisable(GL_DEBUG_OUTPUT);
+    glDeleteTransformFeedbacks(1, &tf);
+    mgl_drain_errors();
+}
+
 /* ---------- shading ---------- */
 
 static const char *LIGHT_VS =

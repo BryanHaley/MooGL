@@ -236,6 +236,8 @@ GLsizei mglFramebufferSamples(Framebuffer *fbo);
 
 GLuint mglWindowSampleCount(GLMContext ctx);
 
+bool mglCubeComplete(Texture *tex);
+
 GLsizei mglDrawFramebufferSamples(GLMContext ctx)
 {
     if (ctx->state.framebuffer == NULL)
@@ -260,7 +262,7 @@ GLsizei mglFramebufferSamples(Framebuffer *fbo)
                 ? fbo->color_attachments[i].buf.rbo->tex
                 : fbo->color_attachments[i].buf.tex;
 
-        if (tex && tex->samples > 1)
+        if (tex && tex->samples > 0)
             return tex->samples;
     }
 
@@ -269,7 +271,7 @@ GLsizei mglFramebufferSamples(Framebuffer *fbo)
         tex = fbo->depth.textarget == GL_RENDERBUFFER
                 ? fbo->depth.buf.rbo->tex : fbo->depth.buf.tex;
 
-        if (tex && tex->samples > 1)
+        if (tex && tex->samples > 0)
             return tex->samples;
     }
 
@@ -278,7 +280,7 @@ GLsizei mglFramebufferSamples(Framebuffer *fbo)
         tex = fbo->stencil.textarget == GL_RENDERBUFFER
                 ? fbo->stencil.buf.rbo->tex : fbo->stencil.buf.tex;
 
-        if (tex && tex->samples > 1)
+        if (tex && tex->samples > 0)
             return tex->samples;
     }
 
@@ -334,6 +336,12 @@ void mglBindFramebuffer(GLMContext ctx, GLenum target, GLuint framebuffer)
 
     if(framebuffer)
     {
+        // only a name glGenFramebuffers gave
+        ERROR_CHECK_RETURN(isFramebuffer(ctx, framebuffer) ||
+                           (framebuffer < STATE(framebuffer_table.current_name) &&
+                            !isFreeName(&STATE(framebuffer_table), framebuffer)),
+                           GL_INVALID_OPERATION);
+
         ptr = getFramebuffer(ctx, framebuffer);
         MGL_INFO("MGL: glBindFramebuffer target=%x fbo=%u ptr=%p\n", target, framebuffer, ptr);
 
@@ -501,6 +509,10 @@ static bool attachmentComplete(const FBOAttachment *a, GLenum point)
     if (point == GL_STENCIL_ATTACHMENT)
         return fd->kind == MGL_FMT_STENCIL || fd->kind == MGL_FMT_DEPTH_STENCIL;
 
+    // GL 4.6 table 8.12: the one colour format that is not colour-renderable
+    if (tex->internalformat == GL_RGB9_E5)
+        return false;
+
     // Anything uncompressed and colour that Metal can hold renders here. The
     // spec's required list is a floor, and refusing a format MGL does draw to
     // would break programs that work today.
@@ -582,8 +594,20 @@ GLenum  mglCheckFramebufferStatus(GLMContext ctx, GLenum target)
         if (tex->es_unsized_depth)
             return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
 
-        if (all[i]->textarget == GL_RENDERBUFFER || tex->immutable_storage ||
-            all[i]->level == (GLint)tex->params.base_level)
+    }
+#endif
+
+    // GL 4.6 9.4.1: a mutable texture's level lies in [base, q] and past the
+    // base the texture is mipmap complete; a layered cube is cube complete
+    for (int i = 0; i < n; i++)
+    {
+        Texture *tex = attachmentImage(all[i]);
+
+        if (all[i]->textarget == GL_RENDERBUFFER || tex == NULL)
+            continue;
+        if (all[i]->layered && tex->target == GL_TEXTURE_CUBE_MAP && !mglCubeComplete(tex))
+            return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+        if (tex->immutable_storage || tex->view_of || all[i]->level == tex->params.base_level)
             continue;
 
         TextureParameter mip = tex->params;
@@ -591,11 +615,10 @@ GLenum  mglCheckFramebufferStatus(GLMContext ctx, GLenum target)
         mip.min_filter = GL_NEAREST_MIPMAP_NEAREST;
         mip.mag_filter = GL_NEAREST;
 
-        if (all[i]->level < (GLint)tex->params.base_level || all[i]->level > (GLint)tex->params.max_level ||
+        if (all[i]->level < tex->params.base_level || all[i]->level > tex->params.max_level ||
             !mglTextureSamplingComplete(tex, &mip))
             return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
     }
-#endif
 
     // every image has to report the same sample count
     for (int i = 1; i < n; i++)
@@ -694,6 +717,12 @@ void mglBindRenderbuffer(GLMContext ctx, GLenum target, GLuint renderbuffer)
 
     if (renderbuffer)
     {
+        // only a name glGenRenderbuffers gave
+        ERROR_CHECK_RETURN(isRenderBuffer(ctx, renderbuffer) ||
+                           (renderbuffer < SHARED(renderbuffer_table.current_name) &&
+                            !isFreeName(&SHARED(renderbuffer_table), renderbuffer)),
+                           GL_INVALID_OPERATION);
+
         ptr = getRenderbuffer(ctx, renderbuffer);
 
         ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
@@ -884,7 +913,8 @@ static void renderbufferStorage(GLMContext ctx, Renderbuffer *rbo, GLsizei sampl
                       (fd->color_renderable || fd->kind == MGL_FMT_DEPTH ||
                        fd->kind == MGL_FMT_STENCIL || fd->kind == MGL_FMT_DEPTH_STENCIL);
 
-    ERROR_CHECK_RETURN(renderable, GL_INVALID_ENUM);
+    // EXT_texture_shared_exponent takes it, though no framebuffer can use it
+    ERROR_CHECK_RETURN(renderable || internalformat == GL_RGB9_E5, GL_INVALID_ENUM);
     ERROR_CHECK_RETURN(width >= 0 && height >= 0, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(samples >= 0, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(width <= (GLsizei)STATE(var.max_renderbuffer_size), GL_INVALID_VALUE);
@@ -910,7 +940,7 @@ static void renderbufferStorage(GLMContext ctx, Renderbuffer *rbo, GLsizei sampl
     createTextureLevel(ctx, tex, 0, 0, false, internalformat, width, height, 1, 0, 0, NULL, false);
 
     tex->access = GL_READ_WRITE;
-    tex->is_render_target = true;
+    tex->is_render_target = renderable;
     // one sample is a plain image: Metal has no one-sample multisample texture
     tex->samples = samples == 1 ? 1 : mglRoundSamples(samples);
 
@@ -1119,6 +1149,8 @@ void framebufferTexture(GLMContext ctx, GLenum target, GLenum attachment_type, G
 #ifdef MGL_OGL_ES
         ERROR_CHECK_RETURN(tex || !ctx->es, GL_INVALID_OPERATION);
 #endif
+        // GL 4.6 9.2.8: INVALID_VALUE for FramebufferTexture; the ND forms
+        // check first and give INVALID_OPERATION
         ERROR_CHECK_RETURN(tex, GL_INVALID_VALUE);
 
         // a buffer texture is not an image a framebuffer can hold
@@ -1152,7 +1184,7 @@ void framebufferTexture(GLMContext ctx, GLenum target, GLenum attachment_type, G
                     }
                 }
 
-                STATE(error) = GL_INVALID_OPERATION;
+                ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
                 return;
 
                 break;
@@ -1160,7 +1192,7 @@ void framebufferTexture(GLMContext ctx, GLenum target, GLenum attachment_type, G
 
         if (level < 0)
         {
-            STATE(error) = GL_INVALID_VALUE;
+            ctx->error_func(ctx, __FUNCTION__, GL_INVALID_VALUE);
             return;
         }
 
@@ -1173,14 +1205,14 @@ void framebufferTexture(GLMContext ctx, GLenum target, GLenum attachment_type, G
 
             if (biggest && level > ilog2(biggest))
             {
-                STATE(error) = GL_INVALID_VALUE;
+                ctx->error_func(ctx, __FUNCTION__, GL_INVALID_VALUE);
                 return;
             }
 
             // GL 4.6 9.2.8: an immutable texture has exactly the levels it was given
             if (tex->immutable_storage && level >= (GLint)tex->mipmap_levels)
             {
-                STATE(error) = GL_INVALID_VALUE;
+                ctx->error_func(ctx, __FUNCTION__, GL_INVALID_VALUE);
                 return;
             }
         }
@@ -1193,7 +1225,7 @@ void framebufferTexture(GLMContext ctx, GLenum target, GLenum attachment_type, G
                 case GL_TEXTURE_RECTANGLE:
                 case GL_TEXTURE_2D_MULTISAMPLE:
                 case GL_TEXTURE_2D_MULTISAMPLE_ARRAY:
-                    STATE(error) = GL_INVALID_VALUE;
+                    ctx->error_func(ctx, __FUNCTION__, GL_INVALID_VALUE);
                     return;
 
                 // if textarget is GL_TEXTURE_3D, then level must be greater than or equal to zero and less than or equal to $log_2$ of the value of GL_MAX_3D_TEXTURE_SIZE.
@@ -1310,8 +1342,11 @@ static bool textargetMatchesTexture(GLMContext ctx, GLenum textarget, GLuint tex
 
     tex = findTexture(ctx, texture);
 
-    // a bad name, or a name never bound to a target: the attach path reports it
-    if (tex == NULL || tex->target == 0)
+    if (tex == NULL)
+        return false;
+
+    // a name never bound to a target: the attach path reports it
+    if (tex->target == 0)
         return true;
 
     if (tex->target == GL_TEXTURE_CUBE_MAP && isCubeMapTarget(ctx, textarget))
@@ -1320,9 +1355,31 @@ static bool textargetMatchesTexture(GLMContext ctx, GLenum textarget, GLuint tex
     return tex->target == textarget;
 }
 
+// GL 4.6 9.2.8: a texture target the command doesn't take is INVALID_OPERATION
+// when there is a texture; anything else is INVALID_ENUM (2.3.1)
+static GLenum badTextargetError(GLMContext ctx, GLenum textarget, GLuint texture)
+{
+    switch (textarget)
+    {
+        case GL_TEXTURE_1D: case GL_TEXTURE_1D_ARRAY: case GL_TEXTURE_2D: case GL_TEXTURE_2D_ARRAY:
+        case GL_TEXTURE_2D_MULTISAMPLE: case GL_TEXTURE_2D_MULTISAMPLE_ARRAY: case GL_TEXTURE_3D:
+        case GL_TEXTURE_CUBE_MAP: case GL_TEXTURE_CUBE_MAP_ARRAY: case GL_TEXTURE_RECTANGLE: case GL_TEXTURE_BUFFER:
+            break;
+        default:
+            if (!isCubeMapTarget(ctx, textarget))
+                return GL_INVALID_ENUM;
+    }
+#ifdef MGL_OGL_ES
+    // ES 3.2 9.2.8 keeps INVALID_ENUM
+    if (ctx->es)
+        return GL_INVALID_ENUM;
+#endif
+    return texture ? GL_INVALID_OPERATION : GL_INVALID_ENUM;
+}
+
 void mglFramebufferTexture1D(GLMContext ctx, GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level)
 {
-    ERROR_CHECK_RETURN(textarget == GL_TEXTURE_1D, GL_INVALID_ENUM);
+    ERROR_CHECK_RETURN(textarget == GL_TEXTURE_1D, badTextargetError(ctx, textarget, texture));
 
     ERROR_CHECK_RETURN(textargetMatchesTexture(ctx, textarget, texture), GL_INVALID_OPERATION);
 
@@ -1344,7 +1401,7 @@ void mglFramebufferTexture2D(GLMContext ctx, GLenum target, GLenum attachment, G
                 break;
             }
 
-            ERROR_RETURN(GL_INVALID_ENUM);
+            ERROR_RETURN(badTextargetError(ctx, textarget, texture));
     }
 
     ERROR_CHECK_RETURN(textargetMatchesTexture(ctx, textarget, texture), GL_INVALID_OPERATION);
@@ -1354,7 +1411,7 @@ void mglFramebufferTexture2D(GLMContext ctx, GLenum target, GLenum attachment, G
 
 void mglFramebufferTexture3D(GLMContext ctx, GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level, GLint zoffset)
 {
-    ERROR_CHECK_RETURN(textarget == GL_TEXTURE_3D, GL_INVALID_ENUM);
+    ERROR_CHECK_RETURN(textarget == GL_TEXTURE_3D, badTextargetError(ctx, textarget, texture));
 
     ERROR_CHECK_RETURN(textargetMatchesTexture(ctx, textarget, texture), GL_INVALID_OPERATION);
 
@@ -1679,23 +1736,31 @@ void getFramebufferAttachmentParameteriv(GLMContext ctx, GLuint framebuffer, GLe
     }
     else
     {
-        // default framebuffer
+        // default framebuffer, GL 4.6 table 9.1
         switch(attachment)
         {
+            case GL_FRONT:
+            case GL_BACK:
             case GL_FRONT_LEFT:
             case GL_FRONT_RIGHT:
             case GL_BACK_LEFT:
             case GL_BACK_RIGHT:
             case GL_DEPTH:
             case GL_STENCIL:
+                // there is no stereo, so no right buffers: those are NONE (9.2.3)
+                if (attachment == GL_FRONT_RIGHT || attachment == GL_BACK_RIGHT)
+                {
+                    ERROR_CHECK_RETURN(pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE ||
+                                       pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, GL_INVALID_OPERATION);
+                    *params = pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE ? GL_NONE : 0;
+                    return;
+                }
+
+                // a default framebuffer image has no object name to ask for
                 switch(pname)
                 {
                     case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE:
                         *params = GL_FRAMEBUFFER_DEFAULT;
-                        return;
-
-                    case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME:
-                        *params = 0;
                         return;
 
                     case GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE:
@@ -1819,6 +1884,9 @@ void mglBlitFramebuffer(GLMContext ctx, GLint srcX0, GLint srcY0, GLint srcX1, G
     if (mglFramebufferSamples(ctx->state.readbuffer) || mglDrawFramebufferSamples(ctx))
         ERROR_CHECK_RETURN(abs(srcX1 - srcX0) == abs(dstX1 - dstX0) && abs(srcY1 - srcY0) == abs(dstY1 - dstY0),
                            GL_INVALID_OPERATION);
+    if (mglFramebufferSamples(ctx->state.readbuffer) && mglDrawFramebufferSamples(ctx))
+        ERROR_CHECK_RETURN(mglFramebufferSamples(ctx->state.readbuffer) == mglDrawFramebufferSamples(ctx),
+                           GL_INVALID_OPERATION);
 
     // a rendering command (GL 4.6 2.4), so conditional rendering discards it
     // (10.9) after the error checks
@@ -1935,6 +2003,23 @@ GLenum mglReadColorInternalFormat(GLMContext ctx)
     }
 
     return internalformat;
+}
+
+// GL 4.6 18.2.2: a complete read framebuffer whose read buffer holds an image
+bool mglReadColorBufferReady(GLMContext ctx)
+{
+    Framebuffer *fbo = ctx->state.readbuffer;
+    GLenum rb = ctx->state.read_buffer;
+    FBOAttachment *att;
+
+    if (rb == GL_NONE || mglCheckFramebufferStatus(ctx, GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return false;
+    if (fbo == NULL)
+        return true;
+    if (rb < GL_COLOR_ATTACHMENT0 || rb >= GL_COLOR_ATTACHMENT0 + MAX_COLOR_ATTACHMENTS)
+        return false;
+    att = &fbo->color_attachments[rb - GL_COLOR_ATTACHMENT0];
+    return att->buf.tex != NULL || att->buf.rbo != NULL;
 }
 
 void mglReadColorFormatAndType(GLMContext ctx, GLenum *format, GLenum *type)

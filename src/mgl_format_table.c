@@ -399,7 +399,7 @@ static const MGLFormatDesc gl_table[] = {
 
     /* RGB special */
     { GL_R11F_G11F_B10F, MTLPixelFormatRG11B10Float, _INV, 1,1, 4, _CF, {11,11,10,0,0,0}, _BRGB, GL_RGB, GL_UNSIGNED_INT_10F_11F_11F_REV, false, true, true, "GL_R11F_G11F_B10F" },
-    { GL_RGB9_E5,        MTLPixelFormatRGB9E5Float,   _INV, 1,1, 4, _CF, {9,9,9,0,0,0},   _BRGB, GL_RGB, GL_UNSIGNED_INT_5_9_9_9_REV,    false, true, true, "GL_RGB9_E5" },
+    { GL_RGB9_E5,        MTLPixelFormatRGB9E5Float,   _INV, 1,1, 4, _CF, {9,9,9,0,0,0},   _BRGB, GL_RGB, GL_UNSIGNED_INT_5_9_9_9_REV,    false, false, true, "GL_RGB9_E5" },
     { GL_RGB565,         MTLPixelFormatB5G6R5Unorm,   _INV, 1,1, 2, _CF, {5,6,5,0,0,0},   _BRGB, GL_RGB, GL_UNSIGNED_SHORT_5_6_5,        false, true, true, "GL_RGB565" },
 
     /* RGBA 8-bit */

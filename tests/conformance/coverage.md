@@ -67,7 +67,7 @@ This file maps the GL 4.6 core spec, and the compatibility features MooGL suppor
 | 14.3 Multisampling | multisample | spec_core_raster, gap_fragment_ops; KHR sample_shading, sample_variables, shader_multisample_interpolation; ES31 sample_shading.*, shaders.sample_variables, shaders.multisample_interpolation | good |
 | 14.4 Points | core_basics (point_size_covers_a_square_of_that_many_pixels), core_pipeline (program_point_size_and_point_coord_shape_round_points), misc_core (point_coord_follows_the_sprite_origin) | spec_core_raster, gap_raster | good |
 | 14.5 Lines | fixed_function (lines_strips_and_loops_join_vertices_differently), compat_profile (wide_lines_*), misc_core (polygon_mode_line_leaves_the_middle_empty) | gap_raster, spec_core_raster (a_thin_line_has_one_fragment_per_major_step) | basic: line pixels are only checked in compatibility contexts |
-| 14.6 Polygons (rasterization, culling, polygon mode, offset) | draw (half_covering_triangle_leaves_background, discard_cull_and_depth_range_rules, front_facing_follows_front_face_without_culling), misc_core (polygon_offset_moves_depth), state | gap_raster, spec_core_raster; KHR polygon_offset_clamp | good (polygon antialiasing is not done) |
+| 14.6 Polygons (rasterization, culling, polygon mode, offset) | draw (half_covering_triangle_leaves_background, discard_cull_and_depth_range_rules, front_facing_follows_front_face_without_culling), misc_core (polygon_offset_moves_depth), polygon_smooth (edges_take_the_covered_part_of_each_pixel), state | gap_raster, spec_core_raster; KHR polygon_offset_clamp | good |
 | 14.9 Early per-fragment tests (scissor, multisample, early_fragment_tests) | draw, framebuffer (scissored clears and draws), multisample (sample_mask_*), core_coverage (early_fragment_tests_skip_the_shader_for_hidden_fragments) | spec_core_raster; KHR post_depth_coverage_tests; ES31 image_load_store.early_fragment_tests | good |
 | 15 Fragment shaders (inputs, outputs, frag depth, derivatives) | core_basics (colour_from_frag_coord_follows_the_pixel_centre), framebuffer_layers (frag_depth_*), legacy_glsl (four_frag_data_outputs_reach_four_draw_buffers), multisample (sample variables), prog_introspect (frag_data_binding), core_coverage (derivatives_follow_window_x_and_y) | spec_core_raster, gap_raster (frag_coord_z_is_window_depth_and_w_is_one_over_clip_w); KHR frag_coord_conventions, glsl_noperspective; ES31 shaders.helper_invocation | basic: helper invocations only in full |
 | 16 (empty in 4.6) | - | - | n/a |
@@ -78,7 +78,7 @@ This file maps the GL 4.6 core spec, and the compatibility features MooGL suppor
 | 17.3.6 Blending | draw (blending_averages_two_layers, blend_uses_the_blend_color), core_pipeline (every_blend_factor_pair_blends_as_the_table_says), state_indexed, core_coverage (blend_equations_subtract_reverse_min_and_max) | gap_fragment_ops, spec_core_framebuffers; KHR blend_equation_advanced; ES3 draw_buffers_indexed.*; ES31 blend_equation_advanced.* | good |
 | 17.3.7 sRGB conversion | framebuffer (srgb_clears_match_in_and_out_of_a_pass, framebuffer_srgb_enabled_after_a_new_pass_encodes), texture_channels (framebuffer_srgb_decides_the_encoding) | gap_fragment_ops, spec_core_framebuffers; ES31 fbo.srgb_write_control | good |
 | 17.3.8 Dithering | - | - | n/a (MooGL does not dither, which the spec allows) |
-| 17.3.9 Logical operation | - | spec_core_framebuffers (logic_op_*, failing) | thin: not implemented yet; its fast test comes with the fix |
+| 17.3.9 Logical operation | logic_op (every_op_combines_the_source_and_destination_bits, packed_and_integer_buffers_use_their_own_bit_widths) | spec_core_framebuffers (logic_op_*) | good |
 | 17.4.1-17.4.2 Draw buffers and write masks | framebuffer, framebuffer_layers (draw_buffer_picks_the_attachment), draw (colour_mask_blocks_channels, clear_respects_write_masks), state_indexed | gap_fragment_ops, gap_framebuffers; KHR draw_buffers | good |
 | 17.4.3 Clears | clear, clear_buffer, framebuffer (clear_buffer_*), frame | gap_fragment_ops, spec_core_framebuffers | good |
 | 17.4.4 Invalidating framebuffers | invalidation, fbo_invalidate | - | good |
@@ -158,4 +158,3 @@ Compatibility features MooGL does not implement, besides `GL_ARB_imaging` and co
 - `glClampColor` takes only `GL_CLAMP_READ_COLOR`; vertex and fragment colour clamping can't be turned off.
 - `glPrioritizeTextures`, `glAreTexturesResident` and `glGetnPolygonStipple` give `GL_INVALID_OPERATION`.
 
-Core features that are stored but have no effect yet: logical operation (17.3.9) and polygon antialiasing (14.6).

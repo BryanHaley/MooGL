@@ -36,6 +36,7 @@
 #define MGL_COMPAT_PROFILE 1
 #endif
 
+#include <stdbool.h>
 #include "mgl_legacy_enums.h"
 
 // compatibility profile contexts, which only the desktop library makes
@@ -45,14 +46,15 @@
 
 #ifdef MGL_COMPAT_CONTEXTS
 
-// The legacy arrays are generic attributes, at the slots NVIDIA's drivers
-// use, so glColor and glVertexAttrib(3) are the same value.
+// The legacy arrays sit in attribute slots past the generic ones, since GL
+// 4.6 compatibility 10.2 has no aliasing between the two. Generic attribute
+// zero still gives the vertex.
 #define MGL_ATTR_VERTEX     0
-#define MGL_ATTR_NORMAL     2
-#define MGL_ATTR_COLOR      3
-#define MGL_ATTR_SECONDARY  4
-#define MGL_ATTR_FOG        5
-#define MGL_ATTR_TEXCOORD0  8
+#define MGL_ATTR_NORMAL     19
+#define MGL_ATTR_COLOR      20
+#define MGL_ATTR_SECONDARY  21
+#define MGL_ATTR_FOG        22
+#define MGL_ATTR_TEXCOORD0  23
 
 #define MGL_COMPAT_UNITS    8
 #define MGL_COMPAT_PIXEL_MAP 256
@@ -62,6 +64,14 @@
 
 struct MGLCompat_t;
 typedef struct MGLCompat_t MGLCompat;
+
+// Attribute slots past the generic ones, with no GL_MAX_VERTEX_ATTRIBS check
+// (vertex_arrays.c)
+struct GLMContextRec_t;
+void mglSlotAttribPointer(struct GLMContextRec_t *ctx, unsigned index, int size, unsigned type, unsigned char normalized,
+                          int stride, const void *pointer);
+void mglSlotAttribArray(struct GLMContextRec_t *ctx, unsigned index, bool on);
+void mglSlotAttrib4f(struct GLMContextRec_t *ctx, unsigned index, float x, float y, float z, float w);
 
 // --- set up and tear down (compat_state.c) ---
 struct GLMContextRec_t;

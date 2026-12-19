@@ -523,6 +523,124 @@ GPU_TEST(multisample, sample_mask_applies_only_when_multisampled)
        sample_mask_picks_the_samples_it_names, below */
 }
 
+// GL 4.6 9.2.4: a renderbuffer of one sample is still multisampled, so
+// gl_SampleMask applies; masking sample 0 off draws nothing
+GPU_TEST(multisample, a_one_sample_renderbuffer_honours_gl_sample_mask)
+{
+    static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, rbo, fbo;
+    GLint n = -1, bufs = -1;
+    unsigned char c[4] = { 0 }, *px;
+
+    prog = buildFor("#version 420\nout vec4 o;\n"
+                    "void main(){ gl_SampleMask[0] = int(0xAAAAAAAA); o = vec4(0,1,0,1); }\n");
+    if (!prog || !mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+    {
+        CHECK(0);
+        return;
+    }
+
+    glGenRenderbuffers(1, &rbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, 1, GL_RGBA8, 64, 64);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo);
+    glGetIntegerv(GL_SAMPLES, &n);
+    glGetIntegerv(GL_SAMPLE_BUFFERS, &bufs);
+    CHECK_EQ_INT(n, 1);
+    CHECK_EQ_INT(bufs, 1);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+    glUseProgram(prog);
+    glEnable(GL_MULTISAMPLE);
+    glViewport(0, 0, 64, 64);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    mgl_target_bind(&t);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glBlitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 32, 32, c);
+        free(px);
+    }
+    CHECK_MSG(c[1] == 0, "sample 0 was masked off, but the centre is %u,%u,%u", c[0], c[1], c[2]);
+
+    glUseProgram(0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteRenderbuffers(1, &rbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+// GL 4.6 15.2.2: shading per sample, gl_SampleMaskIn holds only the bit for
+// the sample being shaded
+GPU_TEST(multisample, per_sample_shading_sees_one_bit_of_the_input_mask)
+{
+    static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, tex, fbo;
+    unsigned char c[4] = { 255 }, *px;
+
+    prog = buildFor("#version 420\nout vec4 o;\n"
+                    "void main(){ int bits = bitCount(gl_SampleMaskIn[0]);\n"
+                    "  o = vec4(bits == 1 ? 0.0 : 1.0, bits == 1 ? 1.0 : 0.0, float(gl_SampleID) * 0.0, 1.0); }\n");
+    if (!prog || !mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+    {
+        CHECK(0);
+        return;
+    }
+
+    fbo = msTarget(4, &tex);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+    glUseProgram(prog);
+    glEnable(GL_MULTISAMPLE);
+    glViewport(0, 0, 64, 64);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    mgl_target_bind(&t);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glBlitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 32, 32, c);
+        free(px);
+    }
+    CHECK_MSG(c[0] == 0 && c[1] == 255, "some sample saw other than one bit: centre %u,%u,%u", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
 /* ---------- the other sample variables at least build ---------- */
 
 GPU_TEST(multisample, sample_variables_build)
