@@ -214,7 +214,7 @@ GPU_TEST(compute, work_group_count_limit_is_enforced)
 }
 
 /* limits that used to read back as zero because nothing ever wrote them */
-GPU_TEST(compute, device_limits_are_real)
+REAL_GPU_TEST(compute, device_limits_are_real)
 {
     GLint v = -1;
 
@@ -707,7 +707,7 @@ GPU_TEST(compute, uniform_initializers_are_kept)
 
 // more plain uniforms than there are vertex attributes; the binding loop used
 // to give up after 16 and the dispatch never ran
-GPU_TEST(compute, many_plain_uniforms_all_arrive)
+REAL_GPU_TEST(compute, many_plain_uniforms_all_arrive)
 {
     char src[4096];
     char log[1024] = { 0 };
@@ -786,7 +786,7 @@ GPU_TEST(compute, work_group_size_needs_a_linked_compute_program)
 // every float, int and uint shape of plain uniform reaches a compute shader
 // intact, set once through glProgramUniform* and again, after a relink, with
 // glUniform*. A set bit in the result names the uniform that came out wrong.
-GPU_TEST(compute, every_uniform_shape_arrives)
+REAL_GPU_TEST(compute, every_uniform_shape_arrives)
 {
     static const char *CS =
         "#version 460\n"
@@ -1012,7 +1012,7 @@ GPU_TEST(compute, unit_local_sizes_must_be_given_and_agree)
 
 // A texture given a new image keeps working: a multisample array at a new
 // size or sample count, and an array with more layers
-GPU_TEST(compute, respecified_textures_are_rebuilt)
+REAL_GPU_TEST(compute, respecified_textures_are_rebuilt)
 {
     static const char *cs =
         "#version 430 core\nlayout(local_size_x = 1) in;\n"
@@ -1115,7 +1115,7 @@ GPU_TEST(compute, unused_storage_blocks_leave_uniforms_alone)
 
 /* SPIRV-Cross writes this fence in MSL 3.2; a program built with an older SDK
    compiled it as 3.1, where it does not exist */
-GPU_TEST(compute, shared_memory_barrier_builds_and_orders)
+REAL_GPU_TEST(compute, shared_memory_barrier_builds_and_orders)
 {
     static const char *CS =
         "#version 430 core\n"

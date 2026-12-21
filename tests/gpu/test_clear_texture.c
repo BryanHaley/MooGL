@@ -349,7 +349,7 @@ GPU_TEST(clear_texture, a_clear_ignores_the_unpack_state)
 }
 
 // Packed depth-stencil is cleared in the CPU copy, between two draws in one pass.
-GPU_TEST(clear_texture, a_clear_between_draws_reaches_the_next_draw)
+REAL_GPU_TEST(clear_texture, a_clear_between_draws_reaches_the_next_draw)
 {
     static const char *vs =
         "#version 460 core\n"

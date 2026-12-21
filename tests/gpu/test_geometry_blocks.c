@@ -680,7 +680,7 @@ static void checkHalves(GLuint prog, int clipped, const char *what)
 }
 
 /* Each stage may redeclare gl_PerVertex with only the members it uses (GLSL 4.60 7.1.1). */
-GPU_TEST(geometry_blocks, a_redeclared_per_vertex_block_links_and_draws)
+REAL_GPU_TEST(geometry_blocks, a_redeclared_per_vertex_block_links_and_draws)
 {
 #define VS_HEAD "#version 460 core\nlayout(location = 0) in vec2 p;\n"
 #define GS_HEAD "#version 460 core\nlayout(triangles) in;\nlayout(triangle_strip, max_vertices = 3) out;\n"

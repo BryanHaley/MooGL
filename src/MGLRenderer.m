@@ -5839,8 +5839,10 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
 
     root->image_write = GL_TRUE;
 
-    // a sparse texture keeps its tiles; its images write through a copy
-    if (root->sparse || !shaderWritable(root) || [self bindMTLTexture: root] == false || root->mtl_data == NULL)
+    // a sparse texture keeps its tiles; its images write through a copy. A
+    // buffer texture can't be remade: it must stay on the GL buffer.
+    if (root->sparse || root->target == GL_TEXTURE_BUFFER || !shaderWritable(root) ||
+        [self bindMTLTexture: root] == false || root->mtl_data == NULL)
         return;
 
     if (!(((__bridge id<MTLTexture>)root->mtl_data).usage & MTLTextureUsageShaderWrite))
@@ -6297,8 +6299,8 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
     MGLTexParam params[MGL_TEX_PARAM_SLOTS];
     GLuint param_count = 0;
     bool wants_params = setParams && (program->spirv[stage].msl_flags & MGL_MSL_TEX_PARAMS);
-    // Only the wrapped function reads the sampled records; a stage on its plain
-    // function is sent none unless a storage image needs one.
+    // Only the wrapped function reads the sampled records. The plain one still
+    // declares the buffer, so it gets zeros.
     bool wrapped = !(program->spirv[stage].msl_flags & MGL_MSL_TEX_WRAP) ||
                    ([self selectedFor: stage compute: stage == _COMPUTE_SHADER] & MGL_FN_TEX_WRAP);
     struct { const Texture *tex; const TextureParameter *p; GLenum type; GLuint unit, slot; } sampled[MGL_TEX_PARAM_SLOTS];
@@ -6472,9 +6474,6 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
             }
         }
     }
-
-    if (!wrapped && image_count == 0)
-        wants_params = false;
 
     if (wants_params)
     {

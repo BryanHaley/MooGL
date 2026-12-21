@@ -14,9 +14,11 @@ The second build lives in `build/nocompat`, so it doesn't replace `build/libmoog
 
 It runs on every push to any branch, including `main`, on GitHub's hosted macOS runner (`.github/workflows/fast.yml`).
 
+It must also pass in the macOS Container (`ctrhub.bhaley.net/macos-container`), whose Metal runs in software on the CPU. A `tests/gpu` test that fails there but passes on a Mac is a `REAL_GPU_TEST`: `make test-fast` leaves it out, and the full tier runs it (`make test-fast REAL_GPU=1`). Make it a `GPU_TEST` again once the container can run it.
+
 ## Full tier
 
-Everything in the fast tier, plus:
+Everything in the fast tier, including its `REAL_GPU_TEST` cases, plus:
 
 - the extended tests in `tests/spec`, both builds (`make spec-check`). These are spec-derived checks, including edge cases.
 - the window tests (`make window-test`). These need a logged-in desktop.

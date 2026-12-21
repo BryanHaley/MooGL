@@ -67,7 +67,7 @@ GPU_TEST(subgroups, queries_report_a_32_wide_group)
     CHECK(features & GL_SUBGROUP_FEATURE_BASIC_BIT_KHR);
 }
 
-GPU_TEST(subgroups, compute_sees_ids_sums_and_ballots)
+REAL_GPU_TEST(subgroups, compute_sees_ids_sums_and_ballots)
 {
     static const char *cs =
         "#version 450 core\n"
@@ -107,7 +107,7 @@ GPU_TEST(subgroups, compute_sees_ids_sums_and_ballots)
 
 // Inside a branch only the active invocations take part. The same call made
 // before the branch must not be reused for it.
-GPU_TEST(subgroups, a_reduction_in_a_branch_sees_only_active_invocations)
+REAL_GPU_TEST(subgroups, a_reduction_in_a_branch_sees_only_active_invocations)
 {
     static const char *cs =
         "#version 450 core\n"
@@ -144,7 +144,7 @@ GPU_TEST(subgroups, a_reduction_in_a_branch_sees_only_active_invocations)
 
 // A fragment shader sees the same 32-wide groups: the count of active
 // invocations agrees between a sum, a ballot and the invocation ids.
-GPU_TEST(subgroups, fragment_shaders_count_their_group)
+REAL_GPU_TEST(subgroups, fragment_shaders_count_their_group)
 {
     static const char *vs =
         "#version 450 core\n"
@@ -205,7 +205,7 @@ GPU_TEST(subgroups, fragment_shaders_count_their_group)
 
 // Scans Metal has no function for, a shuffle whose mask differs per lane, and
 // a sum of doubles, which MGL keeps as three floats.
-GPU_TEST(subgroups, scans_lane_shuffles_and_doubles)
+REAL_GPU_TEST(subgroups, scans_lane_shuffles_and_doubles)
 {
     static const char *cs =
         "#version 450 core\n"
@@ -246,7 +246,7 @@ GPU_TEST(subgroups, scans_lane_shuffles_and_doubles)
 
 // A vertex function has no lane or group size inputs in Metal; MGL works the
 // lane out from a ballot. Every vertex checks they agree.
-GPU_TEST(subgroups, vertex_shaders_know_their_lane)
+REAL_GPU_TEST(subgroups, vertex_shaders_know_their_lane)
 {
     static const char *vs =
         "#version 450 core\n"
@@ -299,7 +299,7 @@ GPU_TEST(subgroups, vertex_shaders_know_their_lane)
     mgl_target_destroy(&t);
 }
 
-GPU_TEST(subgroups, vertex_shaders_scan_over_the_lanes_below)
+REAL_GPU_TEST(subgroups, vertex_shaders_scan_over_the_lanes_below)
 {
     static const char *vs =
         "#version 450 core\n"
@@ -359,7 +359,7 @@ GPU_TEST(subgroups, vertex_shaders_scan_over_the_lanes_below)
     mgl_target_destroy(&t);
 }
 
-GPU_TEST(subgroups, vertex_shaders_reduce_clusters_of_a_uniform_block)
+REAL_GPU_TEST(subgroups, vertex_shaders_reduce_clusters_of_a_uniform_block)
 {
     static const char *vs =
         "#version 450 core\n"

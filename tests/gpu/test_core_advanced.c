@@ -112,7 +112,7 @@ static unsigned char *drawQuad(GLuint prog, int w, int h)
 /* ---------- compute ---------- */
 
 // Prefix sum with shared memory and barrier()
-GPU_TEST(core_advanced, shared_memory_prefix_sum_is_exact)
+REAL_GPU_TEST(core_advanced, shared_memory_prefix_sum_is_exact)
 {
     static const char *CS =
         "#version 450 core\n"
@@ -183,7 +183,7 @@ GPU_TEST(core_advanced, shared_memory_prefix_sum_is_exact)
 }
 
 // 2D prefix sum (summed-area table): the row pass writes transposed, run twice
-GPU_TEST(core_advanced, two_transposing_passes_build_a_summed_area_table)
+REAL_GPU_TEST(core_advanced, two_transposing_passes_build_a_summed_area_table)
 {
     static const char *CS =
         "#version 450 core\n"
@@ -272,7 +272,7 @@ GPU_TEST(core_advanced, two_transposing_passes_build_a_summed_area_table)
 }
 
 // Flocking: a compute shader ping-pongs two SSBOs that are then instanced vertex attributes
-GPU_TEST(core_advanced, compute_written_buffer_feeds_instanced_attributes)
+REAL_GPU_TEST(core_advanced, compute_written_buffer_feeds_instanced_attributes)
 {
     static const char *CS =
         "#version 450 core\n"
@@ -892,7 +892,7 @@ GPU_TEST(core_advanced, cube_map_faces_follow_direction_and_reflection)
 /* ---------- queries and debug output ---------- */
 
 // Occlusion queries behind a partial occluder; the result becomes available on its own
-GPU_TEST(core_advanced, occlusion_queries_count_only_unoccluded_samples)
+REAL_GPU_TEST(core_advanced, occlusion_queries_count_only_unoccluded_samples)
 {
     static const char *VS =
         "#version 450 core\n"

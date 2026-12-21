@@ -186,7 +186,7 @@ static void drawPatch(GLuint prog, const MGLTestTarget *t)
     glDeleteVertexArrays(1, &vao);
 }
 
-GPU_TEST(tess_geometry, isoline_points_reach_the_geometry_shader)
+REAL_GPU_TEST(tess_geometry, isoline_points_reach_the_geometry_shader)
 {
     char log[4096];
     MGLTestTarget t;
@@ -215,7 +215,7 @@ GPU_TEST(tess_geometry, isoline_points_reach_the_geometry_shader)
     mgl_target_destroy(&t);
 }
 
-GPU_TEST(tess_geometry, default_levels_without_a_control_shader)
+REAL_GPU_TEST(tess_geometry, default_levels_without_a_control_shader)
 {
     char log[4096];
     MGLTestTarget t;
@@ -257,7 +257,7 @@ static const char *FS_U =
     "out vec4 o;\n"
     "void main() { o = vec4(u); }\n";
 
-GPU_TEST(tess_geometry, isoline_points_are_recorded_without_a_geometry_shader)
+REAL_GPU_TEST(tess_geometry, isoline_points_are_recorded_without_a_geometry_shader)
 {
     const char *srcs[3] = { VS, TES_POINTS, FS_U };
     const GLenum stages[3] = { GL_VERTEX_SHADER, GL_TESS_EVALUATION_SHADER, GL_FRAGMENT_SHADER };
@@ -442,7 +442,7 @@ GPU_TEST(tess_geometry, geometry_shader_records_its_own_layout)
                  "layout(binding = 2, rgba8) uniform image2D goku;\n"
 #define IMG_READ(k) "    imageStore(seen, ivec2(" #k ", 0), imageLoad(goku, ivec2(0)));\n"
 
-GPU_TEST(tess_geometry, every_stage_reads_its_images)
+REAL_GPU_TEST(tess_geometry, every_stage_reads_its_images)
 {
     const char *srcs[5] = {
         IMG_DECL "out vec4 vs_tcs;\n"
@@ -540,7 +540,7 @@ GPU_TEST(tess_geometry, every_stage_reads_its_images)
                    "uniform sampler2D bord;\n"
 #define PARAM_READ(k) "    imageStore(seen, ivec2(" #k ", 0), ivec4(imageSize(ms), int(textureLod(bord, vec2(-1.0), 0.0).r * 100.0 + 0.5)));\n"
 
-GPU_TEST(tess_geometry, every_stage_reads_its_texture_params)
+REAL_GPU_TEST(tess_geometry, every_stage_reads_its_texture_params)
 {
     const char *srcs[5] = {
         PARAM_DECL "out vec4 vs_tcs;\n"
@@ -660,7 +660,7 @@ static const char *TES_RECT =
     "    gl_Position = vec4(gl_TessCoord.x * 1.6 - 0.8, 0.0, 0.0, 1.0);\n"
     "}\n";
 
-GPU_TEST(tess_geometry, evaluation_stage_samples_a_rectangle)
+REAL_GPU_TEST(tess_geometry, evaluation_stage_samples_a_rectangle)
 {
     char log[4096];
     MGLTestTarget t;
@@ -683,7 +683,7 @@ GPU_TEST(tess_geometry, evaluation_stage_samples_a_rectangle)
 
 // A vertex shader that writes gl_PointSize, which the control shader never
 // reads, must not shift the control stage's view of later patches.
-GPU_TEST(tess_geometry, vertex_point_size_keeps_control_inputs_aligned)
+REAL_GPU_TEST(tess_geometry, vertex_point_size_keeps_control_inputs_aligned)
 {
     static const char *vs =
         "#version 440\n"
@@ -788,7 +788,7 @@ GPU_TEST(tess_geometry, vertex_point_size_keeps_control_inputs_aligned)
 }
 
 // the geometry stage reads clip distances the evaluation stage wrote
-GPU_TEST(tess_geometry, geometry_reads_evaluation_clip_distances)
+REAL_GPU_TEST(tess_geometry, geometry_reads_evaluation_clip_distances)
 {
     static const char *srcs[5] = {
         "#version 450\n"
@@ -894,7 +894,7 @@ GPU_TEST(tess_geometry, primitive_mismatch_keeps_uniforms_active)
 
 // gl_VertexID includes the base vertex when the vertex stage feeds
 // tessellation or a geometry stage
-GPU_TEST(tess_geometry, base_vertex_reaches_gl_vertex_id)
+REAL_GPU_TEST(tess_geometry, base_vertex_reaches_gl_vertex_id)
 {
     static const char *vs =
         "#version 430 core\n"
@@ -1098,7 +1098,7 @@ static void layerAndViewport(const char *const srcs[5], const char *what)
 // A geometry stage after tessellation picks the layer and the viewport, also
 // with the stages as SPIRV-Cross writes them back from SPIR-V, which redeclare
 // gl_PerVertex and the distance arrays
-GPU_TEST(tess_geometry, geometry_after_tessellation_picks_layer_and_viewport)
+REAL_GPU_TEST(tess_geometry, geometry_after_tessellation_picks_layer_and_viewport)
 {
     static const char *const vs =
         "#version 450\nlayout(location = 0) in vec3 position;\nlayout(location = 1) out vec4 vColor;\n"
@@ -1158,7 +1158,7 @@ GPU_TEST(tess_geometry, geometry_after_tessellation_picks_layer_and_viewport)
 
 // The pipelines a geometry or tessellation draw builds are remade when the
 // blend state or the vertex layout changes under the same program
-GPU_TEST(tess_geometry, cached_pipelines_follow_blend_and_layout)
+REAL_GPU_TEST(tess_geometry, cached_pipelines_follow_blend_and_layout)
 {
     static const char *vs =
         "#version 430 core\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
@@ -1245,7 +1245,7 @@ GPU_TEST(tess_geometry, cached_pipelines_follow_blend_and_layout)
 
 // A varying a stage reads and passes on under the next stage's name, matched
 // by location, links -- the shape SPIR-V comes back from SPIRV-Cross in
-GPU_TEST(tess_geometry, same_location_names_pass_through_every_stage)
+REAL_GPU_TEST(tess_geometry, same_location_names_pass_through_every_stage)
 {
     static const char *vs =
         "#version 460\nlayout(location = 0) in vec3 position;\nlayout(location = 3) out vec2 texCoord;\n"
@@ -1314,7 +1314,7 @@ GPU_TEST(tess_geometry, same_location_names_pass_through_every_stage)
 }
 
 // Each stage may redeclare gl_PerVertex with only the members it uses (GLSL 4.60 7.1.1).
-GPU_TEST(tess_geometry, redeclared_per_vertex_blocks_link_at_every_stage)
+REAL_GPU_TEST(tess_geometry, redeclared_per_vertex_blocks_link_at_every_stage)
 {
     static const char *vs_body =
         "out vec4 vs_tcs;\n"
@@ -1432,7 +1432,7 @@ GPU_TEST(tess_geometry, redeclared_per_vertex_blocks_link_at_every_stage)
 }
 
 // The stage MGL adds after the evaluation stage must follow its xfb qualifiers.
-GPU_TEST(tess_geometry, evaluation_stage_records_its_own_layout)
+REAL_GPU_TEST(tess_geometry, evaluation_stage_records_its_own_layout)
 {
     static const char *tes_points =
         "#version 460 core\n"

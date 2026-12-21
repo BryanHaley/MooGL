@@ -502,7 +502,7 @@ GPU_TEST(compat_profile, matrix_stack_places_geometry)
     closeCompat(c, &t);
 }
 
-GPU_TEST(compat_profile, client_arrays_and_quads_draw)
+REAL_GPU_TEST(compat_profile, client_arrays_and_quads_draw)
 {
     MGLTestTarget t;
     unsigned char a[4], b[4];
@@ -595,7 +595,7 @@ GPU_TEST(compat_profile, lighting_shades_by_the_normal)
     closeCompat(c, &t);
 }
 
-GPU_TEST(compat_profile, texture_environment_combines)
+REAL_GPU_TEST(compat_profile, texture_environment_combines)
 {
     MGLTestTarget t;
     unsigned char mod[4], rep[4], lum[4];
@@ -2159,7 +2159,7 @@ GPU_TEST(compat_profile, alpha_test_after_another_program)
 
 // Client vertices and indices of one draw share the stream buffer. Each draw
 // streams about 1.1 MB, so the fourth runs out of room part way.
-GPU_TEST(compat_profile, a_full_stream_keeps_the_whole_draw)
+REAL_GPU_TEST(compat_profile, a_full_stream_keeps_the_whole_draw)
 {
     enum { VERTS = 65536, INDICES = 150000 };
     static const GLfloat colours[6][3] = { {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 0}, {0, 1, 1}, {1, 0, 1} };
@@ -2425,7 +2425,7 @@ GPU_TEST(compat_profile, auto_normal_lights_an_evaluated_patch)
     closeCompat(c, &t);
 }
 
-GPU_TEST(compat_profile, copy_tex_image_from_a_cube_face_into_luminance)
+REAL_GPU_TEST(compat_profile, copy_tex_image_from_a_cube_face_into_luminance)
 {
     MGLTestTarget t;
     GLMContext c = openCompat(&t);
@@ -2512,7 +2512,7 @@ static void sampled(MGLTestTarget *t, GLuint tex, unsigned char out[4])
     glDeleteBuffers(1, &vbo);
 }
 
-GPU_TEST(compat_profile, copy_tex_image_into_alpha_formats_takes_alpha)
+REAL_GPU_TEST(compat_profile, copy_tex_image_into_alpha_formats_takes_alpha)
 {
     MGLTestTarget t;
     GLMContext c = openCompat(&t);
@@ -2561,7 +2561,7 @@ GPU_TEST(compat_profile, copy_tex_image_into_alpha_formats_takes_alpha)
     closeCompat(c, &t);
 }
 
-GPU_TEST(compat_profile, integer_attributes_from_client_memory)
+REAL_GPU_TEST(compat_profile, integer_attributes_from_client_memory)
 {
     MGLTestTarget t;
     unsigned char a[4];
@@ -2733,7 +2733,7 @@ GPU_TEST(compat_profile, wide_lines_take_no_name)
     closeCompat(c, &t);
 }
 
-GPU_TEST(compat_profile, wide_lines_from_a_geometry_shader)
+REAL_GPU_TEST(compat_profile, wide_lines_from_a_geometry_shader)
 {
     static const char *src[3] = {
         "#version 330\n"
@@ -2966,7 +2966,7 @@ GPU_TEST(compat_profile, wide_lines_draw_polygon_mode_edges)
 }
 
 // line mode draws a quad's or polygon's outline, not its triangle diagonals
-GPU_TEST(compat_profile, edge_flags_hide_wireframe_edges)
+REAL_GPU_TEST(compat_profile, edge_flags_hide_wireframe_edges)
 {
     // the flag before a vertex marks the edge that starts there; the third hides the left edge
     static const GLfloat tri[] = { -0.5f, -0.5f, 0.5f, -0.5f, -0.5f, 0.5f };
@@ -3023,7 +3023,7 @@ GPU_TEST(compat_profile, edge_flags_hide_wireframe_edges)
     closeCompat(c, &t);
 }
 
-GPU_TEST(compat_profile, polygon_mode_quads_leave_out_their_diagonals)
+REAL_GPU_TEST(compat_profile, polygon_mode_quads_leave_out_their_diagonals)
 {
     static const GLfloat strip[] = { -0.5f, -0.5f, 0.5f, -0.5f, -0.5f, 0, 0.5f, 0, -0.5f, 0.5f, 0.5f, 0.5f };
     MGLTestTarget t;
@@ -3749,7 +3749,7 @@ GPU_TEST(compat_profile, a_multi_draw_of_a_program_reaches_the_backend_whole)
 // function ones it does not need to. Fixed function and the alpha test go to
 // the backend whole; those two are guards.
 
-GPU_TEST(compat_profile, a_multi_draw_from_client_arrays_draws_its_draws)
+REAL_GPU_TEST(compat_profile, a_multi_draw_from_client_arrays_draws_its_draws)
 {
     MGLTestTarget t;
     GLMContext c = openCompat(&t);
@@ -3771,7 +3771,7 @@ GPU_TEST(compat_profile, a_multi_draw_from_client_arrays_draws_its_draws)
     closeCompat(c, &t);
 }
 
-GPU_TEST(compat_profile, a_multi_draw_with_indices_in_client_memory_draws_its_draws)
+REAL_GPU_TEST(compat_profile, a_multi_draw_with_indices_in_client_memory_draws_its_draws)
 {
     MGLTestTarget t;
     GLMContext c = openCompat(&t);
@@ -3791,7 +3791,7 @@ GPU_TEST(compat_profile, a_multi_draw_with_indices_in_client_memory_draws_its_dr
     closeCompat(c, &t);
 }
 
-GPU_TEST(compat_profile, a_multi_draw_of_quads_draws_its_draws)
+REAL_GPU_TEST(compat_profile, a_multi_draw_of_quads_draws_its_draws)
 {
     static const GLint first[2] = { 0, 4 };
     static const GLsizei count[2] = { 4, 4 };
@@ -3857,7 +3857,7 @@ GPU_TEST(compat_profile, a_multi_draw_through_fixed_function_and_the_alpha_test_
 }
 
 // Metal takes a flat input from a primitive's first vertex, GL from its last
-GPU_TEST(compat_profile, a_multi_draw_with_a_flat_input_takes_each_triangles_last_vertex)
+REAL_GPU_TEST(compat_profile, a_multi_draw_with_a_flat_input_takes_each_triangles_last_vertex)
 {
     static const char *vs = "#version 460\n"
                             "layout(location = 0) in vec2 pos;\n"
@@ -4014,7 +4014,7 @@ GPU_TEST(compat_profile, a_wireframe_multi_draw_leaves_out_the_edges_flagged_off
 }
 
 // A guard: both the layer and the backend drop the restart index from points.
-GPU_TEST(compat_profile, a_multi_draw_of_points_with_restart_draws_its_draws)
+REAL_GPU_TEST(compat_profile, a_multi_draw_of_points_with_restart_draws_its_draws)
 {
     MGLTestTarget t;
     GLMContext c = openCompat(&t);
@@ -4530,7 +4530,7 @@ static void flatDraw(const FlatShape *s, int how)
 
 // GL_FLAT uses the provoking vertex: the last by default, the first after
 // glProvokingVertex (Table 13.2). Metal takes the first, so vertices get reordered.
-GPU_TEST(compat_profile, fixed_function_flat_shading_takes_each_primitives_provoking_vertex)
+REAL_GPU_TEST(compat_profile, fixed_function_flat_shading_takes_each_primitives_provoking_vertex)
 {
     static const char *path[4] = { "glDrawArrays", "glDrawElements", "glMultiDrawArrays", "glBegin" };
     MGLTestTarget t;
@@ -4581,7 +4581,7 @@ GPU_TEST(compat_profile, fixed_function_flat_shading_takes_each_primitives_provo
 
 // glEnd already hands quads, strips, polygons and fans over in provoking order;
 // they must not be reordered again.
-GPU_TEST(compat_profile, a_programs_flat_input_takes_each_primitives_provoking_vertex)
+REAL_GPU_TEST(compat_profile, a_programs_flat_input_takes_each_primitives_provoking_vertex)
 {
     static const char *vs =
         "#version 330 compatibility\n"
@@ -4669,7 +4669,7 @@ GPU_TEST(compat_profile, quads_say_they_do_not_follow_the_provoking_vertex_conve
 
 // A GL_ALPHA texture uploaded with GL_UNPACK_ROW_BYTES_APPLE, as Core Animation
 // sends its glyph masks: two rows of 2 texels, each row 4 bytes apart.
-GPU_TEST(compat_profile, alpha_texture_with_apple_row_bytes)
+REAL_GPU_TEST(compat_profile, alpha_texture_with_apple_row_bytes)
 {
     static const GLubyte rows[8] = { 64, 192, 9, 9,  64, 192, 9, 9 };
     MGLTestTarget t;
@@ -4718,7 +4718,7 @@ GPU_TEST(compat_profile, alpha_texture_with_apple_row_bytes)
     closeCompat(c, &t);
 }
 
-GPU_TEST(compat_profile, clip_vertex_clips_against_enabled_planes)
+REAL_GPU_TEST(compat_profile, clip_vertex_clips_against_enabled_planes)
 {
     static const char *VS =
         "#version 120\n"
@@ -4879,7 +4879,7 @@ GPU_TEST(compat_profile, arb_vertex_and_fragment_programs)
     CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
     closeCompat(c, &t);
 }
-GPU_TEST(compat_profile, fragment_only_program_runs_fixed_function_vertices)
+REAL_GPU_TEST(compat_profile, fragment_only_program_runs_fixed_function_vertices)
 {
     // like Half-Life 25th's world shader: no vertex shader, and an input
     // nothing writes that other drivers give the vertex colour

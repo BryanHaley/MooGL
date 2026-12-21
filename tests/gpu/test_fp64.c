@@ -107,7 +107,7 @@ GPU_TEST(fp64, simple_arithmetic)
 }
 
 /* 1e-10 added to 1.0 disappears in a 24-bit float and survives in a double. */
-GPU_TEST(fp64, keeps_bits_a_float_cannot)
+REAL_GPU_TEST(fp64, keeps_bits_a_float_cannot)
 {
     float r = run_scalar("double a = 1.0LF;\n"
                          "double b = a + 1.0e-10LF;\n"
@@ -130,7 +130,7 @@ GPU_TEST(fp64, division_is_more_exact_than_float)
    -2^-46, which times 2^50 is about -12. A real double is off by at most a
    few 2^-53, and three floats by far less. The 1.0 comes from the buffer so
    nothing folds it. */
-GPU_TEST(fp64, keeps_all_53_bits_by_default)
+REAL_GPU_TEST(fp64, keeps_all_53_bits_by_default)
 {
     float r = run_scalar("double one = double(r) + 1001.0LF;\n"
                          "double t = one / 7.0LF;\n"
@@ -217,7 +217,7 @@ GPU_TEST(fp64, vector_builtins_answer)
 
 /* A dmat is a struct of columns. The product, the transpose and the inverse are
    all written out by MGL, so a round trip through them has to come back. */
-GPU_TEST(fp64, matrices_multiply_and_invert)
+REAL_GPU_TEST(fp64, matrices_multiply_and_invert)
 {
     /* identity times anything is that thing */
     CHECK_NEAR(7.0f, run_scalar("dmat3 i = dmat3(1.0LF);\n"
@@ -617,7 +617,7 @@ GPU_TEST(fp64, bools_convert_to_doubles)
 
 // Values that came back wrong in the conformance suite, which picks fresh
 // random arguments on every run -- so the failures looked like a flake.
-GPU_TEST(fp64, builtins_hold_for_the_values_that_failed)
+REAL_GPU_TEST(fp64, builtins_hold_for_the_values_that_failed)
 {
     static const struct { const char *expr; double a, b; } cases[] = {
         { "normalize(u).x", 219.5, 219.625 },
@@ -705,7 +705,7 @@ static double run_vertex(const char *expr, double a, double b)
     return got[0];
 }
 
-GPU_TEST(fp64, vertex_builtins_hold_for_the_values_that_failed)
+REAL_GPU_TEST(fp64, vertex_builtins_hold_for_the_values_that_failed)
 {
     double a = 219.5, b = 219.625, len = sqrt(a * a + b * b);
     double got;
@@ -725,7 +725,7 @@ GPU_TEST(fp64, vertex_builtins_hold_for_the_values_that_failed)
 // came back wrong, a different one each run: adding two emulated doubles read
 // one element past a three-float array, and the compiler took that as licence
 // to drop the bounds check, so the merge sometimes used stack garbage.
-GPU_TEST(fp64, one_program_many_draws_with_new_values)
+REAL_GPU_TEST(fp64, one_program_many_draws_with_new_values)
 {
     static const char *VS = "#version 400 core\nuniform dvec2 u;\nflat out dvec2 result_0;\n"
                             "void main() { result_0 = normalize(u); }\n";
@@ -842,7 +842,7 @@ static double want_pow6(double x) { return x * x * x * x * x * x; }
 static double want_inv(double x) { return 1.0 / x; }
 static double want_sqrt(double x) { return sqrt(x); }
 
-GPU_TEST(fp64, long_chains_stay_exact_over_many_dispatches)
+REAL_GPU_TEST(fp64, long_chains_stay_exact_over_many_dispatches)
 {
     CHECK_EQ_INT(chain_errors("u * u * u * u * u * u", want_pow6), 0);
     CHECK_EQ_INT(chain_errors("1.0LF / u", want_inv), 0);
@@ -851,7 +851,7 @@ GPU_TEST(fp64, long_chains_stay_exact_over_many_dispatches)
 
 // A vertex stage that runs ahead of tessellation, as a compute pass: its
 // constant double attributes, and a block of doubles it hands on
-GPU_TEST(fp64, constant_double_attributes_reach_tessellation)
+REAL_GPU_TEST(fp64, constant_double_attributes_reach_tessellation)
 {
     static const char *src[4] = {
         "#version 450\n"
@@ -957,7 +957,7 @@ GPU_TEST(fp64, constant_double_attributes_reach_tessellation)
 
 // Plain double uniform arrays arrive whole, indexed by a value the shader
 // only knows at run time
-GPU_TEST(fp64, plain_double_arrays_index_at_run_time)
+REAL_GPU_TEST(fp64, plain_double_arrays_index_at_run_time)
 {
     static const char *cs =
         "#version 430 core\nlayout(local_size_x = 1) in;\n"

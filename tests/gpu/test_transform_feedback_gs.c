@@ -218,7 +218,7 @@ GPU_TEST(transform_feedback_gs, geometry_output_is_captured)
 
 // The value exercises the low mantissa bits a 24-bit float would drop, so a
 // four-byte stride or a four-byte write shows up as a wrong number.
-GPU_TEST(transform_feedback_gs, double_varying_round_trips)
+REAL_GPU_TEST(transform_feedback_gs, double_varying_round_trips)
 {
     static const GLfloat pt[2] = { 0.0f, 0.0f };
     static const GLdouble want = 1.234567890123456;
@@ -600,7 +600,7 @@ GPU_TEST(transform_feedback_gs, an_array_output_is_recorded_whole)
 // An evaluation shader's output block, recorded by xfb_offset into the
 // buffer the global qualifier names. The stand-in geometry stage left the
 // block out, and the capture table never matched "vegeta.trunk".
-GPU_TEST(transform_feedback_gs, an_evaluation_block_is_recorded)
+REAL_GPU_TEST(transform_feedback_gs, an_evaluation_block_is_recorded)
 {
     static const char *VS =
         "#version 460 core\n"
@@ -678,7 +678,7 @@ GPU_TEST(transform_feedback_gs, an_evaluation_block_is_recorded)
 
 // A dmat3 out of a geometry shader. Each dvec3 column sits on 32 bytes in the
 // stage's own buffer, and the copy into the recorded one read them as packed.
-GPU_TEST(transform_feedback_gs, a_double_matrix_is_recorded)
+REAL_GPU_TEST(transform_feedback_gs, a_double_matrix_is_recorded)
 {
     static const char *VS =
         "#version 460 core\n"

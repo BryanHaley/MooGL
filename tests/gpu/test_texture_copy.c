@@ -521,7 +521,7 @@ static bool depthLevelIs(GLenum format, GLint level, GLfloat d0, GLfloat d1)
 
 // Mipmaps of depth textures, in every depth format, per array layer, and
 // only from base level to max level. Metal's mipmap blit refuses depth.
-GPU_TEST(texture_copy, generate_mipmap_fills_the_levels_of_a_depth_texture)
+REAL_GPU_TEST(texture_copy, generate_mipmap_fills_the_levels_of_a_depth_texture)
 {
     static const GLenum formats[] = { GL_DEPTH_COMPONENT32F, GL_DEPTH32F_STENCIL8, GL_DEPTH_COMPONENT16,
                                       GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT32, GL_DEPTH24_STENCIL8 };
@@ -634,7 +634,7 @@ GPU_TEST(texture_copy, copy_tex_image_drops_integer_channels)
     glDeleteTextures(1, &d);
 }
 
-GPU_TEST(texture_copy, copy_tex_image_into_rgb_reads_alpha_one)
+REAL_GPU_TEST(texture_copy, copy_tex_image_into_rgb_reads_alpha_one)
 {
     GLubyte texels[16 * 4], back[16 * 4] = { 0 };
 
@@ -649,7 +649,7 @@ GPU_TEST(texture_copy, copy_tex_image_into_rgb_reads_alpha_one)
     glDeleteTextures(1, &d);
 }
 
-GPU_TEST(texture_copy, a_cube_face_in_another_format_keeps_the_others)
+REAL_GPU_TEST(texture_copy, a_cube_face_in_another_format_keeps_the_others)
 {
     GLubyte texels[16 * 4], zero[16 * 4] = { 0 }, back[4] = { 0 };
     GLuint src, fbo, cube;
@@ -684,7 +684,7 @@ GPU_TEST(texture_copy, a_cube_face_in_another_format_keeps_the_others)
     glDeleteTextures(1, &cube);
 }
 
-GPU_TEST(texture_copy, copy_tex_image_from_a_3d_slice_converts)
+REAL_GPU_TEST(texture_copy, copy_tex_image_from_a_3d_slice_converts)
 {
     GLubyte texels[4 * 4 * 2 * 4], back[16 * 4] = { 0 };
     GLuint src, fbo, d;

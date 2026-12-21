@@ -163,7 +163,7 @@ GPU_TEST(bindless, image_handles_need_a_level_and_layer_that_exist_of_a_complete
 
 // Handles reach the shader three ways: in a uniform block, in a storage block
 // indexed by a value the GPU picks, and built from a plain uvec2 uniform.
-GPU_TEST(bindless, compute_samples_through_handles)
+REAL_GPU_TEST(bindless, compute_samples_through_handles)
 {
     static const unsigned char red[4] = { 255, 0, 0, 255 };
     static const unsigned char green[4] = { 0, 255, 0, 255 };
@@ -232,7 +232,7 @@ GPU_TEST(bindless, compute_samples_through_handles)
     glDeleteTextures(3, tex);
 }
 
-GPU_TEST(bindless, compute_writes_an_image_by_handle)
+REAL_GPU_TEST(bindless, compute_writes_an_image_by_handle)
 {
     static const char *src =
         "#version 460 core\n"
@@ -292,7 +292,7 @@ GPU_TEST(bindless, compute_writes_an_image_by_handle)
 }
 
 // The same lookup from a fragment shader, handle in a uniform block
-GPU_TEST(bindless, fragment_samples_through_a_handle)
+REAL_GPU_TEST(bindless, fragment_samples_through_a_handle)
 {
     static const unsigned char blue[4] = { 0, 0, 255, 255 };
     static const char *vs =
@@ -452,7 +452,7 @@ GPU_TEST(bindless, a_buffer_texture_with_a_handle_cannot_change_its_buffer)
 
 // The handle program's ID table shares a fragment buffer slot with the other
 // program's block. One pass draws B, A, B; 16 bytes go inline, 64 KB as a buffer.
-GPU_TEST(bindless, a_handle_program_between_two_block_draws_leaves_the_block_alone)
+REAL_GPU_TEST(bindless, a_handle_program_between_two_block_draws_leaves_the_block_alone)
 {
     static const unsigned char blue[4] = { 0, 0, 255, 255 };
     static const float green[4] = { 0, 1, 0, 1 };
@@ -549,7 +549,7 @@ static GLuint bindlessStat(GLenum which)
     return v;
 }
 
-GPU_TEST(bindless, a_write_into_a_buffer_a_pending_draw_reads_by_handle_is_staged)
+REAL_GPU_TEST(bindless, a_write_into_a_buffer_a_pending_draw_reads_by_handle_is_staged)
 {
     static const char *vs =
         "#version 460 core\n"
@@ -631,7 +631,7 @@ GPU_TEST(bindless, a_write_into_a_buffer_a_pending_draw_reads_by_handle_is_stage
 }
 
 // Redefining calls and parameter changes are INVALID_OPERATION; texel data may still change.
-GPU_TEST(bindless, a_texture_or_sampler_with_a_handle_cannot_be_redefined)
+REAL_GPU_TEST(bindless, a_texture_or_sampler_with_a_handle_cannot_be_redefined)
 {
     static const unsigned char red[4] = { 255, 0, 0, 255 };
     unsigned char px[16] = { 0 }, block[8] = { 0 };
@@ -729,7 +729,7 @@ GPU_TEST(bindless, a_texture_or_sampler_with_a_handle_cannot_be_redefined)
 
 // A deleted texture's table slot goes to the next handle; a pending draw still
 // samples the first texture.
-GPU_TEST(bindless, a_reused_table_slot_leaves_an_earlier_draw_its_texture)
+REAL_GPU_TEST(bindless, a_reused_table_slot_leaves_an_earlier_draw_its_texture)
 {
     static const unsigned char red[4] = { 255, 0, 0, 255 }, green[4] = { 0, 255, 0, 255 };
     static const char *vs =

@@ -642,7 +642,7 @@ GPU_TEST(draw_indirect, indirect_draws_run_the_geometry_stage)
 
 // Multi-draws MGL replays one command at a time (geometry, tessellation, cull
 // distances, fans, transform feedback) still give each command its gl_DrawID.
-GPU_TEST(draw_indirect, every_replayed_multi_draw_numbers_its_commands)
+REAL_GPU_TEST(draw_indirect, every_replayed_multi_draw_numbers_its_commands)
 {
     static const char *VS =
         "#version 460 core\n"

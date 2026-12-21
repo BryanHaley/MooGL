@@ -98,7 +98,7 @@ static void pixel(const MGLTestTarget *t, int x, int y, unsigned char out[4])
 
 // The plane is moved to eye space by the inverse model-view when it is set,
 // and clips fixed-function geometry there
-GPU_TEST(compat_coverage, clip_planes_are_kept_in_eye_space_and_clip_fixed_function)
+REAL_GPU_TEST(compat_coverage, clip_planes_are_kept_in_eye_space_and_clip_fixed_function)
 {
     static const GLdouble keep_right[4] = { 1, 0, 0, 0 };
     MGLTestTarget t;
@@ -216,7 +216,7 @@ GPU_TEST(compat_coverage, decal_blends_rgba_by_texture_alpha_and_keeps_the_fragm
 }
 
 // Table 16.3: ADD sums colour; alpha multiplies, except intensity which adds
-GPU_TEST(compat_coverage, add_sums_colour_and_adds_alpha_only_for_intensity)
+REAL_GPU_TEST(compat_coverage, add_sums_colour_and_adds_alpha_only_for_intensity)
 {
     MGLTestTarget t;
     static const GLubyte q = 64;
@@ -311,7 +311,7 @@ static void at(const unsigned char *px, const MGLTestTarget *t, int x, int y, un
     } while (0)
 
 // GL 4.6 compat 10.1.5, 10.1.7, 10.1.9, 10.1.10: polygons, fans, quad strips, quads
-GPU_TEST(compat_coverage, indexed_quads_quad_strips_polygons_and_fans_fill_their_shapes)
+REAL_GPU_TEST(compat_coverage, indexed_quads_quad_strips_polygons_and_fans_fill_their_shapes)
 {
     static const GLfloat pos[][2] = {
         // quads 0..7
@@ -614,7 +614,7 @@ GPU_TEST(compat_coverage, client_vertex_array_bit_restores_arrays_pointers_and_b
 
 // compatibility 10.1 and 10.3.1: polygons and quad strips draw through a
 // program from client memory on vertex array zero
-GPU_TEST(compat_coverage, a_program_draws_polygons_and_quad_strips_from_client_memory)
+REAL_GPU_TEST(compat_coverage, a_program_draws_polygons_and_quad_strips_from_client_memory)
 {
     static const char *vs =
         "#version 330 core\n"

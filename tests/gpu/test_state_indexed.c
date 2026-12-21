@@ -190,7 +190,7 @@ GPU_TEST(state_indexed, graphics_reset_status_is_no_error)
 
 /* ---------- multisample sample position ---------- */
 
-GPU_TEST(state_indexed, get_multisamplefv_returns_sample_position)
+REAL_GPU_TEST(state_indexed, get_multisamplefv_returns_sample_position)
 {
     GLfloat pos[2] = { -1, -1 };
     GLuint rbo, fbo;

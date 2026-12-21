@@ -131,7 +131,7 @@ static int greenPixels(const MGLTestTarget *t)
 
 /* ---------- the tessellator really subdivides ---------- */
 
-GPU_TEST(tessellation, level_changes_the_geometry)
+REAL_GPU_TEST(tessellation, level_changes_the_geometry)
 {
     static const GLfloat tri[6] = { -1,-1, 1,-1, -1,1 };
     MGLTestTarget t;
@@ -235,7 +235,7 @@ GPU_TEST(tessellation, control_without_evaluation_does_not_link)
 
 // An evaluation shader on its own is legal; the control stage is then fixed
 // function and the levels come from glPatchParameterfv.
-GPU_TEST(tessellation, evaluation_without_control_links_and_draws)
+REAL_GPU_TEST(tessellation, evaluation_without_control_links_and_draws)
 {
     static const GLfloat tri[6] = { -1,-1, 1,-1, -1,1 };
     static const GLfloat inner[2] = { 1.0f, 1.0f };
@@ -291,7 +291,7 @@ GPU_TEST(tessellation, evaluation_without_control_links_and_draws)
 
 // Metal has no isoline tessellator. MGL runs isolines as quads and hands the
 // segments to a generated geometry stage, so they draw as lines.
-GPU_TEST(tessellation, isolines_draw_as_lines)
+REAL_GPU_TEST(tessellation, isolines_draw_as_lines)
 {
     static const char *tcs_iso =
         "#version 410\n"
@@ -380,7 +380,7 @@ GPU_TEST(tessellation, patch_parameters_read_back)
 // Metal lays that buffer out from each stage's own declarations. A point size
 // the control stage writes and the evaluation stage never reads used to shift
 // every vertex after the first patch.
-GPU_TEST(tessellation, ignored_control_output_keeps_the_layout)
+REAL_GPU_TEST(tessellation, ignored_control_output_keeps_the_layout)
 {
     static const char *vs =
         "#version 410\n"
@@ -448,7 +448,7 @@ GPU_TEST(tessellation, ignored_control_output_keeps_the_layout)
 
 // Point mode that reads the control stage's point size but never sets its own
 // used to lose every point. Two draws in a row also used to hang.
-GPU_TEST(tessellation, point_mode_keeps_points_that_read_point_size)
+REAL_GPU_TEST(tessellation, point_mode_keeps_points_that_read_point_size)
 {
     static const char *vs = "#version 440\nvoid main() { gl_Position = vec4(0, 0, 0, 1); }\n";
     static const char *tcs =
@@ -523,7 +523,7 @@ GPU_TEST(tessellation, point_mode_keeps_points_that_read_point_size)
     glDeleteProgram(prog);
 }
 
-GPU_TEST(tessellation, ids_read_back_through_feedback)
+REAL_GPU_TEST(tessellation, ids_read_back_through_feedback)
 {
     static const char *vs = "#version 440\nvoid main() { gl_Position = vec4(0, 0, 0, 1); }\n";
     static const char *tcs =
@@ -629,7 +629,7 @@ GPU_TEST(tessellation, ids_read_back_through_feedback)
 // own member -- but only if every stage lays them out the same way. Half of
 // the green comes from each variable, so a slot read from the wrong place
 // shows as black rather than passing.
-GPU_TEST(tessellation, a_location_shared_through_component_survives_every_stage)
+REAL_GPU_TEST(tessellation, a_location_shared_through_component_survives_every_stage)
 {
     static const GLfloat tri[6] = { -1,-1, 3,-1, -1,3 };
     static const char *vs =
@@ -717,7 +717,7 @@ GPU_TEST(tessellation, a_location_shared_through_component_survives_every_stage)
 // The evaluation stage stores to an image when Metal's own tessellator runs
 // it, with no geometry stage after it. The stores never landed there, though
 // they did behind a geometry stage.
-GPU_TEST(tessellation, evaluation_stage_stores_to_an_image)
+REAL_GPU_TEST(tessellation, evaluation_stage_stores_to_an_image)
 {
     static const char *TCS1 =
         "#version 420\n"
@@ -906,7 +906,7 @@ GPU_TEST(tessellation, outputs_sized_by_limit_constants_link)
 }
 
 // every element of a full-size patch array reaches the evaluation stage
-GPU_TEST(tessellation, a_full_patch_array_reaches_evaluation)
+REAL_GPU_TEST(tessellation, a_full_patch_array_reaches_evaluation)
 {
     static const char *src[3] = {
         "#version 440\n"
@@ -993,7 +993,7 @@ GPU_TEST(tessellation, a_full_patch_array_reaches_evaluation)
 
 // the evaluation stage reads back the levels the control stage wrote, not
 // 16-bit roundings of them
-GPU_TEST(tessellation, evaluation_reads_exact_levels)
+REAL_GPU_TEST(tessellation, evaluation_reads_exact_levels)
 {
     static const char *src[3] = {
         "#version 440\n"
@@ -1070,7 +1070,7 @@ GPU_TEST(tessellation, evaluation_reads_exact_levels)
 
 // GL reads instanced element baseinstance + instance / divisor. The vertex
 // stage that runs ahead of tessellation divided the base instance too.
-GPU_TEST(tessellation, base_instance_is_not_divided)
+REAL_GPU_TEST(tessellation, base_instance_is_not_divided)
 {
     static const char *vs =
         "#version 460 core\n"
@@ -1138,7 +1138,7 @@ GPU_TEST(tessellation, base_instance_is_not_divided)
 
 // Point mode draws through a geometry stage MGL writes. It copied a struct
 // output whole without the struct's definition.
-GPU_TEST(tessellation, a_struct_output_passes_through_point_mode)
+REAL_GPU_TEST(tessellation, a_struct_output_passes_through_point_mode)
 {
     static const char *vs =
         "#version 460 core\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
@@ -1208,7 +1208,7 @@ GPU_TEST(tessellation, a_struct_output_passes_through_point_mode)
 // Two vertex inputs in one location through component= share the attribute.
 // The second was moved to a spare attribute as if it aliased the first, which
 // the vertex stage feeding tessellation never filled.
-GPU_TEST(tessellation, component_inputs_share_one_attribute)
+REAL_GPU_TEST(tessellation, component_inputs_share_one_attribute)
 {
     static const GLfloat attr[] = { -1,-1, 0.25f,0.5f,0.75f,1,  3,-1, 0.25f,0.5f,0.75f,1,  -1,3, 0.25f,0.5f,0.75f,1 };
     static const char *vs =
@@ -1318,7 +1318,7 @@ GPU_TEST(tessellation, component_inputs_share_one_attribute)
 /* ---------- a texture only the evaluation stage samples ---------- */
 
 // Two draws in one pass with an upload between them; each sees its own texels.
-GPU_TEST(tessellation, an_upload_to_a_texture_only_the_evaluation_stage_samples_reaches_the_next_draw)
+REAL_GPU_TEST(tessellation, an_upload_to_a_texture_only_the_evaluation_stage_samples_reaches_the_next_draw)
 {
     static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
     static const GLfloat inner[2] = { 1.0f, 1.0f };
@@ -1546,18 +1546,18 @@ static void tessThenPlain(int blocks)
     mgl_target_destroy(&t);
 }
 
-GPU_TEST(tessellation, a_plain_draw_after_a_tessellated_one_sends_its_own_uniform_block)
+REAL_GPU_TEST(tessellation, a_plain_draw_after_a_tessellated_one_sends_its_own_uniform_block)
 {
     tessThenPlain(1);
 }
 
-GPU_TEST(tessellation, a_plain_draw_after_a_tessellated_one_sends_its_own_uniforms)
+REAL_GPU_TEST(tessellation, a_plain_draw_after_a_tessellated_one_sends_its_own_uniforms)
 {
     tessThenPlain(0);
 }
 
 // Atomics make device memory coherent(device); the gl_in buffer must match or Metal rejects the shader.
-GPU_TEST(tessellation, evaluation_stage_reads_gl_in_and_adds_to_a_buffer_atomically)
+REAL_GPU_TEST(tessellation, evaluation_stage_reads_gl_in_and_adds_to_a_buffer_atomically)
 {
     static const char *TCS1 =
         "#version 430\n"
@@ -1673,7 +1673,7 @@ GPU_TEST(tessellation, glsl_450_stages_link_through_gl_out_and_gl_in)
 // GL 4.6 11.1.2.1 and 13.3: transform feedback behind tessellation records
 // what the evaluation stage makes, for every domain, with the levels read from
 // a six-vertex patch. The vertex stage declares gl_Position but never writes it.
-GPU_TEST(tessellation, feedback_records_every_domain)
+REAL_GPU_TEST(tessellation, feedback_records_every_domain)
 {
     // inner 2 leaves one middle point, so every outer segment is one triangle
     static const struct { const char *layout; GLenum mode; GLuint want; } cases[] = {
@@ -1792,7 +1792,7 @@ GPU_TEST(tessellation, a_separate_evaluation_programs_uniform_has_a_location)
 // GL 4.6 11.2.2: an edge two patches share, with the same level and corners,
 // gives the same vertices in both. Neighbouring quads here are mirror images,
 // and any bit of difference in a position moves it visibly.
-GPU_TEST(tessellation, quads_sharing_an_edge_leave_no_crack)
+REAL_GPU_TEST(tessellation, quads_sharing_an_edge_leave_no_crack)
 {
     static const char *vs =
         "#version 450\n"

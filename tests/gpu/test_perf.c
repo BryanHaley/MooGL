@@ -860,7 +860,7 @@ GPU_TEST(perf, unread_texture_units_are_not_realised)
 
 // Applications read pixels into a pack buffer to collect them a frame or two
 // later; Project Zomboid's Viewpoint mod does it several times a frame.
-GPU_TEST(perf, reading_pixels_into_a_pack_buffer_does_not_wait)
+REAL_GPU_TEST(perf, reading_pixels_into_a_pack_buffer_does_not_wait)
 {
     MGLTestTarget t;
     char log[1024];
@@ -1719,7 +1719,7 @@ GPU_TEST(perf, an_alpha_func_with_the_test_off_sends_no_buffers)
 #endif
 
 // a coherent persistent mapping once written with glBufferSubData
-GPU_TEST(perf, a_coherent_mapped_buffer_is_not_rebound_every_draw)
+REAL_GPU_TEST(perf, a_coherent_mapped_buffer_is_not_rebound_every_draw)
 {
     static const float green[4] = { 0, 1, 0, 1 };
     const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
@@ -1767,7 +1767,7 @@ GPU_TEST(perf, a_coherent_mapped_buffer_is_not_rebound_every_draw)
 }
 
 // a buffer whose Metal buffer was made by glMapBufferRange
-GPU_TEST(perf, a_mapped_vertex_buffer_is_not_rebound_on_every_draw)
+REAL_GPU_TEST(perf, a_mapped_vertex_buffer_is_not_rebound_on_every_draw)
 {
     static const float quad[12] = { -1,-1, 1,-1, 1,1,  -1,-1, 1,1, -1,1 };
     MGLTestTarget t;
@@ -1859,7 +1859,7 @@ GPU_TEST(perf, a_buffer_first_used_for_indices_is_not_rebound_on_every_draw)
 }
 
 // The base game orphans a VBO and an IBO for every sprite batch.
-GPU_TEST(perf, orphaning_a_streamed_buffer_reuses_metal_storage)
+REAL_GPU_TEST(perf, orphaning_a_streamed_buffer_reuses_metal_storage)
 {
     static const char *VS_COL =
         "#version 460 core\n"
@@ -2304,7 +2304,7 @@ GPU_TEST(perf, many_passes_queue_without_waiting)
 
 // Minecraft 26 copies from a staging buffer into a uniform buffer the last draw
 // still reads, every frame. The copy renames the storage instead of waiting.
-GPU_TEST(perf, copies_into_a_busy_buffer_stay_fast)
+REAL_GPU_TEST(perf, copies_into_a_busy_buffer_stay_fast)
 {
     enum { N = 200, SIZE = 256 * 1024 };
     MGLTestTarget t;
@@ -2574,7 +2574,7 @@ GPU_TEST(perf, a_fence_keeps_the_render_pass)
 }
 
 // a readback into a PBO has just ended the pass, so the fence sends at once
-GPU_TEST(perf, a_fence_after_a_readback_sends_the_command_buffer)
+REAL_GPU_TEST(perf, a_fence_after_a_readback_sends_the_command_buffer)
 {
     MGLTestTarget t;
     char log[1024];
@@ -3120,7 +3120,7 @@ GPU_TEST(perf, a_vao_switch_with_one_program_sends_only_its_vertex_buffers)
 
 // A stage with more plain uniforms than slots reads them through a table;
 // a change copies one value into the arena and re-sends the table.
-GPU_TEST(perf, a_plain_uniform_table_change_takes_one_arena_chunk)
+REAL_GPU_TEST(perf, a_plain_uniform_table_change_takes_one_arena_chunk)
 {
     enum { N = 17 };
     char fs[4096], log[2048] = "";
@@ -3636,7 +3636,7 @@ static const char *const *childEnv(const char *fmt0, const char *fmt1, const cha
 
 // MGL_DEBUG_PASSES=<file> logs one line per render pass as it ends: label
 // (framebuffer, size, load/store per attachment, draws) and formats.
-GPU_TEST(perf, the_pass_log_describes_each_pass)
+REAL_GPU_TEST(perf, the_pass_log_describes_each_pass)
 {
     MGLTestTarget t;
     char log[1024], want[128], line[1024];
@@ -3826,7 +3826,7 @@ GPU_TEST(perf, capture_frame_never_reached_says_so_at_exit)
                  "the process ended after 2 swaps; no capture");
 }
 
-GPU_TEST(perf, an_exit_during_a_capture_says_so)
+REAL_GPU_TEST(perf, an_exit_during_a_capture_says_so)
 {
     captureChild("perf.an_exit_during_a_capture_says_so", "MGL_CAPTURE_FRAME=2", 2,
                  "the process ended during the capture of frame 3");
@@ -3834,7 +3834,7 @@ GPU_TEST(perf, an_exit_during_a_capture_says_so)
 
 // MGL_CAPTURE_FRAME=1 writes a .gputrace of the frame between swaps 1 and 2,
 // given MTL_CAPTURE_ENABLED=1
-GPU_TEST(perf, capture_frame_writes_a_gpu_trace)
+REAL_GPU_TEST(perf, capture_frame_writes_a_gpu_trace)
 {
     MGLTestTarget t;
     const char *path;
@@ -3895,7 +3895,7 @@ static void readReport(const char *path, char *line, size_t size)
     unlink(path);
 }
 
-GPU_TEST(perf, the_gpu_time_report_is_written_at_exit)
+REAL_GPU_TEST(perf, the_gpu_time_report_is_written_at_exit)
 {
     char path[600], line[1024], log[1024];
     const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp/";

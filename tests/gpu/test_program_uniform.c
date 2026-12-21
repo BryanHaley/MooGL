@@ -1101,7 +1101,7 @@ GPU_TEST(program_uniform, fragment_samplers_up_to_the_limit_link)
 // Past 16 samplers the textures go through one argument buffer. A sampler
 // only an uncalled function reads used to take its first slot, so binding
 // its unit replaced the first sampler's texture.
-GPU_TEST(program_uniform, a_sampler_no_called_function_reads_takes_no_texture_table_slot)
+REAL_GPU_TEST(program_uniform, a_sampler_no_called_function_reads_takes_no_texture_table_slot)
 {
     static const char *VS =
         "#version 330\n"
@@ -1314,7 +1314,7 @@ static void atlasDraw(GLuint prog, GLsizei samples, bool want_cut, int *red, int
 // Viewpoint's far sprites: over 16 samplers, atlas pages picked by a switch,
 // alpha-cut texels, and samplers only uncalled functions read, on units of
 // their own. The unread sampler's texture used to cover page 0.
-GPU_TEST(program_uniform, a_far_sprite_cut_from_its_atlas_page_keeps_the_clear_beside_an_unread_sampler)
+REAL_GPU_TEST(program_uniform, a_far_sprite_cut_from_its_atlas_page_keeps_the_clear_beside_an_unread_sampler)
 {
     static const char *FS =
         "#version 330\n"
@@ -1717,7 +1717,7 @@ GPU_TEST(program_uniform, struct_uniforms_reach_compute)
 }
 
 // More plain uniforms than Metal has buffer slots, all read by one stage
-GPU_TEST(program_uniform, more_plain_uniforms_than_buffer_slots)
+REAL_GPU_TEST(program_uniform, more_plain_uniforms_than_buffer_slots)
 {
     enum { N = 40 };
     static const char *vs =
@@ -1788,7 +1788,7 @@ GPU_TEST(program_uniform, more_plain_uniforms_than_buffer_slots)
     mgl_target_destroy(&t);
 }
 
-GPU_TEST(program_uniform, a_table_uniform_both_stages_read_updates_both)
+REAL_GPU_TEST(program_uniform, a_table_uniform_both_stages_read_updates_both)
 {
     enum { N = 17 };
     char vs[4096], fs[4096], log[2048] = "";
@@ -1870,7 +1870,7 @@ GPU_TEST(program_uniform, a_table_uniform_both_stages_read_updates_both)
 
 // Changed one at a time between draws in one pass, after a flush, and after
 // a vertex array switch.
-GPU_TEST(program_uniform, a_table_uniform_changed_between_draws_is_seen_by_each_draw)
+REAL_GPU_TEST(program_uniform, a_table_uniform_changed_between_draws_is_seen_by_each_draw)
 {
     enum { N = 40, AREAS = 6, AW = 8, AH = 8 };
     static const char *vs =

@@ -410,7 +410,7 @@ GPU_TEST(framebuffer_dsa, named_attachment_query)
 
 /* ---------- glRenderbufferStorageMultisample ---------- */
 
-GPU_TEST(framebuffer_dsa, renderbuffer_multisample)
+REAL_GPU_TEST(framebuffer_dsa, renderbuffer_multisample)
 {
     GLuint rb = 0;
     GLint samples = -1;
@@ -670,7 +670,7 @@ GPU_TEST(framebuffer_dsa, integer_renderbuffer_readback)
    harness case: create, give storage through the DSA entry point, query every
    renderbuffer parameter, attach it and query the attachment. */
 
-GPU_TEST(framebuffer_dsa, renderbuffer_storage_multisample_dsa)
+REAL_GPU_TEST(framebuffer_dsa, renderbuffer_storage_multisample_dsa)
 {
     GLuint rb = 0, fb = 0;
     GLint v = -1;
@@ -1141,7 +1141,7 @@ static GLuint dsStencilAfterBlit(int src_samples, GLuint *depth_out)
     return packed[5 * 16 + 5] & 0xFF;
 }
 
-GPU_TEST(framebuffer_dsa, depth_and_stencil_survive_a_blit)
+REAL_GPU_TEST(framebuffer_dsa, depth_and_stencil_survive_a_blit)
 {
     GLuint d = 0;
     GLuint s = dsStencilAfterBlit(0, &d);
@@ -1158,7 +1158,7 @@ GPU_TEST(framebuffer_dsa, depth_and_stencil_survive_a_blit)
 
 // A single-sampled depth-stencil image blitted into a multisampled one fills
 // every sample, so resolving it back gives the same values.
-GPU_TEST(framebuffer_dsa, depth_and_stencil_blit_into_multisample)
+REAL_GPU_TEST(framebuffer_dsa, depth_and_stencil_blit_into_multisample)
 {
     GLuint fb[3], rb[3];
     GLuint packed[16 * 16];
@@ -1201,7 +1201,7 @@ GPU_TEST(framebuffer_dsa, depth_and_stencil_blit_into_multisample)
 
 // A draw tested against a multisampled stencil buffer, then the colour
 // resolved to a single-sampled target.
-GPU_TEST(framebuffer_dsa, stencil_tested_draw_into_multisample_resolves)
+REAL_GPU_TEST(framebuffer_dsa, stencil_tested_draw_into_multisample_resolves)
 {
     static const char *vs = "#version 460\nlayout(location = 0) in vec4 pos;\nvoid main() { gl_Position = pos; }\n";
     static const char *fs = "#version 460\nout vec4 color;\nvoid main() { color = vec4(1, 0, 0, 1); }\n";
@@ -1268,7 +1268,7 @@ GPU_TEST(framebuffer_dsa, stencil_tested_draw_into_multisample_resolves)
 
 // A draw into a multisampled depth-stencil framebuffer with no colour image
 // writes the stencil, and a blit resolves it.
-GPU_TEST(framebuffer_dsa, draw_into_multisample_depth_only)
+REAL_GPU_TEST(framebuffer_dsa, draw_into_multisample_depth_only)
 {
     static const char *vs = "#version 460\nlayout(location = 0) in vec4 pos;\nvoid main() { gl_Position = pos; }\n";
     static const char *fs = "#version 460\nout vec4 color;\nvoid main() { color = vec4(1); }\n";
@@ -1341,7 +1341,7 @@ GPU_TEST(framebuffer_dsa, draw_into_multisample_depth_only)
 
 // A drawn depth ramp blitted into a multisampled image and resolved back keeps
 // its values. Metal copied across sample counts, which it cannot do.
-GPU_TEST(framebuffer_dsa, a_depth_ramp_round_trips_through_multisample)
+REAL_GPU_TEST(framebuffer_dsa, a_depth_ramp_round_trips_through_multisample)
 {
     static const char *vs = "#version 460\nlayout(location = 0) in vec4 pos;\nvoid main() { gl_Position = pos; }\n";
     static const char *fs = "#version 460\nout vec4 color;\nvoid main() { color = vec4(1); }\n";

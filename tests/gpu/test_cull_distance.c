@@ -442,7 +442,7 @@ static GLuint linkTess(const char *vs, const char *tcs, const char *tes, const c
     return ok ? p : 0;
 }
 
-GPU_TEST(cull_distance, a_tessellation_stage_can_cull_a_whole_patch)
+REAL_GPU_TEST(cull_distance, a_tessellation_stage_can_cull_a_whole_patch)
 {
     static const char *vs =
         "#version 450\n"
@@ -525,7 +525,7 @@ GPU_TEST(cull_distance, a_tessellation_stage_can_cull_a_whole_patch)
 
 // gl_CullDistance and gl_ClipDistance need no declaration; constant
 // indices size them.
-GPU_TEST(cull_distance, a_tessellation_stage_culls_and_clips_with_undeclared_distances)
+REAL_GPU_TEST(cull_distance, a_tessellation_stage_culls_and_clips_with_undeclared_distances)
 {
     static const char *vs =
         "#version 450\n"
@@ -693,7 +693,7 @@ GPU_TEST(cull_distance, a_fragment_shader_reads_the_distances_back)
 
 // Clip and cull distances written by the vertex stage travel through the
 // control and evaluation stages, which pass them on the way any output goes.
-GPU_TEST(cull_distance, distances_pass_through_tessellation)
+REAL_GPU_TEST(cull_distance, distances_pass_through_tessellation)
 {
     static const char *vs =
         "#version 450\n"
@@ -913,7 +913,7 @@ static int drawnBy(GLuint prog, float d, GLenum mode, const void *idx, GLenum ty
 
 // A restart index ends the primitive in a culled draw too, and adjacency
 // modes cull. Kept output must match the program without distances.
-GPU_TEST(cull_distance, a_culled_draw_follows_restarts_and_adjacency)
+REAL_GPU_TEST(cull_distance, a_culled_draw_follows_restarts_and_adjacency)
 {
 #define R 0xFFFFFFFFu
     static const struct { GLenum mode; int n; GLuint idx[12]; } cases[] = {
@@ -971,7 +971,7 @@ GPU_TEST(cull_distance, a_culled_draw_follows_restarts_and_adjacency)
 }
 
 // Instance i covers column i of four.
-GPU_TEST(cull_distance, instances_cull_one_by_one)
+REAL_GPU_TEST(cull_distance, instances_cull_one_by_one)
 {
     static const char *vs =
         "#version 460 core\n"
@@ -1710,7 +1710,7 @@ GPU_TEST(cull_distance, a_culled_draw_keeps_the_linked_interface)
 // through function-like macros, with an unused clip macro. Clip distance 1
 // keeps the right half; cull distance 2 (or 7) culls. The second case
 // follows a draw with seven negative clip distances.
-GPU_TEST(cull_distance, distances_written_through_macros_cull_and_clip_as_linked)
+REAL_GPU_TEST(cull_distance, distances_written_through_macros_cull_and_clip_as_linked)
 {
     static const struct { const char *what, *vs; int clips, kept; } cases[] = {
         { "implicit sizes, written through macros",

@@ -75,7 +75,7 @@ static void nearest(GLenum target)
 
 // An RGB image drawn into keeps whatever alpha the shader wrote in Metal's
 // RGBA storage; GL has no alpha there and reads 1
-GPU_TEST(texture_channels, drawn_rgb_image_reads_alpha_as_one)
+REAL_GPU_TEST(texture_channels, drawn_rgb_image_reads_alpha_as_one)
 {
     static const char *FILL =
         "#version 460 core\n"
@@ -152,7 +152,7 @@ GPU_TEST(texture_channels, depth_texture_reads_zero_and_one_elsewhere)
 }
 
 // GL_STENCIL_INDEX samples the stencil half of a depth-stencil texture
-GPU_TEST(texture_channels, stencil_mode_reads_the_stencil)
+REAL_GPU_TEST(texture_channels, stencil_mode_reads_the_stencil)
 {
     static const char *READ =
         "#version 460 core\n"
@@ -235,7 +235,7 @@ GPU_TEST(texture_channels, framebuffer_srgb_decides_the_encoding)
 }
 
 // a swizzle applies to sampling only; the texture can still be drawn into
-GPU_TEST(texture_channels, swizzled_texture_can_be_drawn_into)
+REAL_GPU_TEST(texture_channels, swizzled_texture_can_be_drawn_into)
 {
     static const char *FILL =
         "#version 460 core\n"

@@ -2,6 +2,8 @@
 
 This file maps the GL 4.6 core spec, and the compatibility features MooGL supports, to the tests that check them. **Fast tier** names the main `tests/gpu` suites (and `tests/unit` where marked), with a few tests in brackets; it is not a full list. **Full tier adds** names `tests/spec` suites and CTS groups. CTS lists are shortened: KHR = `KHR-GL46`, Single = `KHR-Single-GL46`, ES3 = `dEQP-GL45-ES3.functional`, ES31 = `dEQP-GL45-ES31.functional`. **Fast coverage** says how well the fast tier alone covers the section: `good` means its main rules have fast tests, `basic` means it is drawn or used end to end but some main rules are only checked in the full tier, and `thin` means little or nothing in the fast tier checks it. `n/a` means the section has no rules of its own to test.
 
+The `tests/gpu` cases marked `REAL_GPU_TEST` run in the full tier, not the fast tier, so a fast suite named here may run only some of its tests there. The **Fast coverage** grades were set before those were moved.
+
 ## Core profile
 
 | Chapter | Fast tier | Full tier adds | Fast coverage |

@@ -457,7 +457,7 @@ static void putIndices(GLenum type, const GLuint *in, int n, GLuint restart_as)
 
 /* A restart ends the primitive in list modes too (GL 4.6 10.3.6). Compared
    with the same list written without the restart. */
-GPU_TEST(index_restart, a_restart_in_a_list_draws_no_vertex)
+REAL_GPU_TEST(index_restart, a_restart_in_a_list_draws_no_vertex)
 {
     static const char *vs =
         "#version 460 core\n"
@@ -551,7 +551,7 @@ GPU_TEST(index_restart, a_restart_in_a_list_draws_no_vertex)
 
 /* ---------- what an indirect list draw with restart on costs ---------- */
 
-GPU_TEST(index_restart, an_indirect_list_draw_with_restart_on_waits_and_scans_only_as_it_must)
+REAL_GPU_TEST(index_restart, an_indirect_list_draw_with_restart_on_waits_and_scans_only_as_it_must)
 {
     enum { N = 1 << 20 };
     static const GLushort quads[12] = { 0, 1, 2, 0, 2, 3,  4, 5, 6, 4, 6, 7 };

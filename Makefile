@@ -507,12 +507,14 @@ nocompat_dir := $(build_dir)/nocompat
 report = python3 tools/report_results.py $(if $(GITHUB_STEP_SUMMARY),--summary "$(GITHUB_STEP_SUMMARY)")
 CTS_SUITES := KHR-GL46 KHR-GL42-COMPAT KHR-Single-GL46 dEQP-GL45-ES3 dEQP-GL45-ES31
 
-# the runners' own exit codes are ignored; the report decides
+# REAL_GPU=1 also runs the REAL_GPU_TEST cases, as the full tier does.
+# The runners' own exit codes are ignored; the report decides.
+core_flags = --require-gpu $(if $(REAL_GPU),,--skip-real-gpu)
 test-fast: $(test_exe)
 	@mkdir -p $(results_dir)
-	-$(test_exe) --require-gpu --json $(results_dir)/core.json
+	-$(test_exe) $(core_flags) --json $(results_dir)/core.json
 	$(MAKE) build_dir=$(nocompat_dir) MGL_NO_COMPAT=1 tests
-	-$(nocompat_dir)/mgl_tests --require-gpu --json $(results_dir)/core-nocompat.json
+	-$(nocompat_dir)/mgl_tests $(core_flags) --json $(results_dir)/core-nocompat.json
 	$(report) --name "core tests" $(results_dir)/core.json; a=$$?; \
 	$(report) --name "core tests, no compatibility profile" $(results_dir)/core-nocompat.json && exit $$a
 

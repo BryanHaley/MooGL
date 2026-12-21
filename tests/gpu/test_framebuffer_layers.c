@@ -153,7 +153,7 @@ GPU_TEST(framebuffer_layers, draws_into_the_attached_cube_face)
     glDeleteTextures(1, &tex);
 }
 
-GPU_TEST(framebuffer_layers, draws_into_the_attached_3d_slice)
+REAL_GPU_TEST(framebuffer_layers, draws_into_the_attached_3d_slice)
 {
     GLubyte zero[4 * 4 * 4 * 4] = { 0 }, px[4 * 4 * 4 * 4];
     GLuint tex, fb;
@@ -303,7 +303,7 @@ GPU_TEST(framebuffer_layers, draw_buffer_picks_the_attachment)
 }
 
 // a GL_NONE slot writes nowhere, and a later slot still gets its own output
-GPU_TEST(framebuffer_layers, draw_buffers_leave_a_none_slot_alone)
+REAL_GPU_TEST(framebuffer_layers, draw_buffers_leave_a_none_slot_alone)
 {
     static const char *TWO =
         "#version 460 core\n"
@@ -337,7 +337,7 @@ GPU_TEST(framebuffer_layers, draw_buffers_leave_a_none_slot_alone)
 }
 
 // glClearBuffer's drawbuffer is a slot in glDrawBuffers' list
-GPU_TEST(framebuffer_layers, clear_buffer_clears_the_draw_buffer_slot)
+REAL_GPU_TEST(framebuffer_layers, clear_buffer_clears_the_draw_buffer_slot)
 {
     static const GLfloat white[4] = { 1, 1, 1, 1 };
     GLuint a = rgba_tex(), b = rgba_tex(), fb = fbo_for();
@@ -536,7 +536,7 @@ GPU_TEST(framebuffer_layers, frag_depth_and_plain_draws_share_a_pass)
 }
 
 // Metal leaves a DontCare attachment undefined, so every pass must store what it loaded.
-GPU_TEST(framebuffer_layers, layered_attachments_keep_their_layers_across_passes_that_do_not_write_them)
+REAL_GPU_TEST(framebuffer_layers, layered_attachments_keep_their_layers_across_passes_that_do_not_write_them)
 {
     static const char *gs =
         "#version 460 core\n"

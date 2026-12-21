@@ -357,7 +357,7 @@ GPU_TEST(image_store, atomics_on_cube_and_cube_array_images)
 // A texture bound to an image unit as another format of its size reads its
 // texels as that format. Metal needs the texture made for such views, so
 // the first cast remakes it and carries its contents across.
-GPU_TEST(image_store, a_cast_reads_the_same_bytes_as_another_format)
+REAL_GPU_TEST(image_store, a_cast_reads_the_same_bytes_as_another_format)
 {
     static const char *cs =
         "#version 450\n"
@@ -778,7 +778,7 @@ static void castRound(int kind, ivec4_t *out)
 
 // The fragment-shader round came back with nothing counted on its unsigned
 // image whenever an earlier round had run in the same context.
-GPU_TEST(image_store, a_cast_round_after_another_still_counts)
+REAL_GPU_TEST(image_store, a_cast_round_after_another_still_counts)
 {
     ivec4_t got;
 
@@ -934,7 +934,7 @@ static GLint laterStageStore(GLenum type, GLbitfield bit, const char *src)
     return got[0];
 }
 
-GPU_TEST(image_store, geometry_and_evaluation_stages_write_without_a_fragment_stage)
+REAL_GPU_TEST(image_store, geometry_and_evaluation_stages_write_without_a_fragment_stage)
 {
     static const char *gs =
         "#version 430 core\n"
@@ -1154,7 +1154,7 @@ GPU_TEST(image_store, cube_array_copies_from_a_vertex_shader)
 
 // one layer of an array or 3D texture bound as a 2D image, rebound layer by
 // layer with no barrier between the draws
-GPU_TEST(image_store, single_layers_copy_as_2d_images)
+REAL_GPU_TEST(image_store, single_layers_copy_as_2d_images)
 {
     static const char *fs =
         "#version 460 core\n"
@@ -1304,7 +1304,7 @@ GPU_TEST(image_store, separable_image_arrays_write_their_own_layers)
 
 // A multisampled image unit stores and loads each sample on its own, and what
 // it stored is what sampling the texture then sees
-GPU_TEST(image_store, multisampled_images_keep_each_sample)
+REAL_GPU_TEST(image_store, multisampled_images_keep_each_sample)
 {
     static const char *store =
         "#version 450\nlayout(local_size_x = 4, local_size_y = 4) in;\n"
@@ -1428,7 +1428,7 @@ GPU_TEST(image_store, an_empty_image_buffer_unit_does_not_load_another_programs_
 }
 
 // A context keeps at most 16 stand-ins of a kind, reused oldest first.
-GPU_TEST(image_store, dispatches_to_an_empty_image_buffer_unit_keep_a_bounded_number_of_stand_ins)
+REAL_GPU_TEST(image_store, dispatches_to_an_empty_image_buffer_unit_keep_a_bounded_number_of_stand_ins)
 {
     static const char *cs =
         "#version 450\nlayout(local_size_x = 1) in;\n"
@@ -1477,7 +1477,7 @@ GPU_TEST(image_store, dispatches_to_an_empty_image_buffer_unit_keep_a_bounded_nu
 
 // imageSize from a helper function, on one layer of a multisampled array and
 // on a whole one
-GPU_TEST(image_store, multisampled_array_image_sizes)
+REAL_GPU_TEST(image_store, multisampled_array_image_sizes)
 {
     static const char *cs =
         "#version 450\nlayout(local_size_x = 1) in;\n"
@@ -1524,7 +1524,7 @@ GPU_TEST(image_store, multisampled_array_image_sizes)
 
 // A fragment shader loads every sample of a cleared multisampled texture and
 // of both layers of a multisampled array bound whole
-GPU_TEST(image_store, fragment_loads_multisampled_images)
+REAL_GPU_TEST(image_store, fragment_loads_multisampled_images)
 {
     static const char *vs =
         "#version 420 core\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
@@ -2183,7 +2183,7 @@ static void unitSwitchInStage(const char *what, const char *vs, const char *tcs,
     mgl_target_destroy(&target);
 }
 
-GPU_TEST(image_store, later_stages_follow_their_unit_from_bound_to_unbound_and_back)
+REAL_GPU_TEST(image_store, later_stages_follow_their_unit_from_bound_to_unbound_and_back)
 {
     static const char *vs_plain = "#version 430 core\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n";
     static const char *vs_ops =

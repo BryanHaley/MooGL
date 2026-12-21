@@ -267,7 +267,7 @@ static void rboRound(int i)
 }
 
 // A renderbuffer's storage, and each storage it replaced, stayed behind.
-GPU_TEST(memory, renderbuffers_are_given_back)
+REAL_GPU_TEST(memory, renderbuffers_are_given_back)
 {
     long grew = growthOver(rboRound, 60);
 
@@ -327,7 +327,7 @@ static void objectRound(int i)
 
 // Deleted textures and vertex arrays kept their structs, a texture its
 // sampler state, and every label stayed in the list.
-GPU_TEST(memory, deleted_objects_and_labels_are_given_back)
+REAL_GPU_TEST(memory, deleted_objects_and_labels_are_given_back)
 {
     long grew = growthOver(objectRound, 400);
     GLuint tex = 0;
@@ -347,7 +347,7 @@ GPU_TEST(memory, deleted_objects_and_labels_are_given_back)
 extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
 
 // A destroyed context gives back its objects and its renderer.
-GPU_TEST(memory, destroyed_contexts_are_given_back)
+REAL_GPU_TEST(memory, destroyed_contexts_are_given_back)
 {
     GLMContext mine = MGLgetCurrentContext();
     long grew;

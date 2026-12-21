@@ -358,7 +358,7 @@ GPU_TEST(buffer_dsa, clear_named_buffer_rejects_unknown_name)
 
 /* ---------- glMapNamedBuffer ---------- */
 
-GPU_TEST(buffer_dsa, map_named_buffer_read_write)
+REAL_GPU_TEST(buffer_dsa, map_named_buffer_read_write)
 {
     GLuint b = 0;
     float src[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
@@ -420,7 +420,7 @@ GPU_TEST(buffer_dsa, map_named_buffer_rejects_already_mapped)
 
 /* ---------- glFlushMappedNamedBufferRange ---------- */
 
-GPU_TEST(buffer_dsa, flush_mapped_named_buffer_range)
+REAL_GPU_TEST(buffer_dsa, flush_mapped_named_buffer_range)
 {
     GLuint b = 0;
     float data[4] = { 0 };
@@ -448,7 +448,7 @@ GPU_TEST(buffer_dsa, flush_mapped_named_buffer_range)
     glDeleteBuffers(1, &b);
 }
 
-GPU_TEST(buffer_dsa, flush_mapped_named_buffer_rejects_bad_args)
+REAL_GPU_TEST(buffer_dsa, flush_mapped_named_buffer_rejects_bad_args)
 {
     GLuint b = 0;
     void *p;
@@ -587,7 +587,7 @@ GPU_TEST(buffer_dsa, get_named_buffer_parameteri64v_rejects_unknown_name)
 
 /* ---------- combined DSA lifecycle ---------- */
 
-GPU_TEST(buffer_dsa, full_dsa_lifecycle_without_bind)
+REAL_GPU_TEST(buffer_dsa, full_dsa_lifecycle_without_bind)
 {
     GLuint b = 0;
     float data[4] = { 0 };

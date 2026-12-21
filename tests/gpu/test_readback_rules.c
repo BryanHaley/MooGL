@@ -90,7 +90,7 @@ GPU_TEST(readback_rules, packed_types_keep_their_component_counts)
 
 /* ---------- readback into a pixel pack buffer ---------- */
 
-GPU_TEST(readback_rules, get_tex_image_writes_into_a_pack_buffer)
+REAL_GPU_TEST(readback_rules, get_tex_image_writes_into_a_pack_buffer)
 {
     // With GL_PIXEL_PACK_BUFFER bound, the pointer is an offset into it.
     // glGetTexImage ignored the binding and rejected the NULL pointer.
@@ -135,7 +135,7 @@ GPU_TEST(readback_rules, get_tex_image_writes_into_a_pack_buffer)
     glDeleteTextures(1, &tex);
 }
 
-GPU_TEST(readback_rules, an_unsynchronized_write_map_is_not_overwritten_by_an_earlier_read)
+REAL_GPU_TEST(readback_rules, an_unsynchronized_write_map_is_not_overwritten_by_an_earlier_read)
 {
     MGLTestTarget t;
     GLuint pbo = 0;
@@ -347,7 +347,7 @@ GPU_TEST(readback_rules, skip_images_does_not_move_a_two_dimensional_read)
 // A sub-image read stays inside the level: a 2D image has one slice, a 1D one
 // one row, a multisample image cannot be read at all, and a compressed read
 // past the edge is a bad value. These were let through or gave the wrong error.
-GPU_TEST(readback_rules, sub_image_reads_stay_inside_the_level)
+REAL_GPU_TEST(readback_rules, sub_image_reads_stay_inside_the_level)
 {
     GLuint tex[4];
     GLubyte out[4096];

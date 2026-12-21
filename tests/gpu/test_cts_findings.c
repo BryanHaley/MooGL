@@ -449,7 +449,7 @@ GPU_TEST(cts_findings, scissored_depth_stencil_blit_from_a_renderbuffer_framebuf
 // KHR-GL46.framebuffer_blit.multisampled_to_singlesampled_blit_depth_config_test:
 // a multisampled D24S8 texture at DEPTH_STENCIL_ATTACHMENT, no colour, resolved
 // into the surface framebuffer's depth.
-GPU_TEST(cts_findings, multisampled_depth_blit_into_a_renderbuffer_framebuffer)
+REAL_GPU_TEST(cts_findings, multisampled_depth_blit_into_a_renderbuffer_framebuffer)
 {
     GLuint rbo[2], src, dst, tex;
     GLfloat d = -1.0f;

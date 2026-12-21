@@ -22,7 +22,7 @@ failed=()
 for step in "${steps[@]}"; do
     echo "== $step"
     case "$step" in
-        fast)   make -j"$jobs" test-fast ;;
+        fast)   make -j"$jobs" test-fast REAL_GPU=1 ;;
         spec)   make -j"$jobs" spec-check ;;
         window) make -j"$jobs" window-test ;;
         *)      make -j"$jobs" cts-check SUITE="$step" ;;

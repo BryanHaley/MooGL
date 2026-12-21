@@ -101,12 +101,15 @@ void mgl_test_skip(const char *reason)
 
 int mgl_test_is_skipped(void) { return g_this_skipped; }
 
+static int g_skip_real_gpu;
+
 // pat is one substring, or several separated by commas (matches any of them)
 static int matches(const char *pat, const MGLTestCase *tc)
 {
     char full[256];
     const char *p = pat;
 
+    if (g_skip_real_gpu && tc->real_gpu) return 0;
     if (!pat || !*pat) return 1;
 
     snprintf(full, sizeof full, "%s.%s", tc->suite, tc->name);
@@ -342,6 +345,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--no-gpu"))  allow_gpu = 0;
         else if (!strcmp(argv[i], "--require-gpu")) require_gpu = 1;
         else if (!strcmp(argv[i], "--verbose")) g_verbose = 1;
+        else if (!strcmp(argv[i], "--skip-real-gpu")) g_skip_real_gpu = 1;
         else if (!strcmp(argv[i], "--filter") && i + 1 < argc) filter = argv[++i];
         else if (!strcmp(argv[i], "--json")   && i + 1 < argc) json_path = argv[++i];
         else if (!strcmp(argv[i], "--shuffle") && i + 1 < argc)
@@ -352,7 +356,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--help"))
         {
             printf("usage: %s [--list] [--filter PAT[,PAT...]] [--no-gpu] [--require-gpu] [--verbose]\n"
-                   "          [--shuffle SEED] [--json FILE]\n", argv[0]);
+                   "          [--shuffle SEED] [--json FILE] [--skip-real-gpu]\n", argv[0]);
             return 0;
         }
         else
@@ -369,7 +373,7 @@ int main(int argc, char **argv)
     {
         for (MGLTestCase *tc = g_head; tc; tc = tc->next)
             if (matches(filter, tc))
-                printf("%s.%s%s\n", tc->suite, tc->name, tc->needs_gpu ? " [gpu]" : "");
+                printf("%s.%s%s\n", tc->suite, tc->name, tc->real_gpu ? " [real gpu]" : tc->needs_gpu ? " [gpu]" : "");
 
         return 0;
     }

@@ -555,7 +555,7 @@ GPU_TEST(texture_compressed, a_block_rectangle_comes_out_of_a_wider_image)
 // A compressed level keeps one row per row of 4x4 blocks. The array upload
 // stepped from layer to layer by pixel rows, so every layer after the first
 // was read from four times too far in.
-GPU_TEST(texture_compressed, each_layer_of_a_compressed_array_is_its_own)
+REAL_GPU_TEST(texture_compressed, each_layer_of_a_compressed_array_is_its_own)
 {
     static const char *vs =
         "#version 430 core\n"
@@ -725,7 +725,7 @@ GPU_TEST(texture_compressed, rgtc_upload_honours_swap_bytes)
 
 /* ASTC is advertised, since Apple GPUs decode it themselves. One constant-
    colour block ("void extent") of magenta has to sample as magenta. */
-GPU_TEST(texture_compressed, astc_decodes_when_sampled)
+REAL_GPU_TEST(texture_compressed, astc_decodes_when_sampled)
 {
     static const unsigned char magenta[16] = {
         0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,

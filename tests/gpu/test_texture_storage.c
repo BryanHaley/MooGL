@@ -617,7 +617,7 @@ GPU_TEST(texture_storage, bind_texture_unit)
 
 /* ---------- multisample stubs ---------- */
 
-GPU_TEST(texture_storage, tex_image_2D_multisample_stub)
+REAL_GPU_TEST(texture_storage, tex_image_2D_multisample_stub)
 {
     GLuint t = 0;
 
@@ -630,7 +630,7 @@ GPU_TEST(texture_storage, tex_image_2D_multisample_stub)
     glDeleteTextures(1, &t);
 }
 
-GPU_TEST(texture_storage, tex_image_3D_multisample_stub)
+REAL_GPU_TEST(texture_storage, tex_image_3D_multisample_stub)
 {
     GLuint t = 0;
 
@@ -643,7 +643,7 @@ GPU_TEST(texture_storage, tex_image_3D_multisample_stub)
     glDeleteTextures(1, &t);
 }
 
-GPU_TEST(texture_storage, tex_storage_2D_multisample_stub)
+REAL_GPU_TEST(texture_storage, tex_storage_2D_multisample_stub)
 {
     GLuint t = 0;
 
@@ -656,7 +656,7 @@ GPU_TEST(texture_storage, tex_storage_2D_multisample_stub)
     glDeleteTextures(1, &t);
 }
 
-GPU_TEST(texture_storage, tex_storage_3D_multisample_stub)
+REAL_GPU_TEST(texture_storage, tex_storage_3D_multisample_stub)
 {
     GLuint t = 0;
 
@@ -669,7 +669,7 @@ GPU_TEST(texture_storage, tex_storage_3D_multisample_stub)
     glDeleteTextures(1, &t);
 }
 
-GPU_TEST(texture_storage, texture_storage_2D_multisample_dsa)
+REAL_GPU_TEST(texture_storage, texture_storage_2D_multisample_dsa)
 {
     GLuint t = 0;
 
@@ -681,7 +681,7 @@ GPU_TEST(texture_storage, texture_storage_2D_multisample_dsa)
     glDeleteTextures(1, &t);
 }
 
-GPU_TEST(texture_storage, texture_storage_3D_multisample_dsa)
+REAL_GPU_TEST(texture_storage, texture_storage_3D_multisample_dsa)
 {
     GLuint t = 0;
 
@@ -1259,7 +1259,7 @@ GPU_TEST(texture_storage, a_1d_array_keeps_its_layers_at_every_level)
 // A small texture is filled straight from the CPU when it is made; every level
 // and layer has to land, and a later update, after the GPU has drawn with it,
 // has to land too
-GPU_TEST(texture_storage, a_small_texture_keeps_every_level_and_later_updates)
+REAL_GPU_TEST(texture_storage, a_small_texture_keeps_every_level_and_later_updates)
 {
     static const char *VS =
         "#version 460 core\n"
@@ -1364,7 +1364,7 @@ GPU_TEST(texture_storage, rgb9_e5_copies_arrive_whole)
 }
 
 // what was drawn into level 0 survives glGenerateMipmap making room for the rest
-GPU_TEST(texture_storage, a_drawn_level_survives_generating_mipmaps)
+REAL_GPU_TEST(texture_storage, a_drawn_level_survives_generating_mipmaps)
 {
     GLuint tex, fbo;
     GLfloat px[4] = { 0 };
@@ -1723,7 +1723,7 @@ GPU_TEST(texture_storage, levels_given_smallest_first_at_a_new_size_are_all_kept
     glDeleteBuffers(1, &pbo);
 }
 
-GPU_TEST(texture_storage, a_level_of_the_wrong_size_keeps_its_texels_and_sub_images)
+REAL_GPU_TEST(texture_storage, a_level_of_the_wrong_size_keeps_its_texels_and_sub_images)
 {
     static GLubyte got[6 * 6 * 6 * 4];
     GLubyte sub[2 * 2 * 4];

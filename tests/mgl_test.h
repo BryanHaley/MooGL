@@ -25,6 +25,7 @@ typedef struct MGLTestCase {
     const char *name;
     MGLTestFn   fn;
     int         needs_gpu;
+    int         real_gpu;
     struct MGLTestCase *next;
 } MGLTestCase;
 
@@ -40,19 +41,22 @@ void mgl_test_fail(const char *file, int line, const char *fmt, ...);
 void mgl_test_skip(const char *reason);
 int  mgl_test_is_skipped(void);
 
-#define MGL_TEST_IMPL(suite_, name_, gpu_)                                    \
+#define MGL_TEST_IMPL(suite_, name_, gpu_, real_)                             \
     static void mgl_test_##suite_##_##name_(void);                            \
     static MGLTestCase mgl_tc_##suite_##_##name_ = {                          \
-        #suite_, #name_, mgl_test_##suite_##_##name_, gpu_, NULL };           \
+        #suite_, #name_, mgl_test_##suite_##_##name_, gpu_, real_, NULL };    \
     __attribute__((constructor))                                              \
     static void mgl_reg_##suite_##_##name_(void) {                            \
         mgl_test_register(&mgl_tc_##suite_##_##name_);                        \
     }                                                                         \
     static void mgl_test_##suite_##_##name_(void)
 
-// TEST runs on CPU only; GPU_TEST needs a live Metal context
-#define TEST(suite_, name_)     MGL_TEST_IMPL(suite_, name_, 0)
-#define GPU_TEST(suite_, name_) MGL_TEST_IMPL(suite_, name_, 1)
+// TEST runs on CPU only; GPU_TEST needs a live Metal context. REAL_GPU_TEST
+// fails in the macOS Container's software Metal, so the fast tier leaves it
+// out (--skip-real-gpu) and the full tier runs it.
+#define TEST(suite_, name_)          MGL_TEST_IMPL(suite_, name_, 0, 0)
+#define GPU_TEST(suite_, name_)      MGL_TEST_IMPL(suite_, name_, 1, 0)
+#define REAL_GPU_TEST(suite_, name_) MGL_TEST_IMPL(suite_, name_, 1, 1)
 
 #define CHECK(cond)                                                           \
     do { mgl_test_checks++;                                                   \

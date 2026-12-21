@@ -433,7 +433,7 @@ GPU_TEST(core_pipeline, transform_feedback_ping_pong_runs_a_spring_mass_system)
 #define CLIP_CELLS 32
 
 // A plane distance and a sphere distance clip one mesh; each enable counts on its own
-GPU_TEST(core_pipeline, two_clip_distances_cut_by_a_plane_and_a_sphere)
+REAL_GPU_TEST(core_pipeline, two_clip_distances_cut_by_a_plane_and_a_sphere)
 {
     static const char *VS =
         "#version 450 core\n"
@@ -529,7 +529,7 @@ GPU_TEST(core_pipeline, two_clip_distances_cut_by_a_plane_and_a_sphere)
 /* ---------- tessellation ---------- */
 
 // Quads, triangles and isolines with fixed levels make the counts the spec's rules give
-GPU_TEST(core_pipeline, tessellated_primitive_counts_follow_the_levels)
+REAL_GPU_TEST(core_pipeline, tessellated_primitive_counts_follow_the_levels)
 {
     static const char *TCS4 =
         "#version 450 core\n"
@@ -637,7 +637,7 @@ static void cubic(const float A[3], const float B[3], const float C[3], const fl
 }
 
 // A 16-point cubic Bezier patch evaluated in the evaluation stage matches the CPU
-GPU_TEST(core_pipeline, bezier_patch_evaluates_to_the_cpu_surface)
+REAL_GPU_TEST(core_pipeline, bezier_patch_evaluates_to_the_cpu_surface)
 {
     static const char *TCS =
         "#version 450 core\n"
@@ -1218,7 +1218,7 @@ static float blendFactor(GLenum f, int ch, const float s0[4], const float s1[4],
 }
 
 // Every source factor against every destination factor, dual-source ones included
-GPU_TEST(core_pipeline, every_blend_factor_pair_blends_as_the_table_says)
+REAL_GPU_TEST(core_pipeline, every_blend_factor_pair_blends_as_the_table_says)
 {
     static const char *FS =
         "#version 450 core\n"
@@ -1306,7 +1306,7 @@ GPU_TEST(core_pipeline, every_blend_factor_pair_blends_as_the_table_says)
 /* ---------- framebuffer outputs ---------- */
 
 // Per-sample values from gl_SampleID, resolved by a shader that takes the max, min and mean
-GPU_TEST(core_pipeline, a_shader_resolve_reads_each_sample_of_a_multisample_texture)
+REAL_GPU_TEST(core_pipeline, a_shader_resolve_reads_each_sample_of_a_multisample_texture)
 {
     static const char *VS =
         "#version 450 core\n"

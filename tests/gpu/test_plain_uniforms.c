@@ -267,7 +267,7 @@ GPU_TEST(plain_uniforms, a_program_using_more_than_1024_locations_links_and_draw
 }
 
 // Iris's vertex shaders read more than 16 plain uniforms; the draw was refused
-GPU_TEST(plain_uniforms, a_vertex_shader_reads_twenty_uniforms)
+REAL_GPU_TEST(plain_uniforms, a_vertex_shader_reads_twenty_uniforms)
 {
     static const char *vs =
         "#version 430 core\n"
