@@ -167,7 +167,7 @@ GPU_TEST(buffer_texture, new_storage_under_it_is_what_is_read)
 // An imageBuffer bind was refused outright (a buffer texture has no mip levels
 // in MGL's bookkeeping), and even bound there was no Metal texture behind it.
 // Written through the image, the bytes land in the buffer itself.
-REAL_GPU_TEST(buffer_texture, an_image_buffer_writes_into_the_buffer)
+GPU_TEST(buffer_texture, an_image_buffer_writes_into_the_buffer)
 {
     static const char *cs =
         "#version 460 core\n"
@@ -965,7 +965,7 @@ GPU_TEST(buffer_texture, a_copy_into_an_rgb32_texel_buffer_out_of_a_staged_write
 }
 
 // GL 4.6 §8.9: an empty buffer texture unit reads undefined values
-REAL_GPU_TEST(buffer_texture, a_draw_reading_an_empty_buffer_texture_still_draws)
+GPU_TEST(buffer_texture, a_draw_reading_an_empty_buffer_texture_still_draws)
 {
     static const char *vs =
         "#version 460 core\n"
@@ -1207,7 +1207,7 @@ GPU_TEST(buffer_texture, an_rgb32_buffer_respecified_or_named_again_is_read_afte
 }
 
 // a store through a bindless image handle on another view of the buffer
-REAL_GPU_TEST(buffer_texture, an_rgb32_buffer_written_through_a_bindless_image_is_read_after_a_barrier)
+GPU_TEST(buffer_texture, an_rgb32_buffer_written_through_a_bindless_image_is_read_after_a_barrier)
 {
     static const char *cs =
         "#version 460 core\n"
@@ -1289,7 +1289,7 @@ REAL_GPU_TEST(buffer_texture, an_rgb32_buffer_written_through_a_bindless_image_i
 
 // No wait for an RGB32 texture alone, one made and deleted, or a written
 // buffer since deleted.
-REAL_GPU_TEST(buffer_texture, texel_fetch_barriers_with_no_shader_writes_do_not_wait)
+GPU_TEST(buffer_texture, texel_fetch_barriers_with_no_shader_writes_do_not_wait)
 {
     static const float red[3] = { 1, 0, 0 };
     char log[1024];

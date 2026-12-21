@@ -1101,7 +1101,7 @@ GPU_TEST(program_uniform, fragment_samplers_up_to_the_limit_link)
 // Past 16 samplers the textures go through one argument buffer. A sampler
 // only an uncalled function reads used to take its first slot, so binding
 // its unit replaced the first sampler's texture.
-REAL_GPU_TEST(program_uniform, a_sampler_no_called_function_reads_takes_no_texture_table_slot)
+GPU_TEST(program_uniform, a_sampler_no_called_function_reads_takes_no_texture_table_slot)
 {
     static const char *VS =
         "#version 330\n"
@@ -1717,7 +1717,7 @@ GPU_TEST(program_uniform, struct_uniforms_reach_compute)
 }
 
 // More plain uniforms than Metal has buffer slots, all read by one stage
-REAL_GPU_TEST(program_uniform, more_plain_uniforms_than_buffer_slots)
+GPU_TEST(program_uniform, more_plain_uniforms_than_buffer_slots)
 {
     enum { N = 40 };
     static const char *vs =
@@ -1788,7 +1788,7 @@ REAL_GPU_TEST(program_uniform, more_plain_uniforms_than_buffer_slots)
     mgl_target_destroy(&t);
 }
 
-REAL_GPU_TEST(program_uniform, a_table_uniform_both_stages_read_updates_both)
+GPU_TEST(program_uniform, a_table_uniform_both_stages_read_updates_both)
 {
     enum { N = 17 };
     char vs[4096], fs[4096], log[2048] = "";
@@ -1870,7 +1870,7 @@ REAL_GPU_TEST(program_uniform, a_table_uniform_both_stages_read_updates_both)
 
 // Changed one at a time between draws in one pass, after a flush, and after
 // a vertex array switch.
-REAL_GPU_TEST(program_uniform, a_table_uniform_changed_between_draws_is_seen_by_each_draw)
+GPU_TEST(program_uniform, a_table_uniform_changed_between_draws_is_seen_by_each_draw)
 {
     enum { N = 40, AREAS = 6, AW = 8, AH = 8 };
     static const char *vs =

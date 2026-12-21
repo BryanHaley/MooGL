@@ -707,7 +707,7 @@ GPU_TEST(compute, uniform_initializers_are_kept)
 
 // more plain uniforms than there are vertex attributes; the binding loop used
 // to give up after 16 and the dispatch never ran
-REAL_GPU_TEST(compute, many_plain_uniforms_all_arrive)
+GPU_TEST(compute, many_plain_uniforms_all_arrive)
 {
     char src[4096];
     char log[1024] = { 0 };
@@ -786,7 +786,7 @@ GPU_TEST(compute, work_group_size_needs_a_linked_compute_program)
 // every float, int and uint shape of plain uniform reaches a compute shader
 // intact, set once through glProgramUniform* and again, after a relink, with
 // glUniform*. A set bit in the result names the uniform that came out wrong.
-REAL_GPU_TEST(compute, every_uniform_shape_arrives)
+GPU_TEST(compute, every_uniform_shape_arrives)
 {
     static const char *CS =
         "#version 460\n"

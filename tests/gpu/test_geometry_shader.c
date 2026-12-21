@@ -1657,7 +1657,7 @@ GPU_TEST(geometry_shader, a_vao_switch_under_a_geometry_program_keeps_its_unifor
 
 // The geometry stage runs in a compute pass opened late in the draw. Two
 // draws in one pass with an upload between them.
-REAL_GPU_TEST(geometry_shader, an_upload_to_a_texture_only_the_geometry_stage_samples_reaches_the_next_draw)
+GPU_TEST(geometry_shader, an_upload_to_a_texture_only_the_geometry_stage_samples_reaches_the_next_draw)
 {
     static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
     static const unsigned char red[4] = { 255, 0, 0, 255 }, green[4] = { 0, 255, 0, 255 };

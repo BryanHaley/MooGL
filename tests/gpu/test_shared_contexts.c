@@ -323,7 +323,7 @@ GPU_TEST(shared_contexts, a_fence_orders_rendering_between_contexts)
 
 // With another context in the group a fence goes to the GPU at once, so slow
 // draws go ahead of it and it cannot have gone off by the zero-timeout wait.
-GPU_TEST(shared_contexts, a_client_wait_on_a_fence_not_yet_reached_times_out)
+REAL_GPU_TEST(shared_contexts, a_client_wait_on_a_fence_not_yet_reached_times_out)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
     MGLTestTarget t;
@@ -1301,7 +1301,7 @@ GPU_TEST(shared_contexts, a_block_binding_changed_in_another_context_reaches_the
 
 // More plain uniforms than fit in arguments go through a table of buffer
 // addresses; only the table's serial can show the new value (§7.6, D.3.3).
-REAL_GPU_TEST(shared_contexts, a_plain_uniform_another_context_set_reaches_the_next_draw)
+GPU_TEST(shared_contexts, a_plain_uniform_another_context_set_reaches_the_next_draw)
 {
     static const char *fs_plain =
         "#version 460 core\n"

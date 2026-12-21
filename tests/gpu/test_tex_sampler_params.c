@@ -1267,7 +1267,7 @@ GPU_TEST(tex_sampler_params, linear_filtering_blends_an_exact_border)
 }
 
 // Metal has 16 sampler slots a stage; Iris's composite passes sample more
-REAL_GPU_TEST(tex_sampler_params, a_shader_samples_twenty_textures)
+GPU_TEST(tex_sampler_params, a_shader_samples_twenty_textures)
 {
     enum { N = 20 };
     static const char *VS =

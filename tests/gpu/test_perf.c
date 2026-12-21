@@ -3120,7 +3120,7 @@ GPU_TEST(perf, a_vao_switch_with_one_program_sends_only_its_vertex_buffers)
 
 // A stage with more plain uniforms than slots reads them through a table;
 // a change copies one value into the arena and re-sends the table.
-REAL_GPU_TEST(perf, a_plain_uniform_table_change_takes_one_arena_chunk)
+GPU_TEST(perf, a_plain_uniform_table_change_takes_one_arena_chunk)
 {
     enum { N = 17 };
     char fs[4096], log[2048] = "";
@@ -3636,7 +3636,7 @@ static const char *const *childEnv(const char *fmt0, const char *fmt1, const cha
 
 // MGL_DEBUG_PASSES=<file> logs one line per render pass as it ends: label
 // (framebuffer, size, load/store per attachment, draws) and formats.
-REAL_GPU_TEST(perf, the_pass_log_describes_each_pass)
+GPU_TEST(perf, the_pass_log_describes_each_pass)
 {
     MGLTestTarget t;
     char log[1024], want[128], line[1024];

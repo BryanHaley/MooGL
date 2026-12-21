@@ -1428,7 +1428,7 @@ GPU_TEST(image_store, an_empty_image_buffer_unit_does_not_load_another_programs_
 }
 
 // A context keeps at most 16 stand-ins of a kind, reused oldest first.
-REAL_GPU_TEST(image_store, dispatches_to_an_empty_image_buffer_unit_keep_a_bounded_number_of_stand_ins)
+GPU_TEST(image_store, dispatches_to_an_empty_image_buffer_unit_keep_a_bounded_number_of_stand_ins)
 {
     static const char *cs =
         "#version 450\nlayout(local_size_x = 1) in;\n"

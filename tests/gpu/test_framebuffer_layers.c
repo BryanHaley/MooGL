@@ -337,7 +337,7 @@ REAL_GPU_TEST(framebuffer_layers, draw_buffers_leave_a_none_slot_alone)
 }
 
 // glClearBuffer's drawbuffer is a slot in glDrawBuffers' list
-REAL_GPU_TEST(framebuffer_layers, clear_buffer_clears_the_draw_buffer_slot)
+GPU_TEST(framebuffer_layers, clear_buffer_clears_the_draw_buffer_slot)
 {
     static const GLfloat white[4] = { 1, 1, 1, 1 };
     GLuint a = rgba_tex(), b = rgba_tex(), fb = fbo_for();

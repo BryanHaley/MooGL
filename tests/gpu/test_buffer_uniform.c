@@ -1659,7 +1659,7 @@ GPU_TEST(buffer_uniform, a_block_binding_change_between_draws_reaches_the_next_d
 // A fragment stage with over 16 samplers reads them through a table in a
 // buffer slot; the next program's block in that slot must be sent again
 // (§7.6, §5.3.3 rule 1). One pass: B, T, B. 16 bytes inline, 64 KB as a buffer.
-REAL_GPU_TEST(buffer_uniform, a_texture_table_program_between_two_block_draws_leaves_the_block_alone)
+GPU_TEST(buffer_uniform, a_texture_table_program_between_two_block_draws_leaves_the_block_alone)
 {
     static const char *vs =
         "#version 460 core\n"
