@@ -72,7 +72,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: tools/test_full.sh dEQP-GL45-ES31
 
-      - name: Keep the results
+      - name: Upload the results to GitHub
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
@@ -85,6 +85,6 @@ jobs:
           if-no-files-found: ignore
 
       # the submodules and their builds stay, so the next run starts faster
-      - name: Remove the build and the results
+      - name: Clean up the Mac mini
         if: ${{ always() }}
         run: git clean -ffdxq

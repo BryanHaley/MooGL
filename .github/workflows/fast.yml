@@ -73,7 +73,7 @@ jobs:
       - name: Run the fast tier
         run: tools/ci_container.sh make -j"$(nproc)" test-fast
 
-      - name: Keep the results
+      - name: Upload the results to GitHub
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:

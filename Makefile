@@ -671,28 +671,32 @@ $(build_dir)/test_gui_legacy: tests/window/test_gui_legacy.c $(mgl_lib) $(glu_li
 $(build_dir)/test_gui_core: tests/window/test_gui_core.c $(mgl_lib) $(build_dir)/libglfw.dylib
 	$(CC) -o $@ $< -Iinclude -I$(glfw_dir)/include -L$(build_dir) -lglfw -lobjc $(window_libs)
 
+# every test runs, even after one fails
 window-test: $(build_dir)/dropin/test_dropin $(build_dir)/test_window $(build_dir)/test_sdl_share $(build_dir)/test_sdl3 $(build_dir)/test_sfml3 $(build_dir)/test_sfml2 $(build_dir)/test_raylib $(build_dir)/test_sdl_renderer $(build_dir)/test_glut $(build_dir)/test_glu $(build_dir)/test_gui_legacy $(build_dir)/test_gui_core $(build_dir)/test_cgl $(build_dir)/test_imgui_viewports $(build_dir)/test_imgui_viewports_sdl2 $(build_dir)/triangle $(build_dir)/sdl2_triangle $(build_dir)/sdl3_triangle $(build_dir)/sfml_shapes $(build_dir)/raylib_shapes
-	$(build_dir)/test_window
-	$(build_dir)/test_sdl_share
-	$(build_dir)/test_sdl_renderer
-	$(if $(OGL_ES),$(build_dir)/test_sdl_renderer opengles2)
-	$(build_dir)/test_sdl3
-	$(build_dir)/test_sfml3
-	$(build_dir)/test_sfml2
-	$(build_dir)/test_raylib
-	$(build_dir)/test_glut
-	$(build_dir)/test_glu
-	$(build_dir)/test_gui_legacy
-	$(build_dir)/test_gui_core
-	$(build_dir)/test_cgl
-	$(build_dir)/dropin/test_dropin
-	$(build_dir)/test_imgui_viewports
-	$(build_dir)/test_imgui_viewports_sdl2
-	$(build_dir)/triangle --frames 60
-	$(build_dir)/sdl2_triangle --frames 60
-	$(build_dir)/sdl3_triangle --frames 60
-	$(build_dir)/sfml_shapes --frames 60
-	$(build_dir)/raylib_shapes --frames 60
+	@failed=; \
+	run() { echo "== $$*"; "$$@" || failed="$$failed $${1##*/}"; }; \
+	run $(build_dir)/test_window; \
+	run $(build_dir)/test_sdl_share; \
+	run $(build_dir)/test_sdl_renderer; \
+	$(if $(OGL_ES),run $(build_dir)/test_sdl_renderer opengles2;) \
+	run $(build_dir)/test_sdl3; \
+	run $(build_dir)/test_sfml3; \
+	run $(build_dir)/test_sfml2; \
+	run $(build_dir)/test_raylib; \
+	run $(build_dir)/test_glut; \
+	run $(build_dir)/test_glu; \
+	run $(build_dir)/test_gui_legacy; \
+	run $(build_dir)/test_gui_core; \
+	run $(build_dir)/test_cgl; \
+	run $(build_dir)/dropin/test_dropin; \
+	run $(build_dir)/test_imgui_viewports; \
+	run $(build_dir)/test_imgui_viewports_sdl2; \
+	run $(build_dir)/triangle --frames 60; \
+	run $(build_dir)/sdl2_triangle --frames 60; \
+	run $(build_dir)/sdl3_triangle --frames 60; \
+	run $(build_dir)/sfml_shapes --frames 60; \
+	run $(build_dir)/raylib_shapes --frames 60; \
+	if [ -n "$$failed" ]; then echo "window tests failed:$$failed"; exit 1; fi
 
 # The OpenGLESDemo samples, ported to macOS, each run for a few frames on an
 # ES context; needs a library built with OGL_ES=1

@@ -18,7 +18,8 @@
  * Built against Apple's OpenGL.framework, then given MooGL.framework by
  * tools/moogl-dropin. An NSOpenGLView, a plain view given a context with
  * setView:, and a dlopen of Apple's libGL the way SDL does it must all end
- * up in MooGL, and what they draw must reach the screen.
+ * up in MooGL, and show what they draw. The screen itself is only checked
+ * when there is a desktop to capture.
  */
 
 #define GL_SILENCE_DEPRECATION
@@ -66,6 +67,17 @@ static NSWindow *window(NSRect frame)
 
 static int captureFailed = 0;
 
+// A pixel of the frame a context last showed, as RGB
+static uint32_t frontPixel(NSOpenGLContext *ctx)
+{
+    GLubyte c[4] = { 0 };
+
+    [ctx makeCurrentContext];
+    glReadBuffer(GL_FRONT);
+    glReadPixels(10, 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, c);
+    return (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
+}
+
 // The middle pixel of a window as it is on screen, BGRA. A program may capture
 // its own windows without Screen Recording permission. Looked up at run time
 // because the SDK no longer declares it.
@@ -105,17 +117,24 @@ static CALayer *mooglLayer(NSView *view)
     return nil;
 }
 
-static void check(NSWindow *w1, NSWindow *w2, NSWindow *w3)
+static void check(NSArray<NSWindow *> *windows, NSArray<NSOpenGLContext *> *contexts)
 {
-    uint32_t p1 = centrePixel(w1), p2 = centrePixel(w2), p3 = centrePixel(w3);
+    const char *names[] = { "NSOpenGLView", "setView: view", "single buffered view" };
+    const uint32_t colours[] = { 0xff0000, 0x00ff00, 0x0000ff };
+    uint32_t screen[3];
 
-    CHECK(!captureFailed, "could not capture the test's own windows");
-    if (!captureFailed)
+    for (int i = 0; i < 3; i++)
     {
-        CHECK((p1 & 0xffffff) == 0xff0000, "NSOpenGLView shows %06x, not red", p1 & 0xffffff);
-        CHECK((p2 & 0xffffff) == 0x00ff00, "setView: view shows %06x, not green", p2 & 0xffffff);
-        CHECK((p3 & 0xffffff) == 0x0000ff, "single buffered view shows %06x after glFlush, not blue", p3 & 0xffffff);
+        uint32_t front = frontPixel(contexts[i]);
+
+        CHECK(front == colours[i], "%s's front buffer is %06x, not %06x", names[i], front, colours[i]);
+        screen[i] = centrePixel(windows[i]) & 0xffffff;
     }
+
+    if (captureFailed)
+        printf("no desktop to capture, so the screen was not checked\n");
+    for (int i = 0; i < 3 && !captureFailed; i++)
+        CHECK(screen[i] == colours[i], "%s shows %06x, not %06x", names[i], screen[i], colours[i]);
 
     // SDL finds GL this way; it must get MooGL's functions
     void *gl = dlopen("/System/Library/Frameworks/OpenGL.framework/Libraries/libGL.dylib", RTLD_LAZY);
@@ -185,7 +204,9 @@ int main(void)
             glFlush();
 
             // a first run may spend seconds building shaders, so this counts from the last frame
-            [NSTimer scheduledTimerWithTimeInterval: 1.0 repeats: NO block: ^(NSTimer *t) { check(w1, w2, w3); }];
+            [NSTimer scheduledTimerWithTimeInterval: 1.0 repeats: NO block: ^(NSTimer *t) {
+                check(@[ w1, w2, w3 ], @[ red.openGLContext, ctx, ctx3 ]);
+            }];
         }];
 
         [NSApp run];

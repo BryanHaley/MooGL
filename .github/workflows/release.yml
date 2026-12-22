@@ -85,7 +85,7 @@ jobs:
             tools/make_sdk.sh
           fi
 
-      - name: Keep the SDK with the run
+      - name: Upload the SDK to GitHub
         if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v7
         with:
@@ -110,6 +110,6 @@ jobs:
           rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
 
       # the submodules and their builds stay, so the next run starts faster
-      - name: Remove the build and the results
+      - name: Clean up the Mac mini
         if: ${{ always() }}
         run: git clean -ffdxq

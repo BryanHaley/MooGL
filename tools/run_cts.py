@@ -34,6 +34,8 @@ import subprocess
 import sys
 import time
 
+from report_results import OK
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 CTS = os.path.join(ROOT, 'submodules/VK-GL-CTS')
 BIN_DIR = os.path.join(CTS, 'build/external/openglcts/modules')
@@ -57,6 +59,8 @@ SUITES = {
 }
 
 FINAL = re.compile(r'<Result StatusCode="([^"]+)"')
+
+PROGRESS_SECONDS = 60
 
 
 def read_excludes():
@@ -121,7 +125,30 @@ def rss_kb(pid):
     return int(out) if out.isdigit() else 0
 
 
-def run_part(suite, cases, part, args, lib, out_dir, mem_kb, case_timeout, deadline):
+class Progress:
+    """Counts finished cases as glcts adds them to its log."""
+
+    def __init__(self, qpa, done, failed, total):
+        self.qpa, self.done, self.failed, self.total = qpa, done, failed, total
+        self.offset, self.rest = 0, ''
+
+    def show(self):
+        if not os.path.exists(self.qpa):
+            return
+        with open(self.qpa, 'rb') as f:
+            f.seek(self.offset)
+            data = f.read()
+        self.offset += len(data)
+        # the last line may be half written
+        text, _, self.rest = (self.rest + data.decode(errors='replace')).rpartition('\n')
+        statuses = FINAL.findall(text)
+        self.done += len(statuses)
+        self.failed += sum(s not in OK for s in statuses)
+        print(f'  {time.strftime("%H:%M")}  {self.done} of {self.total} done '
+              f'({100 * self.done // self.total}%), {self.failed} failed', flush=True)
+
+
+def run_part(suite, cases, part, args, lib, out_dir, mem_kb, case_timeout, deadline, done, failed):
     """Runs glcts over cases; returns (results, why it stopped)."""
     lst = os.path.join(out_dir, f'{suite}.part{part}.txt')
     qpa = os.path.join(out_dir, f'{suite}.part{part}.qpa')
@@ -136,12 +163,17 @@ def run_part(suite, cases, part, args, lib, out_dir, mem_kb, case_timeout, deadl
     p = subprocess.Popen(cmd, cwd=BIN_DIR, env=glcts_env(lib), stdout=log, stderr=subprocess.STDOUT)
     awake = subprocess.Popen(['caffeinate', '-dimsu', '-w', str(p.pid)]) if shutil.which('caffeinate') else None
 
+    progress = Progress(qpa, done, failed, done + len(cases))
+    next_show = time.time() + PROGRESS_SECONDS
     stopped, last_size, last_change = None, -1, time.time()
     while p.poll() is None:
         time.sleep(2)
         size = os.path.getsize(qpa) if os.path.exists(qpa) else 0
         if size != last_size:
             last_size, last_change = size, time.time()
+        if time.time() >= next_show:
+            progress.show()
+            next_show = time.time() + PROGRESS_SECONDS
         if rss_kb(p.pid) > mem_kb:
             stopped = 'MemoryLimit'
         elif time.time() - last_change > case_timeout:
@@ -186,10 +218,11 @@ def main():
     todo = [c for c in cases if c not in results]
     print(f'{a.suite}: {len(todo)} cases to run, {len(results)} excluded', flush=True)
 
-    part = 0
+    part, total = 0, len(todo)
     while todo and time.time() < deadline:
         res, stopped, code = run_part(a.suite, todo, part, a.extra, lib, a.out,
-                                      a.mem_gb * 1024 * 1024, a.case_timeout, deadline)
+                                      a.mem_gb * 1024 * 1024, a.case_timeout, deadline, total - len(todo),
+                                      sum(s not in OK for s in results.values()))
         results.update(res)
         left = [c for c in todo if c not in results]
         print(f'  part {part}: {len(res)} results, {len(left)} left'
