@@ -83,3 +83,8 @@ jobs:
             tests/results/*.log
             tests/results/*.qpa
           if-no-files-found: ignore
+
+      # the submodules and their builds stay, so the next run starts faster
+      - name: Remove the build and the results
+        if: ${{ always() }}
+        run: git clean -ffdxq

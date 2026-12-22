@@ -38,7 +38,7 @@ make test-full                  # everything; runs every step, then reports whic
 tools/test_full.sh spec KHR-GL46   # just some steps
 ```
 
-It runs on the self-hosted Mac mini for pull requests, for tags, and by hand (`.github/workflows/full.yml`). For version tags, `release.yml` runs it first and publishes only if it passes. Pull requests from forks are skipped, so outside code never runs on the Mac mini; run those by hand after reading them.
+It runs on the self-hosted Mac mini for pull requests, for tags, and by hand (`.github/workflows/full.yml`). For version tags, `release.yml` runs it first, then builds the SDK on the same Mac mini. A release is published only if the tests pass; a pre-release such as `v1.2.3-rc1` is published either way. Pull requests from forks are skipped, so outside code never runs on the Mac mini; run those by hand after reading them.
 
 Khronos also runs `KHR-GL46` and `KHR-GL42-COMPAT` at other surface sizes and on window surfaces. The full tier runs each list once, in the first FBO config listed above.
 
