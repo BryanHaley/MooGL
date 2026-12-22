@@ -1064,7 +1064,7 @@ static void doubleCaptureRound(int kind, double *got, int n)
 
 // An array of double matrices out of a uniform block did not build, and
 // recorded wrong.
-REAL_GPU_TEST(transform_feedback, double_matrices_from_a_block_are_recorded)
+GPU_TEST(transform_feedback, double_matrices_from_a_block_are_recorded)
 {
     double got[12];
 

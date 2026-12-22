@@ -1314,7 +1314,7 @@ static void atlasDraw(GLuint prog, GLsizei samples, bool want_cut, int *red, int
 // Viewpoint's far sprites: over 16 samplers, atlas pages picked by a switch,
 // alpha-cut texels, and samplers only uncalled functions read, on units of
 // their own. The unread sampler's texture used to cover page 0.
-REAL_GPU_TEST(program_uniform, a_far_sprite_cut_from_its_atlas_page_keeps_the_clear_beside_an_unread_sampler)
+GPU_TEST(program_uniform, a_far_sprite_cut_from_its_atlas_page_keeps_the_clear_beside_an_unread_sampler)
 {
     static const char *FS =
         "#version 330\n"

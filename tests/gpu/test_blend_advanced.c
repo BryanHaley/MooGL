@@ -127,7 +127,7 @@ static GLuint build(const char *fs)
     return p;
 }
 
-REAL_GPU_TEST(blend_advanced, every_equation_blends_like_the_spec)
+GPU_TEST(blend_advanced, every_equation_blends_like_the_spec)
 {
     // premultiplied: source (0.5, 0.8, 0.1) at 0.6, destination cleared below
     static const float src[4] = { 0.30f, 0.48f, 0.06f, 0.6f };

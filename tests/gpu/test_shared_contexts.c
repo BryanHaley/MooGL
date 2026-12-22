@@ -323,6 +323,7 @@ GPU_TEST(shared_contexts, a_fence_orders_rendering_between_contexts)
 
 // With another context in the group a fence goes to the GPU at once, so slow
 // draws go ahead of it and it cannot have gone off by the zero-timeout wait.
+// Real GPU: software rendering can finish the draws before the wait.
 REAL_GPU_TEST(shared_contexts, a_client_wait_on_a_fence_not_yet_reached_times_out)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
@@ -939,7 +940,7 @@ static void halves(const MGLTestTarget *t, unsigned char l[4], unsigned char r[4
 
 // The fan's indices are read on the CPU after the barrier, so they must be the
 // ones the dispatch wrote (GL 4.6 7.13.2).
-REAL_GPU_TEST(shared_contexts, indices_a_shader_wrote_into_a_buffer_texture_made_in_another_context_reach_a_fan)
+GPU_TEST(shared_contexts, indices_a_shader_wrote_into_a_buffer_texture_made_in_another_context_reach_a_fan)
 {
     static const char *cs =
         "#version 460 core\n"
@@ -1421,7 +1422,7 @@ GPU_TEST(shared_contexts, a_pack_read_left_by_a_destroyed_context_still_lands)
 // GL 4.6 §5.3, even when the object is already bound. Each quarter of the
 // target is one draw: a new image and a swizzle, rebound through glBindTexture
 // and glBindTextureUnit; then new texels, rebound through glBindTextures.
-REAL_GPU_TEST(shared_contexts, a_texture_another_context_changed_is_seen_when_bound_again_here)
+GPU_TEST(shared_contexts, a_texture_another_context_changed_is_seen_when_bound_again_here)
 {
     static const GLubyte red[4] = { 255, 0, 0, 255 }, green[16] = { 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255 };
     static const GLubyte blue[4] = { 0, 0, 255, 255 };
@@ -1703,7 +1704,7 @@ static void *sampleRateDraw(void *arg)
 
 // While one context's draw builds the per-sample fragment stage, another must
 // still find the stage's uniform and its value must reach the draw.
-REAL_GPU_TEST(shared_contexts, a_per_sample_build_in_one_context_leaves_the_program_alone_for_another)
+GPU_TEST(shared_contexts, a_per_sample_build_in_one_context_leaves_the_program_alone_for_another)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
     int lost = 0, probes = 0, wrong = 0;

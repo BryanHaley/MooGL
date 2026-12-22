@@ -968,7 +968,7 @@ typedef struct { GLubyte c[4]; GLfloat v[3]; } C4UBV3F;
 typedef struct { GLfloat t[2]; GLfloat v[3]; } T2FV3F;
 
 // Interleaved arrays
-REAL_GPU_TEST(legacy_pixels, interleaved_arrays_set_up_and_draw)
+GPU_TEST(legacy_pixels, interleaved_arrays_set_up_and_draw)
 {
     MGLTestTarget t;
     GLMContext c = openCompat(&t);
@@ -1012,7 +1012,7 @@ REAL_GPU_TEST(legacy_pixels, interleaved_arrays_set_up_and_draw)
 }
 
 // legacy array pointers into buffer objects, updated through glMapBuffer
-REAL_GPU_TEST(legacy_pixels, legacy_pointers_read_buffer_objects_at_offsets)
+GPU_TEST(legacy_pixels, legacy_pointers_read_buffer_objects_at_offsets)
 {
     MGLTestTarget t;
     GLMContext c = openCompat(&t);

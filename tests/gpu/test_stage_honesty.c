@@ -196,7 +196,7 @@ GPU_TEST(stage_honesty, geometry_shader_reports_or_draws)
 
 /* ----- tessellation shader: link and draw, or honest failure ----- */
 
-REAL_GPU_TEST(stage_honesty, tessellation_reports_or_draws)
+GPU_TEST(stage_honesty, tessellation_reports_or_draws)
 {
     MGLTestTarget t;
     GLuint st[4];

@@ -90,7 +90,7 @@ static int count_green(const MGLTestTarget *t)
 
 /* ---------- gl_Layer routes to a non-zero array layer ---------- */
 
-REAL_GPU_TEST(layered_rendering, geometry_shader_gl_layer_writes_to_layer_1)
+GPU_TEST(layered_rendering, geometry_shader_gl_layer_writes_to_layer_1)
 {
     // full-screen triangle in NDC: covers the entire viewport
     static const GLfloat tri[6] = { -1,-1, 3,-1, -1,3 };
@@ -336,7 +336,7 @@ GPU_TEST(layered_rendering, default_layer_is_zero)
 // Two viewports side by side. The geometry shader sends the triangle through
 // viewport 1, so only the right half fills. With one viewport reaching Metal
 // it used to land on the left.
-REAL_GPU_TEST(layered_rendering, gl_viewport_index_selects_the_viewport)
+GPU_TEST(layered_rendering, gl_viewport_index_selects_the_viewport)
 {
     static const GLfloat tri[6] = { -1,-1, 3,-1, -1,3 };
     static const char *vs =
@@ -414,7 +414,7 @@ REAL_GPU_TEST(layered_rendering, gl_viewport_index_selects_the_viewport)
 
 // A program that does not pick a viewport is sent viewport 0 alone; one that
 // does, drawn next in the same pass, still gets every viewport.
-REAL_GPU_TEST(layered_rendering, a_viewport_index_program_after_a_single_viewport_program_gets_every_viewport)
+GPU_TEST(layered_rendering, a_viewport_index_program_after_a_single_viewport_program_gets_every_viewport)
 {
     static const GLfloat tri[6] = { -1,-1, 3,-1, -1,3 };
     static const char *vs =
@@ -545,7 +545,7 @@ GPU_TEST(layered_rendering, whole_array_setters_and_indexed_scissor_enable)
 // A scissored glClear is a draw. It has to reach every layer of a layered
 // attachment, an integer attachment, and every draw buffer; it used to write
 // float colour into buffer 0 of layer 0 only.
-REAL_GPU_TEST(layered_rendering, scissored_clear_reaches_every_layer_and_buffer)
+GPU_TEST(layered_rendering, scissored_clear_reaches_every_layer_and_buffer)
 {
     static const GLint fill = -1;
     GLuint tex, rgba, fb;
@@ -653,7 +653,7 @@ GPU_TEST(layered_rendering, an_unknown_texture_name_is_a_bad_value)
     glDeleteFramebuffers(1, &fb);
 }
 
-REAL_GPU_TEST(layered_rendering, each_draw_keeps_its_own_geometry_uniform)
+GPU_TEST(layered_rendering, each_draw_keeps_its_own_geometry_uniform)
 {
     static const char *vs =
         "#version 460 core\n"
@@ -724,7 +724,7 @@ REAL_GPU_TEST(layered_rendering, each_draw_keeps_its_own_geometry_uniform)
 }
 
 // a framebuffer with no attachments still rasterises at its default size
-REAL_GPU_TEST(layered_rendering, no_attachment_framebuffer_draws_every_layer)
+GPU_TEST(layered_rendering, no_attachment_framebuffer_draws_every_layer)
 {
     static const char *vs =
         "#version 440\n"
@@ -882,7 +882,7 @@ static void vertexPicksViewport(const char *what, const char *vs)
 }
 
 // Cull distances add a geometry stage; the vertex stage's viewport must still hold.
-REAL_GPU_TEST(layered_rendering, a_vertex_shader_picks_the_viewport)
+GPU_TEST(layered_rendering, a_vertex_shader_picks_the_viewport)
 {
     vertexPicksViewport("vertex and fragment",
         "#version 450 core\n"
@@ -1082,7 +1082,7 @@ static int layerPipeline(int with_tess, int with_gs, int layers, int layer_in, i
     return ok;
 }
 
-REAL_GPU_TEST(layered_rendering, each_stage_picks_a_3d_texture_slice)
+GPU_TEST(layered_rendering, each_stage_picks_a_3d_texture_slice)
 {
     int hit;
 
@@ -1200,7 +1200,7 @@ static void viewportIndexSwitch(int mode)
     mgl_target_destroy(&t);
 }
 
-REAL_GPU_TEST(layered_rendering, switching_to_a_viewport_index_program_uses_the_viewport_array)
+GPU_TEST(layered_rendering, switching_to_a_viewport_index_program_uses_the_viewport_array)
 {
     viewportIndexSwitch(VPI_PROGRAM);
     viewportIndexSwitch(VPI_SCISSOR);

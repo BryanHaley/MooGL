@@ -147,7 +147,7 @@ GPU_TEST(uniform_type, writing_the_wrong_width_is_not_yet_rejected)
 
 /* GL hands a bool uniform four bytes per component and Metal's bool is one,
    so a bvec read three zeroes out of the first int and compared false. */
-REAL_GPU_TEST(uniform_type, bool_uniforms_reach_the_shader)
+GPU_TEST(uniform_type, bool_uniforms_reach_the_shader)
 {
     static const char *VS =
         "#version 460 core\n"

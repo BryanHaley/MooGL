@@ -212,7 +212,7 @@ GPU_TEST(texture_view, storage_outlives_the_original)
 }
 
 // A waiting clear lands before a sub-image written through a view or its original.
-REAL_GPU_TEST(texture_view, a_pending_clear_lands_before_a_sub_image_through_a_view_or_its_original)
+GPU_TEST(texture_view, a_pending_clear_lands_before_a_sub_image_through_a_view_or_its_original)
 {
     static const GLuint fresh_ds[4] = { 0xFFFFFF07u, 0xFFFFFF07u, 0xFFFFFF07u, 0xFFFFFF07u };
     GLubyte green[16];

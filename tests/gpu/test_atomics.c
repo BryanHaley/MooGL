@@ -691,75 +691,75 @@ static void checkAtomicReadBack(AtomicMake make, AtomicRead how, const char *wha
         glDeleteProgram(add);
 }
 
-REAL_GPU_TEST(atomics, image_add_is_read_back_after_a_barrier_alone)
+GPU_TEST(atomics, image_add_is_read_back_after_a_barrier_alone)
 {
     checkAtomicReadBack(MAKE_COMPUTE, READ_GET_TEX_IMAGE, "glGetTexImage", LOAD_NONE);
 }
 
-REAL_GPU_TEST(atomics, image_add_is_seen_by_read_pixels)
+GPU_TEST(atomics, image_add_is_seen_by_read_pixels)
 {
     checkAtomicReadBack(MAKE_COMPUTE, READ_PIXELS, "glReadPixels", LOAD_NONE);
 }
 
-REAL_GPU_TEST(atomics, image_add_is_seen_by_a_pack_buffer_read)
+GPU_TEST(atomics, image_add_is_seen_by_a_pack_buffer_read)
 {
     checkAtomicReadBack(MAKE_COMPUTE, READ_PACK_BUFFER, "glReadPixels into a pack buffer", LOAD_NONE);
 }
 
-REAL_GPU_TEST(atomics, image_add_is_seen_by_copy_image_sub_data)
+GPU_TEST(atomics, image_add_is_seen_by_copy_image_sub_data)
 {
     checkAtomicReadBack(MAKE_COMPUTE, READ_COPY_IMAGE, "glCopyImageSubData", LOAD_NONE);
 }
 
-REAL_GPU_TEST(atomics, image_add_is_seen_by_copy_tex_sub_image)
+GPU_TEST(atomics, image_add_is_seen_by_copy_tex_sub_image)
 {
     checkAtomicReadBack(MAKE_COMPUTE, READ_COPY_TEX_SUB_IMAGE, "glCopyTexSubImage2D", LOAD_NONE);
 }
 
-REAL_GPU_TEST(atomics, image_add_is_seen_by_blit_framebuffer)
+GPU_TEST(atomics, image_add_is_seen_by_blit_framebuffer)
 {
     checkAtomicReadBack(MAKE_COMPUTE, READ_BLIT_FRAMEBUFFER, "glBlitFramebuffer", LOAD_NONE);
 }
 
 /* the driver's own copy, when the texture is made again for a new level */
-REAL_GPU_TEST(atomics, image_add_is_kept_when_another_level_is_defined)
+GPU_TEST(atomics, image_add_is_kept_when_another_level_is_defined)
 {
     checkAtomicReadBack(MAKE_COMPUTE, READ_AFTER_LEVEL_1_IS_REDEFINED, "a level defined after the add", LOAD_NONE);
 }
 
 /* an unlayered binding of one slice of a 3D texture works on a 2D copy */
-REAL_GPU_TEST(atomics, image_add_on_one_slice_of_a_3d_texture_is_kept)
+GPU_TEST(atomics, image_add_on_one_slice_of_a_3d_texture_is_kept)
 {
     checkAtomicReadBack(MAKE_COMPUTE_ON_SLICE, READ_GET_TEX_IMAGE, "one slice of a 3D texture", LOAD_NONE);
 }
 
 /* atomics on the whole 3D texture, read through an unlayered slice 0 binding */
-REAL_GPU_TEST(atomics, image_add_on_a_3d_texture_is_seen_through_one_slice)
+GPU_TEST(atomics, image_add_on_a_3d_texture_is_seen_through_one_slice)
 {
     checkAtomicReadBack(MAKE_COMPUTE_ON_3D, READ_COMPUTE_SHADER, "a 3D texture read through one slice", LOAD_NONE);
 }
 
 /* Metal misses a fragment shader's atomics flushed before the barrier, even in
    a shader read in the next command buffer */
-REAL_GPU_TEST(atomics, fragment_image_add_is_seen_by_a_compute_read_after_a_flush)
+GPU_TEST(atomics, fragment_image_add_is_seen_by_a_compute_read_after_a_flush)
 {
     checkAtomicReadBack(MAKE_FRAGMENT_FLUSHED, READ_COMPUTE_SHADER, "fragment add, flush, compute read", LOAD_FRAGMENT);
 }
 
-REAL_GPU_TEST(atomics, fragment_image_add_is_seen_by_a_fragment_read_after_a_flush)
+GPU_TEST(atomics, fragment_image_add_is_seen_by_a_fragment_read_after_a_flush)
 {
     checkAtomicReadBack(MAKE_FRAGMENT_FLUSHED, READ_FRAGMENT_SHADER, "fragment add, flush, fragment read", LOAD_FRAGMENT);
 }
 
 /* the loss rate depends on what else the GPU is doing, hence the load */
-REAL_GPU_TEST(atomics, fragment_image_add_is_seen_by_a_vertex_read_after_a_flush)
+GPU_TEST(atomics, fragment_image_add_is_seen_by_a_vertex_read_after_a_flush)
 {
     checkAtomicReadBack(MAKE_FRAGMENT_FLUSHED, READ_VERTEX_SHADER, "fragment add, flush, vertex read", LOAD_FRAGMENT);
 }
 
 /* The draw in between is what the barrier sees open, so its fence does not
    cover the dispatch. */
-REAL_GPU_TEST(atomics, image_add_is_seen_by_a_texel_fetch_after_a_barrier)
+GPU_TEST(atomics, image_add_is_seen_by_a_texel_fetch_after_a_barrier)
 {
     checkAtomicReadBack(MAKE_COMPUTE_ON_CLEARED, READ_TEXEL_FETCH_AFTER_A_DRAW, "compute add, draw, barrier, texelFetch",
                         LOAD_COMPUTE);
@@ -772,7 +772,7 @@ GPU_TEST(atomics, fragment_image_add_on_first_use_is_read_back)
     checkAtomicReadBack(MAKE_FRAGMENT_FIRST_USE, READ_GET_TEX_IMAGE, "fragment add on first use, glGetTexImage", LOAD_FRAGMENT);
 }
 
-REAL_GPU_TEST(atomics, fragment_image_add_on_first_use_is_seen_by_a_compute_read_after_a_flush)
+GPU_TEST(atomics, fragment_image_add_on_first_use_is_seen_by_a_compute_read_after_a_flush)
 {
     checkAtomicReadBack(MAKE_FRAGMENT_FLUSHED_FIRST_USE, READ_COMPUTE_SHADER,
                         "fragment add on first use, flush, compute read", LOAD_FRAGMENT);
@@ -1395,7 +1395,7 @@ GPU_TEST(atomics, an_offset_past_the_buffer_limit_does_not_compile)
 
 // An evaluation stage with no control stage, recorded by feedback, counts
 // once per vertex. Metal can run a shared vertex twice.
-REAL_GPU_TEST(atomics, an_evaluation_stage_counts_each_vertex_once)
+GPU_TEST(atomics, an_evaluation_stage_counts_each_vertex_once)
 {
     static const char *vs = "#version 420 core\nvoid main() { gl_Position = vec4(0.0); }\n";
     static const char *tes =

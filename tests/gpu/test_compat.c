@@ -287,7 +287,7 @@ GPU_TEST(compat, legacy_clamp_is_stored_as_clamp_to_border)
     glDeleteTextures(1, &tex);
 }
 
-REAL_GPU_TEST(compat, legacy_clamp_samples_the_border_colour)
+GPU_TEST(compat, legacy_clamp_samples_the_border_colour)
 {
     static const char *fs =
         "#version 460 core\n"

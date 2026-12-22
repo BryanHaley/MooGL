@@ -12,9 +12,9 @@ make test-fast
 
 The second build lives in `build/nocompat`, so it doesn't replace `build/libmoogl.dylib`. `--require-gpu` makes the run fail when there is no Metal device, rather than skipping every GPU test.
 
-It runs on every push to any branch, including `main`, on GitHub's hosted macOS runner (`.github/workflows/fast.yml`).
+It runs on every push to any branch, including `main`, in the macOS container on GitHub's hosted Linux runner (`.github/workflows/fast.yml`).
 
-It must also pass in the macOS Container (`ctrhub.bhaley.net/macos-container`), whose Metal runs in software on the CPU. A `tests/gpu` test that fails there but passes on a Mac is a `REAL_GPU_TEST`: `make test-fast` leaves it out, and the full tier runs it (`make test-fast REAL_GPU=1`). Make it a `GPU_TEST` again once the container can run it.
+The macOS container is `ctrhub.bhaley.net/macos-container`, and its Metal runs in software on the CPU. A `tests/gpu` test that fails there but passes on a Mac is a `REAL_GPU_TEST`, with a comment saying why: `make test-fast` leaves it out, and the full tier runs it (`make test-fast REAL_GPU=1`). Make it a `GPU_TEST` again once the container can run it.
 
 ## Full tier
 

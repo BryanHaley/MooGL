@@ -182,7 +182,7 @@ static const char *LAYOUT_CS =
 "    s = sum;\n"
 "}\n";
 
-REAL_GPU_TEST(ssbo, std430_vec3_mat4_float_offsets)
+GPU_TEST(ssbo, std430_vec3_mat4_float_offsets)
 {
     char log[2048] = "";
     GLuint prog = mgl_build_compute_program(LAYOUT_CS, log, sizeof log);
@@ -494,7 +494,7 @@ static const char *COHERENT_MAT_CS =
 "    r = vec4(transpose(t[1]) * vec4(1.0, 0.0, 0.0, 0.0), c[1].y);\n"
 "}\n";
 
-REAL_GPU_TEST(ssbo, coherent_matrices_index_and_transpose)
+GPU_TEST(ssbo, coherent_matrices_index_and_transpose)
 {
     char log[2048] = "";
     GLuint prog = mgl_build_compute_program(COHERENT_MAT_CS, log, sizeof log);
@@ -1099,7 +1099,7 @@ static void dispatchThenRead(BusySetup *b, GLuint cs, GLintptr at, GLuint want, 
     (void)b;
 }
 
-REAL_GPU_TEST(ssbo, reads_of_bytes_an_atomic_counter_or_image_unit_writes_wait)
+GPU_TEST(ssbo, reads_of_bytes_an_atomic_counter_or_image_unit_writes_wait)
 {
     static const char *CS_ATOMIC =
         "#version 460 core\n"

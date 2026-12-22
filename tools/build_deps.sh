@@ -16,7 +16,6 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
-jobs="$(sysctl -n hw.ncpu)"
 
 # Third-party code: its own warnings are not ours to fix, so they are kept quiet
 cmake_build() {
@@ -43,6 +42,8 @@ git submodule update --init submodules/SPIRV-Tools submodules/SPIRV-Cross submod
     submodules/SFML submodules/SFML2 submodules/raylib submodules/imgui submodules/freeglut submodules/glu
 
 [ "${1:-}" = --fetch-only ] && exit 0
+
+jobs="$(sysctl -n hw.ncpu)"
 
 cmake_build submodules/SPIRV-Tools submodules/SPIRV-Tools/build \
     -DSPIRV-Headers_SOURCE_DIR="$root/submodules/SPIRV-Headers" -DSPIRV_SKIP_TESTS=ON -DSPIRV_WERROR=OFF \

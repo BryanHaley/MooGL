@@ -69,7 +69,7 @@ static const char *kFsTwo =
     "void main() { o0 = c; o1 = u; }\n";
 
 // Each op in its own 4-pixel column, drawn over the same destination
-REAL_GPU_TEST(logic_op, every_op_combines_the_source_and_destination_bits)
+GPU_TEST(logic_op, every_op_combines_the_source_and_destination_bits)
 {
     static const GLubyte s[4] = { 0x0F, 0x33, 0x55, 0xFF }, d[4] = { 0x3C, 0x0F, 0xAA, 0x00 };
     GLfloat dst[4], src[4];
@@ -124,7 +124,7 @@ REAL_GPU_TEST(logic_op, every_op_combines_the_source_and_destination_bits)
 
 // 10-bit and 2-bit channels keep their own widths, and an integer buffer
 // next to it takes the op on its own bits
-REAL_GPU_TEST(logic_op, packed_and_integer_buffers_use_their_own_bit_widths)
+GPU_TEST(logic_op, packed_and_integer_buffers_use_their_own_bit_widths)
 {
     static const GLuint s10[4] = { 0x2AA, 0x0F0, 0x3FF, 1 }, d10[4] = { 0x155, 0x3C3, 0x001, 2 };
     static const GLuint su[4] = { 0xF0F0F0F0u, 0x12345678u, 0, 0xFFFFFFFFu };

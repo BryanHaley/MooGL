@@ -209,7 +209,7 @@ GPU_TEST(dsa_rbo, unknown_name_errors)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
 }
 
-REAL_GPU_TEST(dsa_rbo, multisample_storage_accepted)
+GPU_TEST(dsa_rbo, multisample_storage_accepted)
 {
     GLuint rb = 0;
     GLint samples = -1;
@@ -958,7 +958,7 @@ GPU_TEST(framebuffer, a_blit_obeys_the_scissor)
 
 // GL_CLAMP_READ_COLOR starts as GL_FIXED_ONLY, which clamps a signed
 // normalised buffer's colours to [0, 1] when read as floats
-REAL_GPU_TEST(framebuffer, reads_from_snorm_clamp_by_default)
+GPU_TEST(framebuffer, reads_from_snorm_clamp_by_default)
 {
     GLuint fbo, tex;
     GLint mode = 0;
@@ -993,7 +993,7 @@ REAL_GPU_TEST(framebuffer, reads_from_snorm_clamp_by_default)
 
 // Clearing one level and layer of a mipmapped depth-stencil array must reach
 // the texture itself, not just a view of it.
-REAL_GPU_TEST(framebuffer, depth_stencil_array_layers_clear_into_the_texture)
+GPU_TEST(framebuffer, depth_stencil_array_layers_clear_into_the_texture)
 {
     static const GLint picks[2][2] = { { 0, 0 }, { 1, 0 } };
     static GLuint texels[256 * 256];
@@ -1031,7 +1031,7 @@ REAL_GPU_TEST(framebuffer, depth_stencil_array_layers_clear_into_the_texture)
 
 // Blits into and out of the default framebuffer, from a multisampled image
 // too, keep the picture the right way up
-REAL_GPU_TEST(framebuffer, blits_reach_the_default_framebuffer)
+GPU_TEST(framebuffer, blits_reach_the_default_framebuffer)
 {
     for (int ms = 0; ms < 2; ms++)
     {
@@ -1248,7 +1248,7 @@ GPU_TEST(framebuffer, a_drawn_blit_over_all_of_the_target_replaces_it)
 
 // Each sample of a multisampled stencil texture keeps the value its own
 // draw wrote, through the sample mask, and texelFetch reads it back
-REAL_GPU_TEST(framebuffer, multisampled_stencil_keeps_each_sample)
+GPU_TEST(framebuffer, multisampled_stencil_keeps_each_sample)
 {
     static const char *vs =
         "#version 330 core\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
@@ -1421,7 +1421,7 @@ GPU_TEST(framebuffer, a_linear_blit_of_depth_is_an_error)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
 }
 
-REAL_GPU_TEST(framebuffer, blits_depth_and_stencil_out_of_the_window)
+GPU_TEST(framebuffer, blits_depth_and_stencil_out_of_the_window)
 {
     GLuint tex, fbo, packed[16] = { 0 };
 
@@ -1676,7 +1676,7 @@ GPU_TEST(framebuffer, a_depth_only_blit_keeps_the_stencil)
 }
 
 // a framebuffer with no attachments and a sample count Metal lacks still draws
-REAL_GPU_TEST(framebuffer, no_attachments_with_three_samples_draws)
+GPU_TEST(framebuffer, no_attachments_with_three_samples_draws)
 {
     static const char *VS =
         "#version 450 core\n"
@@ -1799,7 +1799,7 @@ GPU_TEST(rbo, new_renderbuffer_reads_zero)
     glDeleteRenderbuffers(1, &rb);
 }
 
-REAL_GPU_TEST(rbo, new_multisample_renderbuffer_resolves_to_zero)
+GPU_TEST(rbo, new_multisample_renderbuffer_resolves_to_zero)
 {
     static unsigned char px[256 * 256 * 4];
     GLuint ms_fbo = 0, fbo = 0, rb = 0;
@@ -2862,7 +2862,7 @@ GPU_TEST(framebuffer, a_clear_and_draw_after_remaking_an_attachment_at_the_same_
 
 /* After a dispatch, draw, clear or fence that left an encoder open: a resolve
    out of a multisampled framebuffer, then a blit twice the size, drawn across. */
-REAL_GPU_TEST(framebuffer, blit_after_work_left_open)
+GPU_TEST(framebuffer, blit_after_work_left_open)
 {
     int how = mgl_open_work_child("framebuffer.blit_after_work_left_open");
     MGLTestTarget t, big;
@@ -3105,7 +3105,7 @@ GPU_TEST(framebuffer, dsa_clear_of_the_default_framebuffer_leaves_another_frameb
 // GL 4.6 17.4.3.1 clamps only fixed-point depth. Metal refuses a clearDepth
 // outside [0,1], so the value goes in by a blit copy. Multisampled depth can't
 // be a blit destination and is clamped (not tested here).
-REAL_GPU_TEST(framebuffer, a_float_depth_buffer_keeps_a_clear_buffer_depth_outside_zero_one)
+GPU_TEST(framebuffer, a_float_depth_buffer_keeps_a_clear_buffer_depth_outside_zero_one)
 {
     static const GLenum formats[2] = { GL_DEPTH_COMPONENT32F, GL_DEPTH32F_STENCIL8 };
     ClearKit k;
@@ -3491,7 +3491,7 @@ static void both_buffers_check(const char *what, GLuint colour_prog, BothDraw ho
     glReadBuffer(GL_BACK);
 }
 
-REAL_GPU_TEST(framebuffer, front_and_back_draws_write_both_window_buffers)
+GPU_TEST(framebuffer, front_and_back_draws_write_both_window_buffers)
 {
     GLuint vao, vbo, prog;
 
@@ -3686,7 +3686,7 @@ GPU_TEST(framebuffer, front_and_back_draws_follow_the_draw_buffer_and_the_shader
 // with validation on, which aborts on the first error.
 extern char **environ;
 
-REAL_GPU_TEST(framebuffer, framebuffer_paths_pass_metal_validation)
+GPU_TEST(framebuffer, framebuffer_paths_pass_metal_validation)
 {
     static const char *tests[] = {
         "framebuffer_dsa.depth_and_stencil_blit_into_multisample",
@@ -3888,7 +3888,7 @@ static void clearDepthStencil(GLuint fbo, float depth, int stencil)
     glClearBufferfi(GL_DEPTH_STENCIL, 0, depth, stencil);
 }
 
-REAL_GPU_TEST(framebuffer, stencil_blits_off_the_edge_and_between_multisample_packed_images)
+GPU_TEST(framebuffer, stencil_blits_off_the_edge_and_between_multisample_packed_images)
 {
     GLuint t[5], src, dst, msa, msb, res;
     GLubyte s = 0;
@@ -3933,7 +3933,7 @@ REAL_GPU_TEST(framebuffer, stencil_blits_off_the_edge_and_between_multisample_pa
 }
 
 // GL 4.6 9.2, 17.4.1
-REAL_GPU_TEST(framebuffer, the_window_has_one_depth_and_stencil_buffer_for_both_colour_buffers)
+GPU_TEST(framebuffer, the_window_has_one_depth_and_stencil_buffer_for_both_colour_buffers)
 {
     static const char *vs =
         "#version 330 core\nlayout(location = 0) in vec2 p;\nuniform float z;\n"
@@ -4014,7 +4014,7 @@ REAL_GPU_TEST(framebuffer, the_window_has_one_depth_and_stencil_buffer_for_both_
 }
 
 // GL 4.6 18.2.2: the read buffer, NONE included, only governs colour
-REAL_GPU_TEST(framebuffer, depth_and_stencil_read_from_the_window_are_depth_and_stencil)
+GPU_TEST(framebuffer, depth_and_stencil_read_from_the_window_are_depth_and_stencil)
 {
     GLfloat d = -1;
     GLubyte s = 0;
@@ -4206,7 +4206,7 @@ static GLMContext scaleContext(const char *scale, int asks, int w, int h, float 
 // The default framebuffer is the view's size times the scale, and the viewport,
 // scissor, gl_FragCoord, glReadPixels and the swapped front buffer agree. A
 // context that does not ask, or a bad or unset value, keeps the view's size.
-REAL_GPU_TEST(framebuffer, render_scale_sizes_the_default_framebuffer_of_a_context_that_asks)
+GPU_TEST(framebuffer, render_scale_sizes_the_default_framebuffer_of_a_context_that_asks)
 {
     static const char *vs =
         "#version 330 core\n"
@@ -4940,6 +4940,7 @@ GPU_TEST(invalidation, the_next_pass_does_not_load_what_was_invalidated)
 }
 
 // glDrawBuffers can put attachment n in another draw buffer than n
+// Real GPU: needs Metal's load-action validation, which the container lacks.
 REAL_GPU_TEST(invalidation, an_invalidation_names_attachments_not_draw_buffers)
 {
     InvKit k;
@@ -4966,6 +4967,7 @@ REAL_GPU_TEST(invalidation, an_invalidation_names_attachments_not_draw_buffers)
 
 // A waiting invalidation is dropped when MGL's own pass writes the attachment
 // first: here a drawn (scaled, linear) blit.
+// Real GPU: needs Metal's load-action validation, which the container lacks.
 REAL_GPU_TEST(invalidation, a_blit_after_an_invalidation_is_loaded_by_the_next_pass)
 {
     InvKit k;
@@ -5005,6 +5007,7 @@ REAL_GPU_TEST(invalidation, a_blit_after_an_invalidation_is_loaded_by_the_next_p
 }
 
 // a guard
+// Real GPU: needs Metal's load-action validation, which the container lacks.
 REAL_GPU_TEST(invalidation, a_copy_or_upload_after_an_invalidation_is_loaded_by_the_next_pass)
 {
     InvKit k;
@@ -5048,6 +5051,7 @@ REAL_GPU_TEST(invalidation, a_copy_or_upload_after_an_invalidation_is_loaded_by_
 
 // Which pass is open depends on the encoder, not the bindings: fbo's pass is
 // open while another framebuffer is bound when fbo is invalidated.
+// Real GPU: needs Metal's load-action validation, which the container lacks.
 REAL_GPU_TEST(invalidation, an_invalidation_by_the_read_binding_or_by_name_spares_later_draws)
 {
     InvKit k;
@@ -5084,6 +5088,7 @@ REAL_GPU_TEST(invalidation, an_invalidation_by_the_read_binding_or_by_name_spare
 }
 
 // draws after it stay in the same pass and the next pass loads them
+// Real GPU: needs Metal's load-action validation, which the container lacks.
 REAL_GPU_TEST(invalidation, an_invalidation_of_the_pass_still_drawn_into_is_ignored)
 {
     InvKit k;
@@ -5114,6 +5119,7 @@ REAL_GPU_TEST(invalidation, an_invalidation_of_the_pass_still_drawn_into_is_igno
 
 // The same texture on two framebuffers: fbo is invalidated by name while the
 // other's pass draws the texture red. The next pass on fbo must load the red.
+// Real GPU: needs Metal's load-action validation, which the container lacks.
 REAL_GPU_TEST(invalidation, an_invalidation_during_another_framebuffers_pass_spares_its_draws)
 {
     InvKit k;
@@ -5142,6 +5148,7 @@ REAL_GPU_TEST(invalidation, an_invalidation_during_another_framebuffers_pass_spa
 }
 
 // an invalidation names the images attached when it is made
+// Real GPU: needs Metal's load-action validation, which the container lacks.
 REAL_GPU_TEST(invalidation, an_image_attached_after_an_invalidation_is_loaded)
 {
     InvKit k;
@@ -5304,6 +5311,7 @@ GPU_TEST(invalidation, passes_that_write_nothing_keep_every_attachment)
 
 // The window's colour came from a blit, then only DEPTH is invalidated and a
 // HUD drawn: the next window pass loads the colour.
+// Real GPU: needs Metal's load-action validation, which the container lacks.
 REAL_GPU_TEST(invalidation, a_window_depth_invalidation_keeps_the_colour)
 {
     ClearKit k;
@@ -5347,6 +5355,7 @@ REAL_GPU_TEST(invalidation, a_window_depth_invalidation_keeps_the_colour)
 }
 
 // after the swap BACK is another texture, into which the shown frame is restored
+// Real GPU: needs Metal's load-action validation, which the container lacks.
 REAL_GPU_TEST(invalidation, a_window_invalidation_does_not_outlive_a_swap)
 {
     ClearKit k;
@@ -5418,6 +5427,7 @@ static GLsync invKitClearElsewhere(GLMContext a, GLMContext b, GLuint tex, float
 // GL 4.6 5.3.3 rule 4, 5.3.2: after B clears a shared texture A invalidated,
 // A's re-attach (binding the texture, or the framebuffer holding it) shows
 // B's contents.
+// Real GPU: needs Metal's load-action validation, which the container lacks.
 REAL_GPU_TEST(invalidation, a_texture_bind_shows_another_contexts_writes_despite_an_invalidation)
 {
     InvKit k;
@@ -5467,6 +5477,7 @@ REAL_GPU_TEST(invalidation, a_texture_bind_shows_another_contexts_writes_despite
 
 // alone and in a share group that has had a second context; alone, a re-bind
 // of the framebuffer itself keeps it too
+// Real GPU: needs Metal's load-action validation, which the container lacks.
 REAL_GPU_TEST(invalidation, a_bind_of_something_else_keeps_an_invalidation)
 {
     InvKit k;
@@ -5547,7 +5558,7 @@ GPU_TEST(invalidation, an_invalidation_after_binding_away_from_an_open_pass_acts
 }
 
 // GL 4.6 9.4.2: a renderbuffer asked for one sample keeps one
-REAL_GPU_TEST(framebuffer, renderbuffers_of_one_and_two_samples_are_incomplete)
+GPU_TEST(framebuffer, renderbuffers_of_one_and_two_samples_are_incomplete)
 {
     GLuint fbo, rbo[2];
     GLint samples = 0;

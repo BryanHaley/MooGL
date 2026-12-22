@@ -175,7 +175,7 @@ GPU_TEST(core_coverage, wrap_modes_pick_texels_as_table_8_20_says)
 }
 
 // GL 4.6 core 8.14.1 (lod_min, lod_max) and 8.14.3 (eq. 8.14 to 8.16)
-REAL_GPU_TEST(core_coverage, mipmap_level_follows_lod_and_the_lod_clamps)
+GPU_TEST(core_coverage, mipmap_level_follows_lod_and_the_lod_clamps)
 {
     static const char *FS =
         "#version 460 core\n"
@@ -225,7 +225,7 @@ REAL_GPU_TEST(core_coverage, mipmap_level_follows_lod_and_the_lod_clamps)
 }
 
 // GL 4.6 core 8.24, eq. 8.17; alpha is left alone
-REAL_GPU_TEST(core_coverage, srgb_texels_are_decoded_to_linear)
+GPU_TEST(core_coverage, srgb_texels_are_decoded_to_linear)
 {
     static const char *FS =
         "#version 460 core\n"
@@ -801,7 +801,7 @@ GPU_TEST(core_coverage, a_triangle_that_does_not_fit_is_not_recorded_and_overflo
 }
 
 // GL 4.6 core 14.9.4: with early tests a hidden fragment never runs the shader
-REAL_GPU_TEST(core_coverage, early_fragment_tests_skip_the_shader_for_hidden_fragments)
+GPU_TEST(core_coverage, early_fragment_tests_skip_the_shader_for_hidden_fragments)
 {
     static const char *fs =
         "#version 460 core\n"
@@ -1378,7 +1378,7 @@ static int isGreen(const unsigned char p[4])
 }
 
 // GL 4.6 core 10.9: by-region modes discard on zero, and an any-samples query drives them too
-REAL_GPU_TEST(core_coverage, conditional_render_by_region_and_any_samples)
+GPU_TEST(core_coverage, conditional_render_by_region_and_any_samples)
 {
     static const struct { int which; GLenum mode; int drawn; } cases[] = {
         { 0, GL_QUERY_BY_REGION_WAIT, 0 },

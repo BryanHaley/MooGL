@@ -493,7 +493,7 @@ GPU_TEST(packed_formats, rgb10_a2ui_keeps_the_bits_it_was_given)
 // pixels were dropped and every glTexSubImage2D failed with no message. The
 // depth half is sampled here, which only works if it reached the Metal
 // texture and not just the level's copy.
-REAL_GPU_TEST(packed_formats, depth_stencil_uploads_reach_the_texture)
+GPU_TEST(packed_formats, depth_stencil_uploads_reach_the_texture)
 {
     static const char *vs =
         "#version 430 core\n"
@@ -564,7 +564,7 @@ REAL_GPU_TEST(packed_formats, depth_stencil_uploads_reach_the_texture)
 }
 
 /* Stencil reads back as any non-packed type, floats included. */
-REAL_GPU_TEST(packed_formats, stencil_reads_back_as_float_and_half)
+GPU_TEST(packed_formats, stencil_reads_back_as_float_and_half)
 {
     GLuint fbo = 0, tex = 0, color = 0;
     GLuint packed[4];
@@ -631,7 +631,7 @@ GPU_TEST(packed_formats, rgtc_readback_rounds_between_endpoints)
     glDeleteTextures(2, tex);
 }
 
-REAL_GPU_TEST(packed_formats, a_depth_stencil_sub_image_between_draws_reaches_the_next_draw)
+GPU_TEST(packed_formats, a_depth_stencil_sub_image_between_draws_reaches_the_next_draw)
 {
     static const char *vs =
         "#version 460 core\n"
@@ -870,7 +870,7 @@ static void dsCheckQuarter(const unsigned char *px, const MGLTestTarget *t, int 
     }
 }
 
-REAL_GPU_TEST(packed_formats, a_depth_stencil_sub_image_keeps_what_the_gpu_wrote_around_it)
+GPU_TEST(packed_formats, a_depth_stencil_sub_image_keeps_what_the_gpu_wrote_around_it)
 {
     static const GLenum formats[2][2] = { { GL_DEPTH24_STENCIL8, GL_UNSIGNED_INT_24_8 },
                                           { GL_DEPTH32F_STENCIL8, GL_FLOAT_32_UNSIGNED_INT_24_8_REV } };
@@ -909,7 +909,7 @@ REAL_GPU_TEST(packed_formats, a_depth_stencil_sub_image_keeps_what_the_gpu_wrote
     dsSceneFree(&s);
 }
 
-REAL_GPU_TEST(packed_formats, a_depth_stencil_sub_image_lands_between_draws_that_sample_it)
+GPU_TEST(packed_formats, a_depth_stencil_sub_image_lands_between_draws_that_sample_it)
 {
     GLubyte quarter[16 * 4];
     DsScene s;
@@ -945,7 +945,7 @@ REAL_GPU_TEST(packed_formats, a_depth_stencil_sub_image_lands_between_draws_that
     dsSceneFree(&s);
 }
 
-REAL_GPU_TEST(packed_formats, a_depth_stencil_sub_image_reaches_a_mip_level)
+GPU_TEST(packed_formats, a_depth_stencil_sub_image_reaches_a_mip_level)
 {
     GLubyte quarter[4 * 8];
     DsScene s;
@@ -979,7 +979,7 @@ REAL_GPU_TEST(packed_formats, a_depth_stencil_sub_image_reaches_a_mip_level)
     dsSceneFree(&s);
 }
 
-REAL_GPU_TEST(packed_formats, a_depth_stencil_sub_image_reaches_one_array_layer)
+GPU_TEST(packed_formats, a_depth_stencil_sub_image_reaches_one_array_layer)
 {
     GLubyte quarter[16 * 4];
     DsScene s;
@@ -1015,7 +1015,7 @@ REAL_GPU_TEST(packed_formats, a_depth_stencil_sub_image_reaches_one_array_layer)
     dsSceneFree(&s);
 }
 
-REAL_GPU_TEST(packed_formats, a_depth_stencil_sub_image_from_an_unpack_buffer_keeps_the_pixel_store)
+GPU_TEST(packed_formats, a_depth_stencil_sub_image_from_an_unpack_buffer_keeps_the_pixel_store)
 {
     // a 6-texel-wide image in the buffer; the quarter starts 2 in and 1 down
     GLuint image[6 * 6], pbo, tex;

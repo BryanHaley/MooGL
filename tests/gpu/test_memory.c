@@ -145,6 +145,17 @@ static size_t settledFootprint(void)
     return low;
 }
 
+// Metal has been seen to take 7 seconds, so wait longer while it is still high.
+static size_t settledFootprintAfter(size_t before)
+{
+    size_t after = settledFootprint();
+
+    for (int i = 0; i < 6 && after > before + 4 * 1024 * 1024; i++)
+        after = settledFootprint();
+
+    return after;
+}
+
 // Runs `round` a few times to settle caches, then `rounds` more, and returns
 // how many MB the process grew over the second batch.
 static long growthOver(void (*round)(int), int rounds)
@@ -161,7 +172,7 @@ static long growthOver(void (*round)(int), int rounds)
 
     glFinish();
 
-    size_t after = settledFootprint();
+    size_t after = settledFootprintAfter(before);
 
     return (long)(after > before ? after - before : 0) / (1024 * 1024);
 }
@@ -267,7 +278,7 @@ static void rboRound(int i)
 }
 
 // A renderbuffer's storage, and each storage it replaced, stayed behind.
-REAL_GPU_TEST(memory, renderbuffers_are_given_back)
+GPU_TEST(memory, renderbuffers_are_given_back)
 {
     long grew = growthOver(rboRound, 60);
 
@@ -327,7 +338,7 @@ static void objectRound(int i)
 
 // Deleted textures and vertex arrays kept their structs, a texture its
 // sampler state, and every label stayed in the list.
-REAL_GPU_TEST(memory, deleted_objects_and_labels_are_given_back)
+GPU_TEST(memory, deleted_objects_and_labels_are_given_back)
 {
     long grew = growthOver(objectRound, 400);
     GLuint tex = 0;
@@ -347,7 +358,7 @@ REAL_GPU_TEST(memory, deleted_objects_and_labels_are_given_back)
 extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
 
 // A destroyed context gives back its objects and its renderer.
-REAL_GPU_TEST(memory, destroyed_contexts_are_given_back)
+GPU_TEST(memory, destroyed_contexts_are_given_back)
 {
     GLMContext mine = MGLgetCurrentContext();
     long grew;
@@ -378,7 +389,7 @@ REAL_GPU_TEST(memory, destroyed_contexts_are_given_back)
 
         MGLsetCurrentContext(mine);
 
-        size_t after = settledFootprint();
+        size_t after = settledFootprintAfter(before);
 
         grew = (long)(after > before ? after - before : 0) / (1024 * 1024);
     }

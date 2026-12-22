@@ -51,7 +51,7 @@ static GLuint msTarget(GLsizei samples, GLuint *tex_out)
 
 /* ---------- the sample count GL reports ---------- */
 
-REAL_GPU_TEST(multisample, samples_and_sample_buffers)
+GPU_TEST(multisample, samples_and_sample_buffers)
 {
     MGLTestTarget single;
     GLint n = -1, bufs = -1;
@@ -82,7 +82,7 @@ REAL_GPU_TEST(multisample, samples_and_sample_buffers)
 
 /* ---------- rasterising, resolved through a blit ---------- */
 
-REAL_GPU_TEST(multisample, edge_resolves_to_partial_coverage)
+GPU_TEST(multisample, edge_resolves_to_partial_coverage)
 {
     static const GLfloat tri[6] = { -1,-1, 1,-1, -1,1 };
     MGLTestTarget resolved;
@@ -149,7 +149,7 @@ REAL_GPU_TEST(multisample, edge_resolves_to_partial_coverage)
 }
 
 // 4x, then 1x, then 4x again: each pass gets a pipeline of its sample count.
-REAL_GPU_TEST(multisample, alternating_a_4x_and_a_1x_target_keeps_each_right)
+GPU_TEST(multisample, alternating_a_4x_and_a_1x_target_keeps_each_right)
 {
     static const GLfloat tri[6] = { -1,-1, 1,-1, -1,1 };
     MGLTestTarget resolved, one;
@@ -320,7 +320,7 @@ static void enableAlphaToOne(void) { glEnable(GL_SAMPLE_ALPHA_TO_ONE); }
 static void enableSampleShading(void) { glEnable(GL_SAMPLE_SHADING); }
 static void fullSampleShading(void) { glMinSampleShading(1.0f); }
 
-REAL_GPU_TEST(multisample, alpha_to_coverage_enabled_after_a_new_pass_applies)
+GPU_TEST(multisample, alpha_to_coverage_enabled_after_a_new_pass_applies)
 {
     unsigned char l[4], r[4];
 
@@ -331,7 +331,7 @@ REAL_GPU_TEST(multisample, alpha_to_coverage_enabled_after_a_new_pass_applies)
     CHECK_MSG(r[0] > 20 && r[0] < 235, "right %d,%d,%d, want partly covered red", r[0], r[1], r[2]);
 }
 
-REAL_GPU_TEST(multisample, alpha_to_one_enabled_after_a_new_pass_applies)
+GPU_TEST(multisample, alpha_to_one_enabled_after_a_new_pass_applies)
 {
     unsigned char l[4], r[4];
 
@@ -343,7 +343,7 @@ REAL_GPU_TEST(multisample, alpha_to_one_enabled_after_a_new_pass_applies)
     CHECK_MSG(r[0] == 255 && r[3] == 255, "right %d,%d,%d,%d, want red with alpha 255", r[0], r[1], r[2], r[3]);
 }
 
-REAL_GPU_TEST(multisample, sample_shading_enabled_after_a_new_pass_shades_each_sample)
+GPU_TEST(multisample, sample_shading_enabled_after_a_new_pass_shades_each_sample)
 {
     unsigned char l[4], r[4];
 
@@ -356,7 +356,7 @@ REAL_GPU_TEST(multisample, sample_shading_enabled_after_a_new_pass_shades_each_s
     CHECK_MSG(r[0] > 20 && r[0] < 235, "right %d,%d,%d, want some red (shaded per sample)", r[0], r[1], r[2]);
 }
 
-REAL_GPU_TEST(multisample, min_sample_shading_raised_after_a_new_pass_shades_each_sample)
+GPU_TEST(multisample, min_sample_shading_raised_after_a_new_pass_shades_each_sample)
 {
     unsigned char l[4], r[4];
 
@@ -374,7 +374,7 @@ REAL_GPU_TEST(multisample, min_sample_shading_raised_after_a_new_pass_shades_eac
 
 // glslang drops gl_NumSamples when it targets SPIR-V, so MGL rewrites it into
 // a uniform and writes the framebuffer's sample count into it at draw time.
-REAL_GPU_TEST(multisample, gl_num_samples_reports_the_framebuffer)
+GPU_TEST(multisample, gl_num_samples_reports_the_framebuffer)
 {
     static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
     GLuint prog, vao, vbo, msfbo, ms;
@@ -589,7 +589,7 @@ GPU_TEST(multisample, a_one_sample_renderbuffer_honours_gl_sample_mask)
 
 // GL 4.6 15.2.2: shading per sample, gl_SampleMaskIn holds only the bit for
 // the sample being shaded
-REAL_GPU_TEST(multisample, per_sample_shading_sees_one_bit_of_the_input_mask)
+GPU_TEST(multisample, per_sample_shading_sees_one_bit_of_the_input_mask)
 {
     static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
     MGLTestTarget t;
@@ -643,7 +643,7 @@ REAL_GPU_TEST(multisample, per_sample_shading_sees_one_bit_of_the_input_mask)
 
 /* ---------- the other sample variables at least build ---------- */
 
-REAL_GPU_TEST(multisample, sample_variables_build)
+GPU_TEST(multisample, sample_variables_build)
 {
     static const struct { const char *name, *src; } cases[] = {
         { "gl_SampleID",
@@ -830,7 +830,7 @@ static int redSamplesUnderMask(GLsizei samples, GLint mask)
    glClearBufferfv drew onto whatever the texture happened to hold. It reads as
    a sample-mask bug, because the samples the mask spares are the ones left
    showing the uncleared memory. */
-REAL_GPU_TEST(multisample, clear_buffer_fv_clears_every_sample)
+GPU_TEST(multisample, clear_buffer_fv_clears_every_sample)
 {
     /* with nothing drawn, every sample has to be the colour asked for */
     CHECK_EQ_INT(redSamplesUnderMask2(4, 0x0, 0, USE_CLEAR_BUFFER), 0x0);
@@ -844,7 +844,7 @@ REAL_GPU_TEST(multisample, clear_buffer_fv_clears_every_sample)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 
-REAL_GPU_TEST(multisample, sample_mask_picks_the_samples_it_names)
+GPU_TEST(multisample, sample_mask_picks_the_samples_it_names)
 {
     int got;
 
@@ -868,7 +868,7 @@ REAL_GPU_TEST(multisample, sample_mask_picks_the_samples_it_names)
 
 /* gl_SamplePosition and the GL_SAMPLE_POSITION query have to agree. The query
    used to answer 0.5, 0.5 for every sample whatever the count was. */
-REAL_GPU_TEST(multisample, sample_positions_match_the_query)
+GPU_TEST(multisample, sample_positions_match_the_query)
 {
     GLuint ms_fbo, ms_tex = 0, prog, resolve, vao, vbo;
     MGLTestTarget wide;
@@ -957,7 +957,7 @@ REAL_GPU_TEST(multisample, sample_positions_match_the_query)
    shifts the offset by half a pixel because Metal measures from the corner and
    GL from the centre, and upstream takes off another 1/16 for Intel, which on
    this hardware misses the sample by exactly that much. */
-REAL_GPU_TEST(multisample, interpolate_at_offset_lands_on_the_sample)
+GPU_TEST(multisample, interpolate_at_offset_lands_on_the_sample)
 {
     static const GLfloat quad[16] = {
         -1,-1, 0,0,   1,-1, 1,0,   -1,1, 0,1,   1,1, 1,1
@@ -1187,7 +1187,7 @@ static int distinctSamples(int shading, int kind)
     return distinct;
 }
 
-REAL_GPU_TEST(multisample, sample_shading_gives_each_sample_its_own_value)
+GPU_TEST(multisample, sample_shading_gives_each_sample_its_own_value)
 {
     int off = distinctSamples(0, 0);
     int on = distinctSamples(1, 0);
@@ -1197,7 +1197,7 @@ REAL_GPU_TEST(multisample, sample_shading_gives_each_sample_its_own_value)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 
-REAL_GPU_TEST(multisample, sample_shading_reaches_culling_and_geometry_programs)
+GPU_TEST(multisample, sample_shading_reaches_culling_and_geometry_programs)
 {
     static const char *what[3] = { "", "a culling program", "a geometry program" };
 
@@ -1214,7 +1214,7 @@ REAL_GPU_TEST(multisample, sample_shading_reaches_culling_and_geometry_programs)
 
 // GL 4.6 9.4.2: textures agree on fixed sample locations, and beside a
 // renderbuffer every texture has them
-REAL_GPU_TEST(multisample, fixed_sample_locations_must_agree)
+GPU_TEST(multisample, fixed_sample_locations_must_agree)
 {
     GLuint tex[2], rbo, fbo;
     GLint fixed = -1;
@@ -1292,7 +1292,7 @@ GPU_TEST(multisample, sample_state_queries)
     glSampleMaski(0, 0xFFFFFFFFu);
 }
 
-REAL_GPU_TEST(multisample, sample_coverage_limits_the_samples)
+GPU_TEST(multisample, sample_coverage_limits_the_samples)
 {
     GLuint ms_tex, ms_fbo, prog, vao, vbo, rbo, fbo;
     unsigned char px[4];
@@ -1353,7 +1353,7 @@ extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
 
 // MGL_WINDOW_SAMPLES gives the default framebuffer samples: an edge drawn
 // there resolves to partial coverage, and a blit into it is kept by a later draw
-REAL_GPU_TEST(multisample, window_samples_multisample_the_default_framebuffer)
+GPU_TEST(multisample, window_samples_multisample_the_default_framebuffer)
 {
     static const GLfloat tri[6] = { -1,-1, 1,-1, -1,1 }, small[6] = { 0.5f,0.5f, 1,0.5f, 1,1 };
     GLMContext was = MGLgetCurrentContext(), c;

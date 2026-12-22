@@ -45,7 +45,7 @@ static GLuint halfQuad(GLuint *vbo_out)
     return vao;
 }
 
-REAL_GPU_TEST(occlusion_query, samples_passed_counts_fragments)
+GPU_TEST(occlusion_query, samples_passed_counts_fragments)
 {
     MGLTestTarget t;
     GLuint prog, vao, vbo, q;
@@ -88,7 +88,7 @@ REAL_GPU_TEST(occlusion_query, samples_passed_counts_fragments)
 
 // Two draws inside one query add up, even though Metal's counter belongs to
 // whichever encoder was open at the time.
-REAL_GPU_TEST(occlusion_query, two_draws_add_up)
+GPU_TEST(occlusion_query, two_draws_add_up)
 {
     MGLTestTarget t;
     GLuint prog, vao, vbo, q;
@@ -126,7 +126,7 @@ REAL_GPU_TEST(occlusion_query, two_draws_add_up)
     mgl_target_destroy(&t);
 }
 
-REAL_GPU_TEST(occlusion_query, any_samples_passed_is_a_boolean)
+GPU_TEST(occlusion_query, any_samples_passed_is_a_boolean)
 {
     MGLTestTarget t;
     GLuint prog, vao, vbo, q_drew, q_empty;
@@ -211,7 +211,7 @@ GPU_TEST(occlusion_query, primitives_generated_counts_primitives)
 }
 
 // scissored or masked clears are drawn, but still add no samples
-REAL_GPU_TEST(occlusion_query, a_clear_inside_a_query_adds_no_samples)
+GPU_TEST(occlusion_query, a_clear_inside_a_query_adds_no_samples)
 {
     static const GLfloat grey[4] = { 0.5f, 0.5f, 0.5f, 1 };
     static const GLfloat full[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };

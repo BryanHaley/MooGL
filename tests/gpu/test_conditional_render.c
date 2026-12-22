@@ -68,7 +68,7 @@ static void pixel(const MGLTestTarget *t, unsigned char rgba[4])
     }
 }
 
-REAL_GPU_TEST(conditional_render, a_failed_query_throws_draws_and_clears_away)
+GPU_TEST(conditional_render, a_failed_query_throws_draws_and_clears_away)
 {
     char err[1024] = { 0 };
     MGLTestTarget t;
@@ -128,7 +128,7 @@ REAL_GPU_TEST(conditional_render, a_failed_query_throws_draws_and_clears_away)
 }
 
 // Blits, clears and dispatches are rendering commands too (GL 4.6 2.4, 10.9).
-REAL_GPU_TEST(conditional_render, a_failed_query_throws_blits_and_buffer_clears_away)
+GPU_TEST(conditional_render, a_failed_query_throws_blits_and_buffer_clears_away)
 {
     char err[1024] = { 0 };
     MGLTestTarget t, src;
@@ -191,7 +191,7 @@ REAL_GPU_TEST(conditional_render, a_failed_query_throws_blits_and_buffer_clears_
     mgl_target_destroy(&src);
 }
 
-REAL_GPU_TEST(conditional_render, a_failed_query_throws_dispatches_away)
+GPU_TEST(conditional_render, a_failed_query_throws_dispatches_away)
 {
     static const GLuint groups[3] = { 3, 1, 1 };
     char err[1024] = { 0 };

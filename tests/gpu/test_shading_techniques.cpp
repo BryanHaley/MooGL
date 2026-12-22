@@ -915,7 +915,7 @@ GPU_TEST(shading, subroutine_passes_detect_edges_and_blur_in_two_directions)
 }
 
 // Centroid inputs stay inside the primitive's range on partly covered MSAA pixels
-REAL_GPU_TEST(shading, centroid_input_stays_in_range_on_partly_covered_pixels)
+GPU_TEST(shading, centroid_input_stays_in_range_on_partly_covered_pixels)
 {
     static const char *VS =
         "#version 400\n"
@@ -1273,7 +1273,7 @@ GPU_TEST(shading, silhouette_quad_grows_only_where_the_adjacent_triangle_faces_a
 
 // The control shader sets each patch's level from its eye-space depth;
 // the recorded isoline vertices show how many segments each patch got
-REAL_GPU_TEST(shading, tessellation_level_follows_each_patch_depth)
+GPU_TEST(shading, tessellation_level_follows_each_patch_depth)
 {
     static const char *VS =
         "#version 400\n"

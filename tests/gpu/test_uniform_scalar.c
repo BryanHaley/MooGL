@@ -802,7 +802,7 @@ GPU_TEST(uniform_scalar, subroutine_uniforms_not_supported)
 /* A uniform the shader never reads gets no Metal slot. MGL used to fall back
    to the SPIR-V binding, which is zero for all of them, so setting an unused
    uniform landed on whichever one really owns slot zero. */
-REAL_GPU_TEST(uniform_scalar, setting_an_unused_uniform_leaves_the_others_alone)
+GPU_TEST(uniform_scalar, setting_an_unused_uniform_leaves_the_others_alone)
 {
     static const char *VS =
         "#version 460 core\n"

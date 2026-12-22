@@ -452,7 +452,7 @@ GPU_TEST(legacy_glsl, two_matrices_blend_by_a_bound_weight_attribute)
     closeCompat(c, &t);
 }
 
-REAL_GPU_TEST(legacy_glsl, colour_conversions_and_a_1d_heat_lookup)
+GPU_TEST(legacy_glsl, colour_conversions_and_a_1d_heat_lookup)
 {
     static const char *gray =
         "void main(void)\n"
@@ -534,7 +534,7 @@ REAL_GPU_TEST(legacy_glsl, colour_conversions_and_a_1d_heat_lookup)
     closeCompat(c, &t);
 }
 
-REAL_GPU_TEST(legacy_glsl, fragment_shader_fog_reads_window_depth_and_the_fog_state)
+GPU_TEST(legacy_glsl, fragment_shader_fog_reads_window_depth_and_the_fog_state)
 {
     // left half: exp2 fog from gl_FragCoord.z; right half: the derived fog values
     static const char *fs =
@@ -592,7 +592,7 @@ REAL_GPU_TEST(legacy_glsl, fragment_shader_fog_reads_window_depth_and_the_fog_st
     closeCompat(c, &t);
 }
 
-REAL_GPU_TEST(legacy_glsl, blur_kernel_over_a_copy_of_the_framebuffer)
+GPU_TEST(legacy_glsl, blur_kernel_over_a_copy_of_the_framebuffer)
 {
     static const char *fs =
         "uniform sampler2D sampler0;\n"
@@ -858,7 +858,7 @@ GPU_TEST(legacy_glsl, procedural_patterns_follow_the_object_position)
     closeCompat(c, &t);
 }
 
-REAL_GPU_TEST(legacy_glsl, rgb_pixels_read_into_a_buffer_are_edited_and_become_a_texture)
+GPU_TEST(legacy_glsl, rgb_pixels_read_into_a_buffer_are_edited_and_become_a_texture)
 {
     enum { X0 = 3, Y0 = 2, DW = 5, DH = 3, PITCH = 16 };   // 5 RGB pixels padded to 4 bytes
     MGLTestTarget t;
@@ -937,7 +937,7 @@ REAL_GPU_TEST(legacy_glsl, rgb_pixels_read_into_a_buffer_are_edited_and_become_a
     closeCompat(c, &t);
 }
 
-REAL_GPU_TEST(legacy_glsl, each_cube_face_drawn_through_a_framebuffer_is_sampled_by_direction)
+GPU_TEST(legacy_glsl, each_cube_face_drawn_through_a_framebuffer_is_sampled_by_direction)
 {
     static const char *fs =
         "uniform samplerCube env;\n"
@@ -1022,7 +1022,7 @@ REAL_GPU_TEST(legacy_glsl, each_cube_face_drawn_through_a_framebuffer_is_sampled
     closeCompat(c, &t);
 }
 
-REAL_GPU_TEST(legacy_glsl, four_frag_data_outputs_reach_four_draw_buffers)
+GPU_TEST(legacy_glsl, four_frag_data_outputs_reach_four_draw_buffers)
 {
     static const char *fs =
         "uniform sampler2D sampler0;\n"
@@ -1144,7 +1144,7 @@ REAL_GPU_TEST(legacy_glsl, four_frag_data_outputs_reach_four_draw_buffers)
     closeCompat(c, &t);
 }
 
-REAL_GPU_TEST(legacy_glsl, six_float_textures_add_up_past_one_in_a_float_target)
+GPU_TEST(legacy_glsl, six_float_textures_add_up_past_one_in_a_float_target)
 {
     static const char *fs =
         "uniform bool afterGlow;\n"

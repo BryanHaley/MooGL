@@ -904,7 +904,7 @@ static void tboChangeBetweenDraws(int mode, int rebind)
     mgl_target_destroy(&t);
 }
 
-REAL_GPU_TEST(buffer_texture, a_buffer_change_between_draws_reaches_the_texture)
+GPU_TEST(buffer_texture, a_buffer_change_between_draws_reaches_the_texture)
 {
     for (int mode = 0; mode < TBO_MODES; mode++)
         for (int rebind = 0; rebind < 2; rebind++)

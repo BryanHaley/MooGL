@@ -420,7 +420,7 @@ GPU_TEST(sync, a_fence_on_ignored_work_goes_off)
 }
 
 // the slow draws count their fragments into a persistent coherent buffer
-REAL_GPU_TEST(sync, a_fence_goes_off_only_after_the_work_before_it)
+GPU_TEST(sync, a_fence_goes_off_only_after_the_work_before_it)
 {
     static const char *fs =
         "#version 460 core\n"

@@ -14,7 +14,7 @@
 
 /* ---------- buffer mapping ---------- */
 
-REAL_GPU_TEST(buffer, map_range_write_and_read_back)
+GPU_TEST(buffer, map_range_write_and_read_back)
 {
     GLuint b = 0;
     float src[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
@@ -57,7 +57,7 @@ GPU_TEST(buffer, map_rejects_bad_range)
     glDeleteBuffers(1, &b);
 }
 
-REAL_GPU_TEST(dsa_buffer, map_named_buffer_range)
+GPU_TEST(dsa_buffer, map_named_buffer_range)
 {
     GLuint b = 0;
     float src[4] = { 5.0f, 6.0f, 7.0f, 8.0f };
@@ -317,7 +317,7 @@ GPU_TEST(buffer, an_orphan_between_two_draws_leaves_the_first_draw_alone)
 }
 
 // pooled storage comes in bucket sizes
-REAL_GPU_TEST(buffer, orphaned_storage_reports_the_size_asked_for)
+GPU_TEST(buffer, orphaned_storage_reports_the_size_asked_for)
 {
     static const float red[4] = { 1, 0, 0, 1 };
     MGLTestTarget t;
@@ -1944,7 +1944,7 @@ GPU_TEST(buffer, a_copy_into_a_small_buffer_out_of_a_staged_write_takes_the_cpu_
 
 // persistent mappings are rewritten in rings without fences, so the copy takes
 // the bytes as they are when it is made
-REAL_GPU_TEST(buffer, a_copy_out_of_a_persistent_buffer_stays_immediate)
+GPU_TEST(buffer, a_copy_out_of_a_persistent_buffer_stays_immediate)
 {
     static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 }, blue[4] = { 0, 0, 1, 1 };
     MGLTestTarget t;

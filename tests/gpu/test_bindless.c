@@ -631,7 +631,7 @@ GPU_TEST(bindless, a_write_into_a_buffer_a_pending_draw_reads_by_handle_is_stage
 }
 
 // Redefining calls and parameter changes are INVALID_OPERATION; texel data may still change.
-REAL_GPU_TEST(bindless, a_texture_or_sampler_with_a_handle_cannot_be_redefined)
+GPU_TEST(bindless, a_texture_or_sampler_with_a_handle_cannot_be_redefined)
 {
     static const unsigned char red[4] = { 255, 0, 0, 255 };
     unsigned char px[16] = { 0 }, block[8] = { 0 };

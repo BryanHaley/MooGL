@@ -241,7 +241,7 @@ static bool tempDir(char *dir, size_t n)
     return mkdtemp(dir) != NULL;
 }
 
-REAL_GPU_TEST(shader_cache, a_program_from_the_cache_draws_like_a_fresh_one)
+GPU_TEST(shader_cache, a_program_from_the_cache_draws_like_a_fresh_one)
 {
     MGLTestTarget t;
     char dir[1024];

@@ -110,7 +110,7 @@ GPU_TEST(compute_remaining, two_programs_on_one_stage_switch_cleanly)
 // A double uniform reaches a compute shader whole. Metal has no double, so
 // MGL carries it as three floats; the product has to keep the bits a single
 // float would lose.
-REAL_GPU_TEST(compute_remaining, double_precision_uniform)
+GPU_TEST(compute_remaining, double_precision_uniform)
 {
     static const char *CS =
         "#version 460 core\n"

@@ -860,7 +860,7 @@ GPU_TEST(perf, unread_texture_units_are_not_realised)
 
 // Applications read pixels into a pack buffer to collect them a frame or two
 // later; Project Zomboid's Viewpoint mod does it several times a frame.
-REAL_GPU_TEST(perf, reading_pixels_into_a_pack_buffer_does_not_wait)
+GPU_TEST(perf, reading_pixels_into_a_pack_buffer_does_not_wait)
 {
     MGLTestTarget t;
     char log[1024];
@@ -1719,7 +1719,7 @@ GPU_TEST(perf, an_alpha_func_with_the_test_off_sends_no_buffers)
 #endif
 
 // a coherent persistent mapping once written with glBufferSubData
-REAL_GPU_TEST(perf, a_coherent_mapped_buffer_is_not_rebound_every_draw)
+GPU_TEST(perf, a_coherent_mapped_buffer_is_not_rebound_every_draw)
 {
     static const float green[4] = { 0, 1, 0, 1 };
     const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
@@ -1767,7 +1767,7 @@ REAL_GPU_TEST(perf, a_coherent_mapped_buffer_is_not_rebound_every_draw)
 }
 
 // a buffer whose Metal buffer was made by glMapBufferRange
-REAL_GPU_TEST(perf, a_mapped_vertex_buffer_is_not_rebound_on_every_draw)
+GPU_TEST(perf, a_mapped_vertex_buffer_is_not_rebound_on_every_draw)
 {
     static const float quad[12] = { -1,-1, 1,-1, 1,1,  -1,-1, 1,1, -1,1 };
     MGLTestTarget t;
@@ -1859,7 +1859,7 @@ GPU_TEST(perf, a_buffer_first_used_for_indices_is_not_rebound_on_every_draw)
 }
 
 // The base game orphans a VBO and an IBO for every sprite batch.
-REAL_GPU_TEST(perf, orphaning_a_streamed_buffer_reuses_metal_storage)
+GPU_TEST(perf, orphaning_a_streamed_buffer_reuses_metal_storage)
 {
     static const char *VS_COL =
         "#version 460 core\n"
@@ -2304,7 +2304,7 @@ GPU_TEST(perf, many_passes_queue_without_waiting)
 
 // Minecraft 26 copies from a staging buffer into a uniform buffer the last draw
 // still reads, every frame. The copy renames the storage instead of waiting.
-REAL_GPU_TEST(perf, copies_into_a_busy_buffer_stay_fast)
+GPU_TEST(perf, copies_into_a_busy_buffer_stay_fast)
 {
     enum { N = 200, SIZE = 256 * 1024 };
     MGLTestTarget t;
@@ -2574,7 +2574,7 @@ GPU_TEST(perf, a_fence_keeps_the_render_pass)
 }
 
 // a readback into a PBO has just ended the pass, so the fence sends at once
-REAL_GPU_TEST(perf, a_fence_after_a_readback_sends_the_command_buffer)
+GPU_TEST(perf, a_fence_after_a_readback_sends_the_command_buffer)
 {
     MGLTestTarget t;
     char log[1024];
@@ -3826,6 +3826,7 @@ GPU_TEST(perf, capture_frame_never_reached_says_so_at_exit)
                  "the process ended after 2 swaps; no capture");
 }
 
+// Real GPU: the container has no Metal frame capture.
 REAL_GPU_TEST(perf, an_exit_during_a_capture_says_so)
 {
     captureChild("perf.an_exit_during_a_capture_says_so", "MGL_CAPTURE_FRAME=2", 2,
@@ -3834,6 +3835,7 @@ REAL_GPU_TEST(perf, an_exit_during_a_capture_says_so)
 
 // MGL_CAPTURE_FRAME=1 writes a .gputrace of the frame between swaps 1 and 2,
 // given MTL_CAPTURE_ENABLED=1
+// Real GPU: the container has no Metal frame capture.
 REAL_GPU_TEST(perf, capture_frame_writes_a_gpu_trace)
 {
     MGLTestTarget t;
@@ -3895,6 +3897,7 @@ static void readReport(const char *path, char *line, size_t size)
     unlink(path);
 }
 
+// Real GPU: software rendering is too slow for the 0.25 s window.
 REAL_GPU_TEST(perf, the_gpu_time_report_is_written_at_exit)
 {
     char path[600], line[1024], log[1024];

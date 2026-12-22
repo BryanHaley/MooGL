@@ -155,7 +155,7 @@ GPU_TEST(vertex_texture, both_stages_read_the_same_sampler)
 }
 
 /* A swizzle set after the texture exists has to reach the vertex stage too. */
-REAL_GPU_TEST(vertex_texture, swizzle_applies_to_a_vertex_fetch)
+GPU_TEST(vertex_texture, swizzle_applies_to_a_vertex_fetch)
 {
     MGLTestTarget t;
     GLuint prog, vao, vbo, tex;

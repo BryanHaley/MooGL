@@ -214,7 +214,7 @@ GPU_TEST(compute, work_group_count_limit_is_enforced)
 }
 
 /* limits that used to read back as zero because nothing ever wrote them */
-REAL_GPU_TEST(compute, device_limits_are_real)
+GPU_TEST(compute, device_limits_are_real)
 {
     GLint v = -1;
 
@@ -1012,7 +1012,7 @@ GPU_TEST(compute, unit_local_sizes_must_be_given_and_agree)
 
 // A texture given a new image keeps working: a multisample array at a new
 // size or sample count, and an array with more layers
-REAL_GPU_TEST(compute, respecified_textures_are_rebuilt)
+GPU_TEST(compute, respecified_textures_are_rebuilt)
 {
     static const char *cs =
         "#version 430 core\nlayout(local_size_x = 1) in;\n"
@@ -1115,7 +1115,7 @@ GPU_TEST(compute, unused_storage_blocks_leave_uniforms_alone)
 
 /* SPIRV-Cross writes this fence in MSL 3.2; a program built with an older SDK
    compiled it as 3.1, where it does not exist */
-REAL_GPU_TEST(compute, shared_memory_barrier_builds_and_orders)
+GPU_TEST(compute, shared_memory_barrier_builds_and_orders)
 {
     static const char *CS =
         "#version 430 core\n"

@@ -200,7 +200,7 @@ GPU_TEST(buffer_storage_map, clear_buffer_subdata_rejects_bad_target)
 
 /* ---------- glMapBuffer ---------- */
 
-REAL_GPU_TEST(buffer_storage_map, map_buffer_write_then_read_back)
+GPU_TEST(buffer_storage_map, map_buffer_write_then_read_back)
 {
     GLuint b = 0;
     GLubyte *ptr = NULL;
@@ -528,7 +528,7 @@ GPU_TEST(buffer_storage_map, persistent_mapping_unmaps_cleanly)
 // The Metal side of a buffer used to be made by copying its memory into a new
 // MTLBuffer and freeing the original, so a persistent mapping taken before the
 // first GPU use pointed at freed pages afterwards.
-REAL_GPU_TEST(buffer_storage_map, a_persistent_pointer_still_reads_after_a_gpu_copy)
+GPU_TEST(buffer_storage_map, a_persistent_pointer_still_reads_after_a_gpu_copy)
 {
     static const GLuint reference[2] = { 3, 1415927 };
     GLuint src = 0, dst = 0;
@@ -638,7 +638,7 @@ GPU_TEST(buffer_storage_map, mapping_nothing_is_an_invalid_operation)
 }
 
 // A flush offset counts from the start of the mapped range, not the buffer
-REAL_GPU_TEST(buffer_storage_map, flush_offset_is_relative_to_the_mapping)
+GPU_TEST(buffer_storage_map, flush_offset_is_relative_to_the_mapping)
 {
     GLuint b = 0, got[16] = { 0 }, zero[16] = { 0 };
 

@@ -146,7 +146,7 @@ GPU_TEST(pipeline_statistics, submitted_counts_follow_the_draw)
 
 // Fragments are counted while an occlusion query counts the same draw, and
 // each gets its own number.
-REAL_GPU_TEST(pipeline_statistics, fragments_count_beside_an_occlusion_query)
+GPU_TEST(pipeline_statistics, fragments_count_beside_an_occlusion_query)
 {
     MGLTestTarget t;
     GLuint prog, vao, bufs[2], q[2];
@@ -177,7 +177,7 @@ REAL_GPU_TEST(pipeline_statistics, fragments_count_beside_an_occlusion_query)
 
 // Occlusion counter slots went back to nobody, so after 256 render passes
 // with a query running every count came back zero.
-REAL_GPU_TEST(pipeline_statistics, occlusion_slots_are_reused)
+GPU_TEST(pipeline_statistics, occlusion_slots_are_reused)
 {
     MGLTestTarget t;
     GLuint prog, vao, bufs[2], q;
@@ -360,7 +360,7 @@ GPU_TEST(pipeline_statistics, tessellation_counts)
 // count running and read back at once. An indirect draw took its offset in
 // commands rather than bytes, so Metal read its arguments out of the vertex
 // data, ran a draw that never ended, and the read waited on it for good.
-REAL_GPU_TEST(pipeline_statistics, every_draw_finishes_with_fragments_counted)
+GPU_TEST(pipeline_statistics, every_draw_finishes_with_fragments_counted)
 {
     static const float verts[16] = { 0.0f, 0.75f, -0.75f, -0.75f, 0.75f, -0.75f, 0.3f, 0.7f,
                                      -0.4f, 0.2f, 0.6f, -0.3f, -0.3f, -0.7f, 0.0f, 0.0f };

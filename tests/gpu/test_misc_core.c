@@ -647,7 +647,7 @@ GPU_TEST(misc_core, texture_barrier_shows_earlier_rendering)
 
 // The CTS texture_barrier disjoint case in small: draws that read texels the
 // same draw does not write, from an integer texture it renders into
-REAL_GPU_TEST(misc_core, rendering_into_a_texture_it_reads_disjointly)
+GPU_TEST(misc_core, rendering_into_a_texture_it_reads_disjointly)
 {
     enum { W = 16, H = 16 };
     static const char *VS =
@@ -1386,7 +1386,7 @@ GPU_TEST(misc_core, polygon_offset_moves_depth)
     mgl_target_destroy(&t);
 }
 
-REAL_GPU_TEST(misc_core, polygon_mode_line_leaves_the_middle_empty)
+GPU_TEST(misc_core, polygon_mode_line_leaves_the_middle_empty)
 {
     MGLTestTarget t;
     GLuint vbo, vao, prog;
@@ -2025,7 +2025,7 @@ GPU_TEST(misc_core, object_label_length_can_be_asked_alone)
 }
 
 // glGetInternalformativ writes only the values the query has
-REAL_GPU_TEST(misc_core, internalformat_query_leaves_the_rest_of_the_buffer)
+GPU_TEST(misc_core, internalformat_query_leaves_the_rest_of_the_buffer)
 {
     GLint v[3] = { -7, -7, -7 };
 

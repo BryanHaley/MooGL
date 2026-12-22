@@ -456,12 +456,12 @@ static void swizzle_case(int after_first_use);
 
 /* Metal fixes a texture's swizzle when the texture is made, so a swizzle set
    after it has already been sampled needs a new view of the same storage. */
-REAL_GPU_TEST(tex_sampler_params, swizzle_set_after_first_use_takes_effect)
+GPU_TEST(tex_sampler_params, swizzle_set_after_first_use_takes_effect)
 {
     swizzle_case(1);
 }
 
-REAL_GPU_TEST(tex_sampler_params, swizzle_accepts_zero_and_one)
+GPU_TEST(tex_sampler_params, swizzle_accepts_zero_and_one)
 {
     swizzle_case(0);
 }
@@ -808,7 +808,7 @@ GPU_TEST(tex_sampler_params, a_helper_takes_a_whole_sampler_array)
 }
 
 // Each texel a gather reads past a clamp-to-border edge is the border colour
-REAL_GPU_TEST(tex_sampler_params, gather_texels_outside_take_the_border)
+GPU_TEST(tex_sampler_params, gather_texels_outside_take_the_border)
 {
     static const char *cs =
         "#version 430\nlayout(local_size_x = 1) in;\n"
@@ -1002,7 +1002,7 @@ GPU_TEST(tex_sampler_params, an_immutable_base_level_past_the_last_level_samples
 }
 
 // GL_TEXTURE_MIN_LOD keeps a draw at one texel a pixel off level zero
-REAL_GPU_TEST(tex_sampler_params, min_lod_keeps_a_draw_off_level_zero)
+GPU_TEST(tex_sampler_params, min_lod_keeps_a_draw_off_level_zero)
 {
     static const char *VS =
         "#version 410\n"
@@ -1401,7 +1401,7 @@ GPU_TEST(tex_sampler_params, a_shader_samples_a_texture_on_unit_159)
 }
 
 // the same with textures of several kinds, an array, and an image beside them
-REAL_GPU_TEST(tex_sampler_params, a_shader_samples_twenty_textures_of_mixed_kinds)
+GPU_TEST(tex_sampler_params, a_shader_samples_twenty_textures_of_mixed_kinds)
 {
     static const char *VS =
         "#version 430\n"
@@ -1861,7 +1861,7 @@ GPU_TEST(tex_sampler_params, a_texture_still_bound_reaches_the_next_pass)
 
 // GL 4.6 §11.1.3.5: a sampler whose unit holds no texture, or an incomplete
 // one, reads (0,0,0,1)
-REAL_GPU_TEST(tex_sampler_params, every_kind_of_sampler_with_nothing_bound_reads_black)
+GPU_TEST(tex_sampler_params, every_kind_of_sampler_with_nothing_bound_reads_black)
 {
     static const char *vs =
         "#version 460 core\n"
@@ -2410,7 +2410,7 @@ GPU_TEST(tex_sampler_params, the_wrapper_follows_sampler_objects_and_sampler_uni
 // the geometry kernel, the evaluation stage as the vertex function, the
 // vertex and control stages in the tessellation kernels, and the cull-distance
 // geometry twin
-REAL_GPU_TEST(tex_sampler_params, the_wrapper_follows_the_state_in_emulated_stages)
+GPU_TEST(tex_sampler_params, the_wrapper_follows_the_state_in_emulated_stages)
 {
     wrapCase("geometry stage, plain first", WRAP_BORDER, SHAPE_GEOMETRY, 0);
     wrapCase("geometry stage, wrapped first", WRAP_BORDER, SHAPE_GEOMETRY, 1);

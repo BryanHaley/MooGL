@@ -1,6 +1,7 @@
 # The fast test tier: the core suite (tests/gpu and tests/unit), built
 # normally and without the compatibility profile, on every push to any branch.
-# Runs on GitHub's hosted macOS runner. See tests/conformance/README.md.
+# Runs in the macOS container on GitHub's hosted Linux runner.
+# See tests/conformance/README.md.
 name: Fast tests
 
 on:
@@ -13,8 +14,10 @@ permissions:
 
 jobs:
   fast:
-    runs-on: macos-26
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      IMAGE: ctrhub.bhaley.net/macos-container:1fc879f
     steps:
       # the checkout's own git init asks for this
       - name: Set git's default branch name
@@ -22,13 +25,25 @@ jobs:
 
       - uses: actions/checkout@v7
 
+      - name: Pull the macOS container
+        env:
+          CTRHUB_USERNAME: ${{ secrets.CTRHUB_USERNAME }}
+          CTRHUB_PASSWORD: ${{ secrets.CTRHUB_PASSWORD }}
+        run: |
+          echo "$CTRHUB_PASSWORD" | docker login ctrhub.bhaley.net -u "$CTRHUB_USERNAME" --password-stdin
+          docker pull --quiet "$IMAGE"
+          docker logout ctrhub.bhaley.net
+
       - name: Fetch the dependencies
         run: tools/build_deps.sh --fetch-only
+
+      - name: Fetch glm, which only the tests use
+        run: git submodule update --init submodules/glm
 
       # the dependency builds, keyed on the submodule commits
       - name: Find the dependency cache key
         id: deps
-        run: echo "key=deps-${{ runner.os }}-$(git ls-tree HEAD submodules tools/build_deps.sh | shasum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        run: echo "key=deps-container-$( (echo "$IMAGE"; git ls-tree HEAD submodules tools/build_deps.sh) | shasum | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       - name: Restore the dependency builds
         id: restore
@@ -42,7 +57,7 @@ jobs:
           key: ${{ steps.deps.outputs.key }}
 
       - name: Build the dependencies
-        run: tools/build_deps.sh
+        run: tools/ci_container.sh tools/build_deps.sh
 
       - name: Save the dependency builds
         if: ${{ steps.restore.outputs.cache-hit != 'true' }}
@@ -55,15 +70,8 @@ jobs:
             submodules/glfw/build
           key: ${{ steps.deps.outputs.key }}
 
-      - name: Fetch glm, which only the tests use
-        run: git submodule update --init submodules/glm
-
       - name: Run the fast tier
-        run: make -j"$(sysctl -n hw.ncpu)" test-fast
-
-      - name: Copy crash reports
-        if: ${{ failure() }}
-        run: cp ~/Library/Logs/DiagnosticReports/mgl_tests* tests/results/ 2>/dev/null || true
+        run: tools/ci_container.sh make -j"$(nproc)" test-fast
 
       - name: Keep the results
         if: ${{ !cancelled() }}

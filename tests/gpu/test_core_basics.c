@@ -383,7 +383,7 @@ GPU_TEST(core_basics, colour_from_frag_coord_follows_the_pixel_centre)
 /* ---------- tessellation and geometry ---------- */
 
 // level-5 triangle patch, then a geometry shader turning each triangle into 3 points
-REAL_GPU_TEST(core_basics, tessellated_triangle_becomes_points_in_the_geometry_stage)
+GPU_TEST(core_basics, tessellated_triangle_becomes_points_in_the_geometry_stage)
 {
     static const char *vs =
         "#version 450 core\n"
@@ -460,7 +460,7 @@ REAL_GPU_TEST(core_basics, tessellated_triangle_becomes_points_in_the_geometry_s
 /* ---------- vertex buffers ---------- */
 
 // the same quads fed from two separate buffers and from one interleaved buffer
-REAL_GPU_TEST(core_basics, separate_and_interleaved_attributes_draw_the_same)
+GPU_TEST(core_basics, separate_and_interleaved_attributes_draw_the_same)
 {
     static const char *vs =
         "#version 450 core\n"
@@ -970,7 +970,7 @@ GPU_TEST(core_basics, float_texture_reads_by_texel_fetch_and_repeating_coordinat
 }
 
 // array texture layer picked per draw by an integer constant attribute, quads placed from a uniform block
-REAL_GPU_TEST(core_basics, array_texture_layer_follows_a_constant_integer_attribute)
+GPU_TEST(core_basics, array_texture_layer_follows_a_constant_integer_attribute)
 {
     static const char *vs =
         "#version 450 core\n"
