@@ -14,6 +14,7 @@
 #
 # Signing, so macOS loads the downloaded libraries without complaint:
 #   MOOGL_SIGN_IDENTITY   a "Developer ID Application: ..." identity in the keychain
+#   MOOGL_SIGN_KEYCHAIN   the keychain file to find it in, if not the usual ones
 # and then notarizing, with either
 #   MOOGL_NOTARY_PROFILE  a profile saved with `xcrun notarytool store-credentials`
 # or an App Store Connect API key:
@@ -213,14 +214,18 @@ c++ -std=c++17 -O1 -o "$build/imgui_demo" examples/imgui/main.cpp -I"$out/includ
 c++ -std=c++17 -O1 -o "$build/imgui_sdl2_demo" examples/imgui_sdl2/main.cpp -I"$out/include" -I"$out/include/imgui" \
     -I"$out/include/SDL2" -L"$out/lib" -limgui -lSDL2 -lmoogl -Wl,-rpath,"$out/lib"
 
+sign() {
+    codesign --force --timestamp --options runtime --sign "$MOOGL_SIGN_IDENTITY" \
+        ${MOOGL_SIGN_KEYCHAIN:+--keychain "$MOOGL_SIGN_KEYCHAIN"} "$@"
+}
+
 if [ -n "${MOOGL_SIGN_IDENTITY:-}" ]; then
     for lib in "$out"/lib/*.dylib "$out"/sfml2/lib/*.dylib; do
-        [ -L "$lib" ] || codesign --force --timestamp --options runtime --sign "$MOOGL_SIGN_IDENTITY" "$lib"
+        [ -L "$lib" ] || sign "$lib"
     done
-    codesign --force --timestamp --options runtime --sign "$MOOGL_SIGN_IDENTITY" "$out/sfml2/lib/freetype.framework"
-    codesign --force --timestamp --options runtime --sign "$MOOGL_SIGN_IDENTITY" \
-        "$out"/lib/MooGL.framework/Versions/A/Libraries/*.dylib
-    codesign --force --timestamp --options runtime --sign "$MOOGL_SIGN_IDENTITY" "$out/lib/MooGL.framework"
+    sign "$out/sfml2/lib/freetype.framework"
+    sign "$out"/lib/MooGL.framework/Versions/A/Libraries/*.dylib
+    sign "$out/lib/MooGL.framework"
 else
     codesign --force --sign - "$out/sfml2/lib/libsfml-window.2.6.2.dylib"
 fi

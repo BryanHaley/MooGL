@@ -67,7 +67,13 @@ jobs:
           read -ra keychains <<< "$(security list-keychains -d user | tr -d '"')"
           security list-keychains -d user -s "$keychain" "${keychains[@]}"
           identity="$(security find-identity -v -p codesigning "$keychain" | grep -o '"Developer ID Application: .*"' | head -1 | tr -d '"')"
+          # codesign on the Mac mini only finds the certificate when given the keychain
           echo "MOOGL_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          echo "MOOGL_SIGN_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          # stop now, not after the build, if signing doesn't work
+          cp /usr/bin/true "$RUNNER_TEMP/sign-test"
+          codesign --force --timestamp --options runtime --sign "$identity" --keychain "$keychain" "$RUNNER_TEMP/sign-test"
+          codesign --verify --strict --verbose=2 "$RUNNER_TEMP/sign-test"
           if [ -n "$NOTARY_KEY" ]; then
             echo "$NOTARY_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
             {
@@ -107,7 +113,7 @@ jobs:
         run: |
           keychain="$RUNNER_TEMP/signing.keychain-db"
           if [ -f "$keychain" ]; then security delete-keychain "$keychain"; fi
-          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/sign-test"
 
       # the submodules and their builds stay, so the next run starts faster
       - name: Clean up the Mac mini
