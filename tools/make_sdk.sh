@@ -52,7 +52,7 @@ make -j"$(sysctl -n hw.ncpu)" build_dir=build/sdk MOOGL_VERSION="$version" OGL_E
 otool -L "$build/libSDL2-2.0.0.dylib" | grep -q libmoogl ||
     { echo "libSDL2 is not linked to MooGL: submodules/SDL2 is not MooGL's SDL2 fork" >&2; exit 1; }
 
-libs="libmoogl.dylib libglfw.dylib libSDL2-2.0.0.dylib libSDL3.0.dylib libglut.3.dylib libGLU.1.dylib libffx_fsr2_api.dylib"
+libs="libmoogl.dylib libglfw.dylib libSDL-1.2.0.dylib libSDL2-2.0.0.dylib libSDL3.0.dylib libglut.3.dylib libGLU.1.dylib libffx_fsr2_api.dylib"
 # installed by their own builds, with their CMake packages
 sfml3="$build/sfml3/install"
 sfml2="$build/sfml2/install"
@@ -78,6 +78,7 @@ cp tools/moogl-dropin "$out/bin/"
 # programs built against a stock GLFW or SDL2 ask for them by these names
 cp "$build/libimgui.a" "$out/lib/"
 ln -s libglfw.dylib "$out/lib/libglfw.3.dylib"
+ln -s libSDL-1.2.0.dylib "$out/lib/libSDL.dylib"
 ln -s libSDL2-2.0.0.dylib "$out/lib/libSDL2-2.0.dylib"
 ln -s libSDL2-2.0.0.dylib "$out/lib/libSDL2.dylib"
 ln -s libglut.3.dylib "$out/lib/libglut.dylib"
@@ -95,6 +96,7 @@ cp include/KHR/khrplatform.h "$out/include/KHR/"
 cp include/MGLContext.h "$out/include/"
 cp submodules/glfw/include/GLFW/glfw3.h submodules/glfw/include/GLFW/glfw3native.h "$out/include/GLFW/"
 cp -R "$build/sdl2/install/include/SDL2" "$out/include/"
+cp -R "$build/sdl12/install/include/SDL" "$out/include/"
 cp submodules/freeglut/include/GL/*.h "$out/include/GL/"
 cp tools/sdk/GLUT/glut.h "$out/include/GLUT/"
 cp submodules/glu/include/GL/glu.h tools/sdk/GL/gl.h tools/sdk/GL/glext.h "$out/include/GL/"
@@ -112,7 +114,11 @@ cp -R "$raylib/lib/cmake/raylib" "$out/lib/cmake/"
 sed -i '' "s|\"$PWD/build/sdk/libmoogl.dylib\"|\"\${_IMPORT_PREFIX}/lib/libmoogl.dylib\"|" \
     "$out/lib/cmake/raylib/raylib-targets.cmake"
 cp tools/sdk/glfw3/*.cmake "$out/lib/cmake/glfw3/"
-cp "$build/sdl2/install/lib/libSDL2main.a" "$out/lib/"
+cp "$build/sdl2/install/lib/libSDL2main.a" "$build/sdl12/install/lib/libSDLmain.a" "$out/lib/"
+# for old configure scripts; it finds the SDK from where it is
+sed -e 's|^prefix=.*|prefix=$(cd "$(dirname "$0")/.." \&\& pwd)|' -e 's|^libdir=.*|libdir=${prefix}/lib|' \
+    -e 's|^includedir=.*|includedir=${prefix}/include|' "$build/sdl12/install/bin/sdl-config" > "$out/bin/sdl-config"
+chmod +x "$out/bin/sdl-config"
 
 cp submodules/imgui/imgui.h submodules/imgui/imconfig.h submodules/imgui/imgui_internal.h submodules/imgui/imstb_*.h \
     submodules/imgui/backends/imgui_impl_{glfw,sdl2,opengl3}.h "$out/include/imgui/"
@@ -134,7 +140,7 @@ else()
     endif()
 endif()
 EOF
-cp -R examples/triangle examples/sdl2_triangle examples/sdl3_triangle examples/imgui examples/imgui_sdl2 \
+cp -R examples/triangle examples/sdl12_cube examples/sdl2_triangle examples/sdl3_triangle examples/imgui examples/imgui_sdl2 \
     examples/glut_teapot examples/sfml_shapes examples/raylib_shapes "$out/examples/"
 rm -rf "$out"/examples/*/build
 
@@ -146,6 +152,7 @@ cp submodules/SPIRV-Tools/LICENSE "$out/licenses/SPIRV-Tools.txt"
 cp submodules/glslang/LICENSE.txt "$out/licenses/glslang.txt"
 cp submodules/FidelityFX-FSR2-OpenGL/LICENSE.txt "$out/licenses/FidelityFX-FSR2.txt"
 cp submodules/SDL2/LICENSE.txt "$out/licenses/SDL2.txt"
+cp submodules/sdl12-compat/LICENSE.txt "$out/licenses/sdl12-compat.txt"
 cp submodules/imgui/LICENSE.txt "$out/licenses/DearImGui.txt"
 cp submodules/freeglut/COPYING "$out/licenses/freeglut.txt"
 cp submodules/SDL3/LICENSE.txt "$out/licenses/SDL3.txt"
@@ -164,13 +171,14 @@ cat > "$out/README.md" <<EOF
 
 OpenGL 4.6 core on Metal, for Apple silicon Macs on macOS $MACOSX_DEPLOYMENT_TARGET or later.
 
-- \`lib/\`: libmoogl (OpenGL), and libglfw, libSDL2, libSDL3, SFML 3, raylib and libglut (freeglut), built to make
+- \`lib/\`: libmoogl (OpenGL), and libglfw, libSDL (1.2), libSDL2, libSDL3, SFML 3, raylib and libglut (freeglut), built to make
   MooGL contexts; libGLU, libimgui (Dear ImGui with docking, drawing with MooGL) and the FSR 2 libraries on MetalFX
-- \`include/\`: GL/glcorearb.h, GLFW, SDL2, SDL3, SFML, raylib, GLUT (\`GL/freeglut.h\`, \`GLUT/glut.h\`), \`GL/gl.h\`,
+- \`include/\`: GL/glcorearb.h, GLFW, SDL (1.2), SDL2, SDL3, SFML, raylib, GLUT (\`GL/freeglut.h\`, \`GLUT/glut.h\`), \`GL/gl.h\`,
   \`GL/glext.h\`, \`GL/glu.h\`, GLES2 and GLES3, AGL/agl.h, Dear ImGui, MGLContext.h, and AMD's FSR 2
   headers
 - \`lib/cmake\`: \`find_package(MooGL)\` with MooGL::GL, MooGL::glfw, MooGL::glut, MooGL::GLU, MooGL::imgui and MooGL::FSR2,
-  and the packages of SDL2, SDL3, SFML, raylib and glfw3 (MooGL's GLFW)
+  and the packages of SDL2, SDL3, SFML, raylib and glfw3 (MooGL's GLFW); SDL 1.2 is found by CMake's own
+  \`find_package(SDL)\`, or by \`bin/sdl-config\`
 - \`sfml2/\`: SFML 2.6, with its own \`include/\`, \`lib/\` and CMake package
 - \`examples/\`: \`cmake -B build -DCMAKE_PREFIX_PATH=\$PWD/../.. && cmake --build build\`
 - \`nuget/\`: the FFX_FSR2 C# package for macOS, if present
@@ -184,6 +192,8 @@ EOF
 cc -O1 -o "$build/triangle" examples/triangle/main.c -I"$out/include" -L"$out/lib" -lglfw -lmoogl \
     -Wl,-rpath,"$out/lib"
 cc -O1 -o "$build/sdl2_triangle" examples/sdl2_triangle/main.c -I"$out/include" -L"$out/lib" -lSDL2 -lmoogl \
+    -Wl,-rpath,"$out/lib"
+cc -O1 -o "$build/sdl12_cube" examples/sdl12_cube/main.c $("$out/bin/sdl-config" --cflags --libs) -lmoogl \
     -Wl,-rpath,"$out/lib"
 cc -O1 -o "$build/glut_teapot" examples/glut_teapot/main.c -I"$out/include" -L"$out/lib" -lglut -lmoogl \
     -Wl,-rpath,"$out/lib"

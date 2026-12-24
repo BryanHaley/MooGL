@@ -347,6 +347,21 @@ $(sdl2_lib): $(mgl_lib) $(wildcard $(sdl2_dir)/src/video/cocoa/*.m) $(sdl2_dir)/
 
 sdl2: $(sdl2_lib)
 
+# SDL 1.2: sdl12-compat, stock. It opens the libSDL2 next to it at run time
+sdl12_dir := submodules/sdl12-compat
+sdl12_install := $(build_dir)/sdl12/install
+sdl12_lib := $(build_dir)/libSDL-1.2.0.dylib
+
+$(sdl12_lib): $(sdl2_lib) $(sdl12_dir)/CMakeLists.txt $(sdl12_dir)/src/SDL12_compat.c
+	cmake -S $(sdl12_dir) -B $(build_dir)/sdl12 -Wno-dev -Wno-deprecated -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_C_FLAGS=-w -DCMAKE_OBJC_FLAGS=-w -DSDL12TESTS=OFF \
+		-DSDL2_DIR=$(abspath $(sdl2_install))/lib/cmake/SDL2 -DSDL2_INCLUDE_DIR=$(abspath $(sdl2_install))/include/SDL2 \
+		-DCMAKE_SKIP_BUILD_RPATH=ON -DCMAKE_INSTALL_PREFIX=$(abspath $(sdl12_install))
+	env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL cmake --build $(build_dir)/sdl12 --target install -j8
+	cp $(sdl12_install)/lib/libSDL-1.2.0.dylib $@
+
+sdl12: $(sdl12_lib)
+
 # SDL3, the same MooGL backend (submodules/SDL3, branch mgl3)
 sdl3_dir := submodules/SDL3
 sdl3_install := $(build_dir)/sdl3/install
@@ -428,7 +443,7 @@ $(imgui_lib): $(imgui_srcs) $(sdl2_lib)
 	done
 	libtool -static -o $@ $(build_dir)/imgui/*.o
 
-lib: $(mgl_lib) $(fw_bin) $(build_dir)/libglfw.dylib $(fsr2_lib) $(sdl2_lib) $(sdl3_lib) $(sfml3_lib) $(sfml2_lib) $(raylib_lib) $(imgui_lib) $(glut_lib) $(glu_lib)
+lib: $(mgl_lib) $(fw_bin) $(build_dir)/libglfw.dylib $(fsr2_lib) $(sdl2_lib) $(sdl12_lib) $(sdl3_lib) $(sfml3_lib) $(sfml2_lib) $(raylib_lib) $(imgui_lib) $(glut_lib) $(glu_lib)
 
 toolchain: $(mgl_toolchain_lib)
 
@@ -613,6 +628,14 @@ $(build_dir)/sdl2_triangle: examples/sdl2_triangle/main.c $(mgl_lib) $(sdl2_lib)
 $(build_dir)/test_sdl_share: tests/window/test_sdl_share.c $(mgl_lib) $(sdl2_lib)
 	$(CC) -o $@ $< -Iinclude -I$(sdl2_install)/include -L$(build_dir) -lSDL2-2.0.0 $(window_libs)
 
+$(build_dir)/test_sdl12: tests/window/test_sdl12.c $(mgl_lib) $(sdl12_lib)
+	$(CC) -o $@ $< -I$(sdl12_install)/include/SDL -L$(sdl12_install)/lib -lSDLmain -L$(build_dir) -lSDL-1.2.0 \
+		-framework Cocoa $(window_libs)
+
+$(build_dir)/sdl12_cube: examples/sdl12_cube/main.c $(mgl_lib) $(sdl12_lib)
+	$(CC) -o $@ $< -I$(sdl12_install)/include/SDL -L$(sdl12_install)/lib -lSDLmain -L$(build_dir) -lSDL-1.2.0 \
+		-framework Cocoa $(window_libs)
+
 $(build_dir)/test_sdl3: tests/window/test_sdl3.c $(mgl_lib) $(sdl3_lib)
 	$(CC) -o $@ $< $(es_flags) -Iinclude -I$(sdl3_install)/include -L$(build_dir) -lSDL3.0 $(window_libs)
 
@@ -672,13 +695,14 @@ $(build_dir)/test_gui_core: tests/window/test_gui_core.c $(mgl_lib) $(build_dir)
 	$(CC) -o $@ $< -Iinclude -I$(glfw_dir)/include -L$(build_dir) -lglfw -lobjc $(window_libs)
 
 # every test runs, even after one fails
-window-test: $(build_dir)/dropin/test_dropin $(build_dir)/test_window $(build_dir)/test_sdl_share $(build_dir)/test_sdl3 $(build_dir)/test_sfml3 $(build_dir)/test_sfml2 $(build_dir)/test_raylib $(build_dir)/test_sdl_renderer $(build_dir)/test_glut $(build_dir)/test_glu $(build_dir)/test_gui_legacy $(build_dir)/test_gui_core $(build_dir)/test_cgl $(build_dir)/test_imgui_viewports $(build_dir)/test_imgui_viewports_sdl2 $(build_dir)/triangle $(build_dir)/sdl2_triangle $(build_dir)/sdl3_triangle $(build_dir)/sfml_shapes $(build_dir)/raylib_shapes
+window-test: $(build_dir)/dropin/test_dropin $(build_dir)/test_window $(build_dir)/test_sdl_share $(build_dir)/test_sdl12 $(build_dir)/test_sdl3 $(build_dir)/test_sfml3 $(build_dir)/test_sfml2 $(build_dir)/test_raylib $(build_dir)/test_sdl_renderer $(build_dir)/test_glut $(build_dir)/test_glu $(build_dir)/test_gui_legacy $(build_dir)/test_gui_core $(build_dir)/test_cgl $(build_dir)/test_imgui_viewports $(build_dir)/test_imgui_viewports_sdl2 $(build_dir)/triangle $(build_dir)/sdl12_cube $(build_dir)/sdl2_triangle $(build_dir)/sdl3_triangle $(build_dir)/sfml_shapes $(build_dir)/raylib_shapes
 	@failed=; \
 	run() { echo "== $$*"; "$$@" || failed="$$failed $${1##*/}"; }; \
 	run $(build_dir)/test_window; \
 	run $(build_dir)/test_sdl_share; \
 	run $(build_dir)/test_sdl_renderer; \
 	$(if $(OGL_ES),run $(build_dir)/test_sdl_renderer opengles2;) \
+	run $(build_dir)/test_sdl12; \
 	run $(build_dir)/test_sdl3; \
 	run $(build_dir)/test_sfml3; \
 	run $(build_dir)/test_sfml2; \
@@ -692,6 +716,7 @@ window-test: $(build_dir)/dropin/test_dropin $(build_dir)/test_window $(build_di
 	run $(build_dir)/test_imgui_viewports; \
 	run $(build_dir)/test_imgui_viewports_sdl2; \
 	run $(build_dir)/triangle --frames 60; \
+	run $(build_dir)/sdl12_cube --frames 60; \
 	run $(build_dir)/sdl2_triangle --frames 60; \
 	run $(build_dir)/sdl3_triangle --frames 60; \
 	run $(build_dir)/sfml_shapes --frames 60; \
@@ -806,6 +831,6 @@ clean:
 	rm -f libmoogl.dylib
 	rm -f libglfw.dylib
 
-.PHONY: default test tests spec-test spec-tests test-fast test-full spec-check cts-check cts-suites bench bench-check cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
+.PHONY: default test tests spec-test spec-tests test-fast test-full spec-check cts-check cts-suites bench bench-check cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl12 sdl2 sdl3 sfml raylib clean generate FORCE
 
 -include $(deps)

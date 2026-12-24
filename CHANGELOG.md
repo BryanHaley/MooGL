@@ -54,6 +54,9 @@
   ES contexts also list `GL_EXT_buffer_storage`, `GL_OES_texture_storage_multisample_2d_array`
   and `GL_KHR_texture_compression_astc_ldr`. GLSL ES 1.00 attributes may share a location.
   The separate `libmoogles` build is gone.
+- SDL 1.2 on MooGL, in the SDK with an example: SDL's own sdl12-compat, unchanged, running on
+  MooGL's SDL2. It has `bin/sdl-config` for old build scripts, and CMake's `find_package(SDL)`
+  finds it.
 - SDL3, SFML 3, SFML 2.6 and raylib on MooGL, in the SDK with their own CMake packages and
   an example each. SDL3 and SFML make MooGL contexts in place of Apple's; raylib is stock,
   built on MooGL's GLFW. SDL3's `opengl` renderer works, and so does SFML's graphics module.

@@ -154,7 +154,7 @@ Download `MooGL-SDK-<version>-macos-arm64.tar.gz` from the [releases page](https
 ```
 MooGL-SDK/
   lib/        libmoogl.dylib (OpenGL)
-              libglfw.dylib  libSDL2-2.0.0.dylib  libSDL3.0.dylib  libglut.3.dylib
+              libglfw.dylib  libSDL-1.2.0.dylib  libSDL2-2.0.0.dylib  libSDL3.0.dylib  libglut.3.dylib
               libsfml-*.3.1.dylib  libraylib.620.dylib (GLFW, SDL, GLUT, SFML 3 and raylib for MooGL)
               libGLU.1.dylib (GLU)
               libimgui.a (Dear ImGui, drawing with MooGL)
@@ -162,9 +162,9 @@ MooGL-SDK/
               cmake/MooGL/  cmake/SDL2/  cmake/SDL3/  cmake/SFML/  cmake/raylib/  cmake/glfw3/
   include/    GL/glcorearb.h  GL/gl.h  GL/glext.h  GL/glu.h  GL/freeglut.h  GLUT/glut.h  AGL/agl.h
               GLES2/  GLES3/  KHR/khrplatform.h
-              GLFW/  SDL2/  SDL3/  SFML/  raylib.h  raymath.h  rlgl.h  rcamera.h  imgui/  MGLContext.h  ffx-fsr2/
+              GLFW/  SDL/ (1.2)  SDL2/  SDL3/  SFML/  raylib.h  raymath.h  rlgl.h  rcamera.h  imgui/  MGLContext.h  ffx-fsr2/
   sfml2/      SFML 2.6, with its own include/, lib/ and CMake package
-  examples/   triangle/ (GLFW)  sdl2_triangle/ sdl3_triangle/ (SDL)  glut_teapot/ (GLUT)
+  examples/   triangle/ (GLFW)  sdl12_cube/ sdl2_triangle/ sdl3_triangle/ (SDL)  glut_teapot/ (GLUT)
               sfml_shapes/ (SFML 3)  raylib_shapes/ (raylib)  imgui/ imgui_sdl2/ (Dear ImGui)
   nuget/      FFX_FSR2 for C# on macOS
   licenses/
@@ -209,7 +209,7 @@ Everything below is ordinary OpenGL. These are the few places where a Mac or Moo
 
 ### 1. Open a window with GLFW, SDL, SFML or raylib
 
-Use the GLFW, SDL, SFML or raylib from the SDK, not one from Homebrew: they are GLFW 3.4, SDL 2.32 and 3.4, SFML 3.1 and 2.6, and raylib 6.2, built to make MooGL contexts instead of Apple's. Any version request up to 4.6 gets 4.6, so code that asks for 3.3 or 4.1 core, as most Mac code does, works unchanged. Asking for the core profile gets a core context. Asking for the compatibility profile, or for no profile at all as old code does, gets a compatibility context, which also has what the core profile removed: `glBegin`, the matrix stacks, fixed-function lighting and texturing, display lists and the rest (see [Known limits](#known-limits)). With GLFW:
+Use the GLFW, SDL, SFML or raylib from the SDK, not one from Homebrew: they are GLFW 3.4, SDL 1.2, 2.32 and 3.4, SFML 3.1 and 2.6, and raylib 6.2, built to make MooGL contexts instead of Apple's. Any version request up to 4.6 gets 4.6, so code that asks for 3.3 or 4.1 core, as most Mac code does, works unchanged. Asking for the core profile gets a core context. Asking for the compatibility profile, or for no profile at all as old code does, gets a compatibility context, which also has what the core profile removed: `glBegin`, the matrix stacks, fixed-function lighting and texturing, display lists and the rest (see [Known limits](#known-limits)). With GLFW:
 
 ```c
 #include <GL/glcorearb.h>
@@ -240,6 +240,8 @@ SDL_GLContext context = SDL_GL_CreateContext(window);
 ```
 
 Link it with `find_package(SDL2)` and `SDL2::SDL2` plus `MooGL::GL`, or `-lSDL2 -lmoogl`. SDL2's debug and no-error flags work too. SDL3 is the same, with `find_package(SDL3)` and `SDL3::SDL3`.
+
+Programs written for SDL 1.2 build and run too. The SDK's `libSDL-1.2.0.dylib` is SDL's own [sdl12-compat](https://github.com/libsdl-org/sdl12-compat), which does SDL 1.2's work through the SDK's SDL2, so keep both, and `libmoogl.dylib`, in the same folder. Use `find_package(SDL 1.2)` and `SDL::SDL` plus `MooGL::GL`, or `bin/sdl-config --cflags --libs` and `-lmoogl`. On a Mac, SDL 1.2 has always made a new OpenGL context at each `SDL_SetVideoMode`, so load textures and set state again after one. sdl12-compat draws into a framebuffer object of its own, so it can scale old screen sizes. If a program logs errors from `glDrawBuffer` or draws wrongly with framebuffer objects, run it with `SDL12COMPAT_OPENGL_SCALING=0`.
 
 SFML 3 needs nothing extra: `find_package(SFML 3 COMPONENTS Graphics)` and `SFML::Graphics`. For SFML 2.6, add the SDK's `sfml2` folder to `CMAKE_PREFIX_PATH` and both `lib` and `sfml2/lib` to the program's rpath. raylib is stock raylib built on the SDK's GLFW: `find_package(raylib)` and link `raylib`. `find_package(glfw3)` finds the SDK's GLFW too, for anything else built against it.
 

@@ -37,6 +37,9 @@
 	path = submodules/SDL2
 	url = https://github.com/BryanHaley/SDL.git
 	branch = mgl
+[submodule "submodules/sdl12-compat"]
+	path = submodules/sdl12-compat
+	url = https://github.com/libsdl-org/sdl12-compat.git
 [submodule "submodules/supertuxkart"]
 	path = submodules/supertuxkart
 	url = https://github.com/supertuxkart/stk-code.git
